@@ -434,7 +434,7 @@ class MpvPlayer private constructor(
             optionalOption("demuxer-readahead-secs", "20")
             optionalOption("demuxer-lavf-probesize", "32768")
             optionalOption("demuxer-lavf-analyzeduration", "0.05")
-            optionalOption("audio-buffer", "0.20")
+            optionalOption("audio-buffer", "0.50")
             optionalOption("audio-exclusive", "no")
             optionalOption("network-timeout", "15")
             if (System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) {
