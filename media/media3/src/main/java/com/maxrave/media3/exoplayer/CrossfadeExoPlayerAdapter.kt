@@ -509,7 +509,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         positionMs: Long,
         expectedLoadSeq: Long,
     ) {
-        val cm = appContext.getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        val cm = context?.getSystemService(android.net.ConnectivityManager::class.java) ?: return
         synchronized(networkResumeLock) {
             pendingNetworkResume = PendingNetworkResume(videoId, positionMs, expectedLoadSeq)
             if (networkResumeCallback != null) return
@@ -585,7 +585,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         val cb = networkResumeCallback ?: return
         networkResumeCallback = null
         runCatching {
-            appContext.getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+            context?.getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         }
     }
 

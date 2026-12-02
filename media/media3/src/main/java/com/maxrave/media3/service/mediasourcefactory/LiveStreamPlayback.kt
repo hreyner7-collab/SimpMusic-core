@@ -44,17 +44,22 @@ internal fun Throwable.isLiveStreamDetected(): Boolean =
  */
 @UnstableApi
 internal class LiveStreamAwareLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(UNSTABLE_NETWORK_RETRIES) {
-    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-        val ex = loadErrorInfo.exception
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+        computeRetryDelayMs(loadErrorInfo.exception, loadErrorInfo.errorCount)
+
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = UNSTABLE_NETWORK_RETRIES
+
+    internal fun computeRetryDelayMs(
+        ex: Throwable,
+        errorCount: Int,
+    ): Long {
         if (ex.isLiveStreamDetected()) return C.TIME_UNSET
         val httpStatus = findHttpResponseCode(ex)
         if (httpStatus != null && httpStatus in 400..499) return C.TIME_UNSET
-        if (loadErrorInfo.errorCount > UNSTABLE_NETWORK_RETRIES) return C.TIME_UNSET
-        val shift = (loadErrorInfo.errorCount - 1).coerceIn(0, 3)
+        if (errorCount > UNSTABLE_NETWORK_RETRIES) return C.TIME_UNSET
+        val shift = (errorCount - 1).coerceIn(0, 3)
         return (1_000L shl shift).coerceAtMost(MAX_RETRY_DELAY_MS)
     }
-
-    override fun getMinimumLoadableRetryCount(dataType: Int): Int = UNSTABLE_NETWORK_RETRIES
 
     private fun findHttpResponseCode(t: Throwable): Int? =
         generateSequence(t) { it.cause }
