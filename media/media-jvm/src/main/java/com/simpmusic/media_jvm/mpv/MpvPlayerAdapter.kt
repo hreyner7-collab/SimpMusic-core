@@ -1657,6 +1657,8 @@ class MpvPlayerAdapter internal constructor(
     private val mirrorPlayers = LinkedHashMap<String, MpvPlayerHandle>()
     private val secondaryOutputIds = LinkedHashSet<String>()
     private val outputDelaysMs = LinkedHashMap<String, Int>()
+    private val mirrorNudging = LinkedHashMap<String, Boolean>()
+    private val mirrorLastSeekAtMs = LinkedHashMap<String, Long>()
     @Volatile
     private var lastLoadedPlaybackUrl: String? = null
     private var mirrorDriftJob: Job? = null
@@ -1780,17 +1782,22 @@ class MpvPlayerAdapter internal constructor(
             _audioOutputDelaysMs.value = outputDelaysMs.toMap()
             val mirror = mirrorPlayers[id] ?: return@launch
             val anchorMs = currentPlayer?.time ?: cachedPosition
+            mirror.setRate(1.0f)
+            mirrorNudging[id] = false
+            mirrorLastSeekAtMs[id] = System.currentTimeMillis()
             mirror.seekTo((anchorMs + clamped).coerceAtLeast(0L))
         }
     }
 
     private suspend fun spawnMirrorHandle(deviceId: String): MpvPlayerHandle? {
         mirrorPlayers.remove(deviceId)?.let { runCatching { it.release() } }
+        mirrorNudging.remove(deviceId)
+        mirrorLastSeekAtMs[deviceId] = System.currentTimeMillis()
         val mirror =
             if (playerFactory != null) {
-                playerFactory.invoke(true, 4, false)
+                playerFactory.invoke(true, 60, false)
             } else {
-                MpvPlayer.create(audioOnly = true, networkCacheSeconds = 4, liveStream = false)
+                MpvPlayer.create(audioOnly = true, networkCacheSeconds = 60, liveStream = false)
             } ?: return null
         mirror.setAudioDevice(deviceId)
         mirror.setMute(false)
@@ -1847,9 +1854,13 @@ class MpvPlayerAdapter internal constructor(
     }
 
     private fun syncMirrorsPlay(fromStart: Boolean) {
+        val nowMs = System.currentTimeMillis()
         mirrorPlayers.forEach { (id, mirror) ->
             if (!mirror.isReleased) {
                 val baseMs = if (fromStart) 0L else (currentPlayer?.time ?: cachedPosition)
+                mirror.setRate(1.0f)
+                mirrorNudging[id] = false
+                mirrorLastSeekAtMs[id] = nowMs
                 mirror.seekTo((baseMs + (outputDelaysMs[id] ?: 0)).coerceAtLeast(0L))
                 mirror.play()
             }
@@ -1857,20 +1868,32 @@ class MpvPlayerAdapter internal constructor(
     }
 
     private fun syncMirrorsPause() {
-        mirrorPlayers.values.forEach { mirror ->
-            if (!mirror.isReleased) mirror.pause()
+        mirrorPlayers.forEach { (id, mirror) ->
+            if (!mirror.isReleased) {
+                mirror.setRate(1.0f)
+                mirrorNudging[id] = false
+                mirror.pause()
+            }
         }
     }
 
     private fun stopMirrorsInternal() {
-        mirrorPlayers.values.forEach { mirror ->
-            if (!mirror.isReleased) mirror.stop()
+        mirrorPlayers.forEach { (id, mirror) ->
+            if (!mirror.isReleased) {
+                mirror.setRate(1.0f)
+                mirrorNudging[id] = false
+                mirror.stop()
+            }
         }
     }
 
     private fun syncMirrorsSeek(positionMs: Long) {
+        val nowMs = System.currentTimeMillis()
         mirrorPlayers.forEach { (id, mirror) ->
             if (!mirror.isReleased) {
+                mirror.setRate(1.0f)
+                mirrorNudging[id] = false
+                mirrorLastSeekAtMs[id] = nowMs
                 mirror.seekTo((positionMs + (outputDelaysMs[id] ?: 0)).coerceAtLeast(0L))
             }
         }
@@ -1887,6 +1910,8 @@ class MpvPlayerAdapter internal constructor(
         mirrorDriftJob = null
         mirrorPlayers.values.forEach { mirror -> runCatching { mirror.release() } }
         mirrorPlayers.clear()
+        mirrorNudging.clear()
+        mirrorLastSeekAtMs.clear()
         secondaryOutputIds.clear()
         _secondaryAudioOutputIds.value = emptySet()
     }
@@ -1896,14 +1921,36 @@ class MpvPlayerAdapter internal constructor(
         mirrorDriftJob =
             coroutineScope.launch {
                 while (isActive && secondaryOutputIds.isNotEmpty() && !isAdapterReleased) {
-                    delay(1_500L)
+                    delay(750L)
                     if (internalState != InternalState.PLAYING) continue
                     val primaryTime = currentPlayer?.time ?: continue
+                    if (primaryTime <= 0L) continue
+                    val nowMs = System.currentTimeMillis()
                     mirrorPlayers.forEach { (id, mirror) ->
                         if (!mirror.isReleased) {
+                            val mirrorTime = mirror.time
+                            if (mirrorTime <= 0L) return@forEach
                             val expectedMs = (primaryTime + (outputDelaysMs[id] ?: 0)).coerceAtLeast(0L)
-                            if (abs(mirror.time - expectedMs) > 65L) {
-                                mirror.seekTo(expectedMs)
+                            val driftMs = expectedMs - mirrorTime
+                            val wasNudging = mirrorNudging[id] == true
+                            val msSinceLastSeek = nowMs - (mirrorLastSeekAtMs[id] ?: 0L)
+                            when (val action = computeMirrorSyncAction(driftMs, wasNudging, msSinceLastSeek)) {
+                                MirrorSyncAction.KeepSteady -> {
+                                    if (wasNudging) {
+                                        mirror.setRate(1.0f)
+                                        mirrorNudging[id] = false
+                                    }
+                                }
+                                is MirrorSyncAction.NudgeRate -> {
+                                    mirror.setRate(action.rate)
+                                    mirrorNudging[id] = true
+                                }
+                                is MirrorSyncAction.HardSeek -> {
+                                    mirror.setRate(1.0f)
+                                    mirrorNudging[id] = false
+                                    mirrorLastSeekAtMs[id] = nowMs
+                                    mirror.seekTo(expectedMs)
+                                }
                             }
                         }
                     }
@@ -4349,4 +4396,32 @@ internal fun parseAudioOutputs(
             isActive = active == MPV_AUTO_DEVICE || devices.none { it.isActive },
         )
     return listOf(systemDefault) + devices
+}
+
+internal sealed interface MirrorSyncAction {
+    data object KeepSteady : MirrorSyncAction
+
+    data class NudgeRate(val rate: Float) : MirrorSyncAction
+
+    data object HardSeek : MirrorSyncAction
+}
+
+/**
+ * Computes a glitch-free sync action for a secondary Windows multi-speaker handle.
+ * Uses pitch-preserving micro-speed nudges (±0.8%..±3%) for normal clock/Bluetooth drift so
+ * WASAPI buffers are never flushed mid-song, reserving hard seeks only for >600ms desyncs with
+ * a 4-second cooldown to prevent stutter loops.
+ */
+internal fun computeMirrorSyncAction(
+    driftMs: Long,
+    wasNudging: Boolean,
+    msSinceLastSeek: Long,
+): MirrorSyncAction {
+    val absDrift = abs(driftMs)
+    val deadbandMs = if (wasNudging) 18L else 35L
+    if (absDrift <= deadbandMs) return MirrorSyncAction.KeepSteady
+    if (absDrift > 600L && msSinceLastSeek >= 4_000L) return MirrorSyncAction.HardSeek
+    val delta = (absDrift / 4000f).coerceIn(0.008f, 0.03f)
+    val rate = if (driftMs > 0L) 1.0f + delta else 1.0f - delta
+    return MirrorSyncAction.NudgeRate(rate)
 }
