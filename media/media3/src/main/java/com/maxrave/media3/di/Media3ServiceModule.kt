@@ -594,6 +594,7 @@ private fun provideHttpDataSourceFactory(
         OkHttpDataSource.Factory(
             OkHttpClient
                 .Builder()
+                .retryOnConnectionFailure(true)
                 .connectTimeout(30.seconds)
                 .readTimeout(30.seconds)
                 .addInterceptor { chain ->
@@ -611,13 +612,16 @@ private fun provideLoadControl(): LoadControl =
     DefaultLoadControl
         .Builder()
         .setBufferDurationsMs(
-            30_000,
-            60_000,
+            // Buffer up to 4 minutes ahead (typically the entire song) so Wi-Fi/data dropouts play straight through.
+            90_000,
+            240_000,
             // bufferForPlaybackMs=
             0,
             // bufferForPlaybackAfterRebufferMs=
             500,
-        ).build()
+        ).setBackBuffer(30_000, true)
+        .setPrioritizeTimeOverSizeThresholds(true)
+        .build()
 
 @UnstableApi
 private fun provideAudioAttributes(): AudioAttributes =

@@ -5,6 +5,7 @@ import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -34,14 +35,38 @@ internal fun Throwable.isLiveStreamDetected(): Boolean =
     generateSequence(this) { it.cause }.take(8).any { it is LiveStreamDetectedException }
 
 /**
- * The default retry policy, except that a [LiveStreamDetectedException] is never retried. Retrying
- * cannot succeed — the resolver throws it again at once — and the default backs off for several
- * seconds before giving up, which the listener would sit through in silence before the stream starts.
+ * Android-only resilient load error policy for unstable Wi-Fi and mobile data:
+ * - [LiveStreamDetectedException] and HTTP 4xx (e.g. expired YouTube 403/410) fail fast so the
+ *   player immediately switches to HLS or resolves a fresh stream URL.
+ * - Transient network drops (DNS, socket reset, timeout, 5xx) retry up to [UNSTABLE_NETWORK_RETRIES]
+ *   times with capped exponential backoff (~32 s window) so brief dropouts recover in-place without
+ *   stopping the song or dropping the audio buffer.
  */
 @UnstableApi
-internal class LiveStreamAwareLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
-    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-        if (loadErrorInfo.exception.isLiveStreamDetected()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
+internal class LiveStreamAwareLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(UNSTABLE_NETWORK_RETRIES) {
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+        val ex = loadErrorInfo.exception
+        if (ex.isLiveStreamDetected()) return C.TIME_UNSET
+        val httpStatus = findHttpResponseCode(ex)
+        if (httpStatus != null && httpStatus in 400..499) return C.TIME_UNSET
+        if (loadErrorInfo.errorCount > UNSTABLE_NETWORK_RETRIES) return C.TIME_UNSET
+        val shift = (loadErrorInfo.errorCount - 1).coerceIn(0, 3)
+        return (1_000L shl shift).coerceAtMost(MAX_RETRY_DELAY_MS)
+    }
+
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = UNSTABLE_NETWORK_RETRIES
+
+    private fun findHttpResponseCode(t: Throwable): Int? =
+        generateSequence(t) { it.cause }
+            .take(8)
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()
+            ?.responseCode
+
+    companion object {
+        const val UNSTABLE_NETWORK_RETRIES = 8
+        const val MAX_RETRY_DELAY_MS = 5_000L
+    }
 }
 
 /**

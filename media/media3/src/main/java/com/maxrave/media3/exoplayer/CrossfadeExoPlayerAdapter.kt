@@ -487,11 +487,107 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     @Volatile
     private var crossfadeFromIndex = -1
 
-    // ========== Retry on Source Error ==========
+    // ========== Retry on Source Error & Auto-Resume on Network Recovery ==========
     // Track retry attempts per media item to avoid infinite retry loops
     private var retryCount = 0
     private var retryVideoId: String? = null
     private val maxRetryCount = 3
+
+    private data class PendingNetworkResume(
+        val videoId: String,
+        val positionMs: Long,
+        val expectedLoadSeq: Long,
+    )
+
+    @Volatile
+    private var pendingNetworkResume: PendingNetworkResume? = null
+    private var networkResumeCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private val networkResumeLock = Any()
+
+    private fun armNetworkResume(
+        videoId: String,
+        positionMs: Long,
+        expectedLoadSeq: Long,
+    ) {
+        val cm = appContext.getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        synchronized(networkResumeLock) {
+            pendingNetworkResume = PendingNetworkResume(videoId, positionMs, expectedLoadSeq)
+            if (networkResumeCallback != null) return
+            val cb =
+                object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) {
+                        triggerPendingNetworkResume()
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: android.net.Network,
+                        networkCapabilities: android.net.NetworkCapabilities,
+                    ) {
+                        if (networkCapabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            triggerPendingNetworkResume()
+                        }
+                    }
+                }
+            val request =
+                android.net.NetworkRequest
+                    .Builder()
+                    .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+            runCatching {
+                cm.registerNetworkCallback(request, cb)
+                networkResumeCallback = cb
+                Logger.i(TAG, "Network offline: armed auto-resume for $videoId at ${positionMs}ms")
+            }.onFailure {
+                Logger.w(TAG, "Failed to register network auto-resume callback: ${it.message}")
+            }
+        }
+    }
+
+    private fun triggerPendingNetworkResume() {
+        val pending =
+            synchronized(networkResumeLock) {
+                val p = pendingNetworkResume ?: return
+                pendingNetworkResume = null
+                unregisterNetworkCallbackLocked()
+                p
+            }
+        coroutineScope.launch {
+            // Brief settle for DNS/routing after Wi-Fi or cellular comes back.
+            delay(350L)
+            val targetIndex =
+                synchronized(playlistLock) {
+                    if (loadSeq.get() == pending.expectedLoadSeq &&
+                        playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId == pending.videoId
+                    ) {
+                        localCurrentMediaItemIndex
+                    } else {
+                        -1
+                    }
+                }
+            if (targetIndex < 0) return@launch
+            Logger.i(TAG, "Network restored: auto-resuming ${pending.videoId} at ${pending.positionMs}ms")
+            retryCount = 0
+            streamRepository.invalidateFormat(pending.videoId)
+            streamRepository.invalidateFormat("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}${pending.videoId}")
+            precachedPlayers.remove(pending.videoId)?.player?.release()
+            loadAndPlayTrackInternal(targetIndex, pending.positionMs, shouldPlay = true)
+        }
+    }
+
+    private fun clearPendingNetworkResume() {
+        synchronized(networkResumeLock) {
+            pendingNetworkResume = null
+            unregisterNetworkCallbackLocked()
+        }
+    }
+
+    private fun unregisterNetworkCallbackLocked() {
+        val cb = networkResumeCallback ?: return
+        networkResumeCallback = null
+        runCatching {
+            appContext.getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
+    }
 
     // ========== AutoMix Metadata Cache ==========
     // videoId -> audio analysis data from Tidal (populated externally when 320kbps stream is fetched)
@@ -731,11 +827,14 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                     DefaultLoadControl
                         .Builder()
                         .setBufferDurationsMs(
-                            30_000,
-                            60_000,
+                            // Buffer up to 4 minutes ahead on Android so unstable Wi-Fi/data drops never cut the song.
+                            90_000,
+                            240_000,
                             0,
                             500,
-                        ).build(),
+                        ).setBackBuffer(30_000, true)
+                        .setPrioritizeTimeOverSizeThresholds(true)
+                        .build(),
                 ).setWakeMode(C.WAKE_MODE_NETWORK)
                 .setHandleAudioBecomingNoisy(true)
                 .setSeekForwardIncrementMs(5000)
@@ -822,6 +921,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     }
 
     override fun pause() {
+        clearPendingNetworkResume()
         Logger.d(TAG, "pause() called (state: $internalState, playWhenReady: $internalPlayWhenReady)")
         castRemotePlayer?.let { remote ->
             internalPlayWhenReady = false
@@ -878,6 +978,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     }
 
     override fun stop() {
+        clearPendingNetworkResume()
         castRemotePlayer?.let { remote ->
             remote.stop()
             return
@@ -1771,6 +1872,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     // ========== Release Resources ==========
 
     override fun release() {
+        clearPendingNetworkResume()
         eightDOrbit.setPlaying(false)
         AudioVisualizerBus.reset()
         // Cancel all ongoing jobs
@@ -2216,6 +2318,14 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                             return
                         }
                         Logger.w(TAG, "Max retries ($maxRetryCount) exhausted for $currentVideoId")
+                        if (error.isNetworkDropoutError()) {
+                            armNetworkResume(
+                                videoId = currentVideoId,
+                                positionMs = cachedPosition.coerceAtLeast(0L),
+                                expectedLoadSeq = retrySeq,
+                            )
+                            return
+                        }
                     }
 
                     propagatePlayerError(error)
@@ -3648,6 +3758,12 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
             errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
             errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+
+    private fun PlaybackException.isNetworkDropoutError(): Boolean =
+        errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+            errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            errorCode == PlaybackException.ERROR_CODE_TIMEOUT
 
     private fun clearPrecacheExceptCurrentInternal() {
         Logger.d(TAG, "Clearing precache")
