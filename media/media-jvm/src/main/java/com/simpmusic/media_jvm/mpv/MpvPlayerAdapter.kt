@@ -1795,9 +1795,9 @@ class MpvPlayerAdapter internal constructor(
         mirrorLastSeekAtMs[deviceId] = System.currentTimeMillis()
         val mirror =
             if (playerFactory != null) {
-                playerFactory.invoke(true, 60, false)
+                playerFactory.invoke(true, 30, false)
             } else {
-                MpvPlayer.create(audioOnly = true, networkCacheSeconds = 60, liveStream = false)
+                MpvPlayer.create(audioOnly = true, networkCacheSeconds = 30, liveStream = false, mirrorMode = true)
             } ?: return null
         mirror.setAudioDevice(deviceId)
         mirror.setMute(false)
@@ -1833,7 +1833,8 @@ class MpvPlayerAdapter internal constructor(
     ) {
         lastLoadedPlaybackUrl = url
         if (secondaryOutputIds.isEmpty()) return
-        for (id in secondaryOutputIds.toList()) {
+        for ((idx, id) in secondaryOutputIds.toList().withIndex()) {
+            if (idx > 0) delay(120L)
             val existing = mirrorPlayers[id]
             val handle =
                 if (existing != null && !existing.isReleased) {
@@ -1921,7 +1922,7 @@ class MpvPlayerAdapter internal constructor(
         mirrorDriftJob =
             coroutineScope.launch {
                 while (isActive && secondaryOutputIds.isNotEmpty() && !isAdapterReleased) {
-                    delay(750L)
+                    delay(1_200L)
                     if (internalState != InternalState.PLAYING) continue
                     val primaryTime = currentPlayer?.time ?: continue
                     if (primaryTime <= 0L) continue
@@ -4418,10 +4419,10 @@ internal fun computeMirrorSyncAction(
     msSinceLastSeek: Long,
 ): MirrorSyncAction {
     val absDrift = abs(driftMs)
-    val deadbandMs = if (wasNudging) 18L else 35L
+    val deadbandMs = if (wasNudging) 25L else 45L
     if (absDrift <= deadbandMs) return MirrorSyncAction.KeepSteady
-    if (absDrift > 600L && msSinceLastSeek >= 4_000L) return MirrorSyncAction.HardSeek
-    val delta = (absDrift / 4000f).coerceIn(0.008f, 0.03f)
+    if (absDrift > 650L && msSinceLastSeek >= 4_000L) return MirrorSyncAction.HardSeek
+    val delta = (absDrift / 8000f).coerceIn(0.006f, 0.015f)
     val rate = if (driftMs > 0L) 1.0f + delta else 1.0f - delta
     return MirrorSyncAction.NudgeRate(rate)
 }

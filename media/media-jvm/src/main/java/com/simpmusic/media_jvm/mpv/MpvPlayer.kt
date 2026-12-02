@@ -336,6 +336,7 @@ class MpvPlayer private constructor(
             audioOnly: Boolean = true,
             networkCacheSeconds: Int = 10,
             liveStream: Boolean = false,
+            mirrorMode: Boolean = false,
         ): MpvPlayer? {
             val lib = MpvLibrary.INSTANCE ?: return null
             val ctx = lib.mpv_create()
@@ -426,9 +427,16 @@ class MpvPlayer private constructor(
                 option("ao", "avfoundation,")
             }
 
-            // 4-minute (240s) ahead buffer + >=30s back-buffer for non-live tracks so PC playback
-            // survives Wi-Fi/network drops seamlessly without inflating live HLS latency.
-            val aheadBufferSecs = if (liveStream) maxOf(networkCacheSeconds, 20) else maxOf(networkCacheSeconds, 240)
+            // Primary player keeps the golden 4-minute (240s) ahead buffer + 12 MB back-buffer.
+            // Secondary multi-speaker mirror handles use a lean single-threaded pipeline without
+            // heavy scaletempo2 WSOLA pitch-shifting + 0.75s WASAPI buffer so 3, 4, or 5+ speakers
+            // play simultaneously without saturating the 2-core affinity cap or starving YouTube CDN.
+            val aheadBufferSecs =
+                when {
+                    mirrorMode -> maxOf(networkCacheSeconds, 30)
+                    liveStream -> maxOf(networkCacheSeconds, 20)
+                    else -> maxOf(networkCacheSeconds, 240)
+                }
             option("cache", "yes")
             option("cache-secs", aheadBufferSecs.toString())
             optionalOption("cache-pause", "no")
@@ -436,8 +444,12 @@ class MpvPlayer private constructor(
             optionalOption("demuxer-readahead-secs", aheadBufferSecs.toString())
             optionalOption("demuxer-lavf-probesize", "32768")
             optionalOption("demuxer-lavf-analyzeduration", "0.05")
-            optionalOption("audio-buffer", "0.50")
+            optionalOption("audio-buffer", if (mirrorMode) "0.75" else "0.50")
             optionalOption("audio-exclusive", "no")
+            if (mirrorMode) {
+                optionalOption("audio-pitch-correction", "no")
+                optionalOption("ad-lavc-threads", "1")
+            }
             optionalOption("network-timeout", "15")
             if (System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) {
                 val driverFile = java.io.File(System.getProperty("user.home"), ".simpmusic/audio-driver.conf")
@@ -450,10 +462,11 @@ class MpvPlayer private constructor(
                 }
             }
 
-            // 48 MB forward + 12 MB back-buffer comfortably holds 4+ minutes ahead and >30s back
-            // of high-bitrate audio (320 kbps ≈ 2.4 MB/min) while keeping dual crossfade handles bounded.
-            option("demuxer-max-bytes", (48 * 1024 * 1024).toString())
-            option("demuxer-max-back-bytes", (12 * 1024 * 1024).toString())
+            // Primary: 48 MB forward + 12 MB back-buffer; mirrors: 8 MB forward + 2 MB back-buffer.
+            val maxBytes = if (mirrorMode) 8 * 1024 * 1024 else 48 * 1024 * 1024
+            val maxBackBytes = if (mirrorMode) 2 * 1024 * 1024 else 12 * 1024 * 1024
+            option("demuxer-max-bytes", maxBytes.toString())
+            option("demuxer-max-back-bytes", maxBackBytes.toString())
 
             // VLC ":http-reconnect".
             //

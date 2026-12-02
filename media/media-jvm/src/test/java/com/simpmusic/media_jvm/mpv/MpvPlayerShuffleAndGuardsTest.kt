@@ -350,14 +350,14 @@ class MpvPlayerShuffleAndGuardsTest {
 
     @Test
     fun mirrorSyncUsesInaudibleRateNudgeInsteadOfStutterSeekLoop() {
-        assertEquals(MirrorSyncAction.KeepSteady, computeMirrorSyncAction(driftMs = 30L, wasNudging = false, msSinceLastSeek = 10_000L))
-        assertEquals(MirrorSyncAction.KeepSteady, computeMirrorSyncAction(driftMs = -15L, wasNudging = true, msSinceLastSeek = 10_000L))
+        assertEquals(MirrorSyncAction.KeepSteady, computeMirrorSyncAction(driftMs = 40L, wasNudging = false, msSinceLastSeek = 10_000L))
+        assertEquals(MirrorSyncAction.KeepSteady, computeMirrorSyncAction(driftMs = -20L, wasNudging = true, msSinceLastSeek = 10_000L))
 
         val behind = computeMirrorSyncAction(driftMs = 120L, wasNudging = false, msSinceLastSeek = 10_000L) as MirrorSyncAction.NudgeRate
-        assertTrue(behind.rate > 1.0f && behind.rate <= 1.03f)
+        assertTrue(behind.rate > 1.0f && behind.rate <= 1.015f)
 
         val ahead = computeMirrorSyncAction(driftMs = -200L, wasNudging = false, msSinceLastSeek = 10_000L) as MirrorSyncAction.NudgeRate
-        assertTrue(ahead.rate < 1.0f && ahead.rate >= 0.97f)
+        assertTrue(ahead.rate < 1.0f && ahead.rate >= 0.985f)
 
         // Massive drift inside 4s seek cooldown must nudge smoothly instead of double-seeking.
         assertTrue(computeMirrorSyncAction(driftMs = 900L, wasNudging = false, msSinceLastSeek = 1_500L) is MirrorSyncAction.NudgeRate)
