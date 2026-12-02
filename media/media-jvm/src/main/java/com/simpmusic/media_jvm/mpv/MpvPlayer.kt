@@ -426,12 +426,14 @@ class MpvPlayer private constructor(
                 option("ao", "avfoundation,")
             }
 
-            // VLC "--network-caching=10000" / ":network-caching=15000".
+            // 4-minute (240s) ahead buffer + >=30s back-buffer for non-live tracks so PC playback
+            // survives Wi-Fi/network drops seamlessly without inflating live HLS latency.
+            val aheadBufferSecs = if (liveStream) maxOf(networkCacheSeconds, 20) else maxOf(networkCacheSeconds, 240)
             option("cache", "yes")
-            option("cache-secs", maxOf(networkCacheSeconds, 20).toString())
+            option("cache-secs", aheadBufferSecs.toString())
             optionalOption("cache-pause", "no")
             optionalOption("cache-pause-initial", "no")
-            optionalOption("demuxer-readahead-secs", "20")
+            optionalOption("demuxer-readahead-secs", aheadBufferSecs.toString())
             optionalOption("demuxer-lavf-probesize", "32768")
             optionalOption("demuxer-lavf-analyzeduration", "0.05")
             optionalOption("audio-buffer", "0.50")
@@ -448,13 +450,10 @@ class MpvPlayer private constructor(
                 }
             }
 
-            // cache-secs alone is only a target; the hard ceiling is demuxer-max-bytes, whose
-            // default is 150 MB forward plus a back-buffer. Two handles exist at once during a
-            // crossfade, so the default lets the demuxer alone account for several hundred MB of
-            // resident memory. 32 MB covers cache-secs of audio comfortably — a 320 kbps stream
-            // is 2.4 MB per minute — and mpv simply refills more often if it ever runs short.
-            option("demuxer-max-bytes", (32 * 1024 * 1024).toString())
-            option("demuxer-max-back-bytes", (8 * 1024 * 1024).toString())
+            // 48 MB forward + 12 MB back-buffer comfortably holds 4+ minutes ahead and >30s back
+            // of high-bitrate audio (320 kbps ≈ 2.4 MB/min) while keeping dual crossfade handles bounded.
+            option("demuxer-max-bytes", (48 * 1024 * 1024).toString())
+            option("demuxer-max-back-bytes", (12 * 1024 * 1024).toString())
 
             // VLC ":http-reconnect".
             //
@@ -466,9 +465,9 @@ class MpvPlayer private constructor(
             option(
                 "stream-lavf-o",
                 if (liveStream) {
-                    "reconnect=1,reconnect_delay_max=30"
+                    "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=30"
                 } else {
-                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=30"
+                    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=30"
                 },
             )
 
