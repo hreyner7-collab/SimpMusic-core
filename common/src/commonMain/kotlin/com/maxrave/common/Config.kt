@@ -355,9 +355,9 @@ object QUALITY {
      * write. The stored text is replaced the next time the user picks an entry themselves.
      */
     fun normalize(saved: String?): String {
-        val label = saved ?: return items[0].toString()
+        val label = saved ?: return items[2].toString()
         if (items.any { it.toString() == label }) return label
-        return LEGACY_ITEMS[label] ?: items[0].toString()
+        return LEGACY_ITEMS[label] ?: items[2].toString()
     }
 
     /** The itag a stored label selects. Goes through [normalize], so older labels still resolve. */

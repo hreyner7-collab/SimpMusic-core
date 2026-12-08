@@ -234,6 +234,7 @@ interface MpvPlayerHandle {
 class MpvPlayer private constructor(
     private val ctx: Pointer,
     private val lib: MpvLibrary,
+    private val mirrorMode: Boolean = false,
     /**
      * The video frame source, or null for an audio-only handle. Drives mpv's software render
      * API and publishes finished frames for Compose to draw — the successor of the
@@ -446,9 +447,16 @@ class MpvPlayer private constructor(
             optionalOption("demuxer-lavf-analyzeduration", "0.05")
             optionalOption("audio-buffer", if (mirrorMode) "0.75" else "0.50")
             optionalOption("audio-exclusive", "no")
+            // Studio-grade 32-bit float internal audio pipeline + clean stereo downmix headroom.
+            // On the primary player (!mirrorMode), also enable SoXR linear-phase resampling to
+            // eliminate aliasing when converting 48 kHz Opus to 44.1 / 96 kHz Windows DACs.
+            optionalOption("audio-format", "float")
+            optionalOption("audio-normalize-downmix", "yes")
             if (mirrorMode) {
                 optionalOption("audio-pitch-correction", "no")
                 optionalOption("ad-lavc-threads", "1")
+            } else {
+                optionalOption("audio-swresample-o", "resampler=soxr,precision=20")
             }
             optionalOption("network-timeout", "15")
             if (System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) {
@@ -567,7 +575,7 @@ class MpvPlayer private constructor(
                 }
             }
 
-            return MpvPlayer(ctx, lib, frameSource).also {
+            return MpvPlayer(ctx, lib, mirrorMode, frameSource).also {
                 it.start()
             }
         }
@@ -806,6 +814,9 @@ class MpvPlayer private constructor(
                 // Also fires after every seek, so it can't stand in for vlcj's playing() on its
                 // own — it only marks "output has (re)started"; the pause flag decides the rest.
                 playbackRestarted = true
+                if (!mirrorMode && !studioMasteringInstalled && !studioMasteringRejected) {
+                    applyAudioFilters()
+                }
                 listener?.restarted(this)
                 maybeEmitPlayState()
             }
@@ -1190,6 +1201,8 @@ class MpvPlayer private constructor(
     private var eightDInstalled = false
     private var eightDInstalledAtNanos = 0L
     private var eightDRejected = false
+    private var studioMasteringInstalled = false
+    private var studioMasteringRejected = false
     private var playedSinceLoad = false
 
     /**
@@ -1270,14 +1283,40 @@ class MpvPlayer private constructor(
      * transition would be the one thing in the mix that refuses to fade. 8D is last, after the
      * speed change.
      */
+    private fun studioMasteringEntry(): String? {
+        if (mirrorMode || studioMasteringRejected || !playbackRestarted) return null
+        return "@studio:lavfi=[" +
+            "lowshelf=f=60:g=1.8:width_type=q:w=0.71," +
+            "equalizer=f=260:g=-1.0:width_type=q:w=1.05," +
+            "equalizer=f=3200:g=1.3:width_type=q:w=0.85," +
+            "highshelf=f=11500:g=2.2:width_type=q:w=0.71," +
+            "stereotools=slev=1.12," +
+            "alimiter=limit=0.97:attack=3:release=40:level=disabled]"
+    }
+
     private fun applyAudioFilters(): Boolean {
-        val others = listOfNotNull(eqEntry, karaokeEntry) + fxEntries + crossfadeEntries
+        val base = listOfNotNull(eqEntry, karaokeEntry) + fxEntries
+        val studio = listOfNotNull(studioMasteringEntry())
+        val others = base + studio + crossfadeEntries
         val eightD = eightDEntries()
         if (writeAf((others + eightD).joinToString(","))) {
+            studioMasteringInstalled = studio.isNotEmpty()
             eightDInstalled = eightD.isNotEmpty()
             if (eightDInstalled) eightDInstalledAtNanos = System.nanoTime()
             eightDFadeIn = false
             return true
+        }
+        // If studio mastering was rejected on this libmpv build, retry without it so playback & EQ stay intact.
+        if (studio.isNotEmpty()) {
+            val withoutStudio = base + crossfadeEntries
+            if (writeAf((withoutStudio + eightD).joinToString(","))) {
+                studioMasteringRejected = true
+                eightDInstalled = eightD.isNotEmpty()
+                if (eightDInstalled) eightDInstalledAtNanos = System.nanoTime()
+                eightDFadeIn = false
+                Logger.w(TAG, "Studio mastering filter rejected by libmpv; continuing cleanly without it")
+                return true
+            }
         }
         // Every writer comes through here, and the af property also owns EQ/reverb/crossfade: a
         // refused 8D entry must not take them down. Blame 8D only if the chain works without it.
