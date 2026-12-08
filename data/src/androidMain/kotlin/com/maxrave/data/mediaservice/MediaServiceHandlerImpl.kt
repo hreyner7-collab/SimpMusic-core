@@ -935,20 +935,24 @@ internal class MediaServiceHandlerImpl(
     }
 
     private fun updateNextPreviousTrackAvailability() {
-        _controlState.value =
-            _controlState.value.copy(
-                isNextAvailable = player.hasNextMediaItem(),
-                // On the first track of the queue Previous restarts it, so the button stays usable there,
-                // except under Repeat All in a radio or a mix, where it would wrap round to the end of a
-                // queue that keeps loading more.
-                isPreviousAvailable =
-                    (player.hasPreviousMediaItem() || currentOrderIndex() == 0) &&
-                        !(
-                            player.repeatMode == PlayerConstants.REPEAT_MODE_ALL &&
-                                currentOrderIndex() == 0 &&
-                                queueData.value.data.playlistId?.isEndlessQueueId() == true
-                        ),
+        val itemCount = player.mediaItemCount
+        val orderIdx = currentOrderIndex()
+        val hasNext =
+            player.hasNextMediaItem() ||
+                (itemCount > 1 && orderIdx in 0 until itemCount - 1)
+        val hasPrev =
+            (player.hasPreviousMediaItem() || orderIdx == 0) &&
+                !(
+                    player.repeatMode == PlayerConstants.REPEAT_MODE_ALL &&
+                        orderIdx == 0 &&
+                        queueData.value.data.playlistId?.isEndlessQueueId() == true
+                )
+        _controlState.update {
+            it.copy(
+                isNextAvailable = hasNext,
+                isPreviousAvailable = hasPrev,
             )
+        }
     }
 
     private fun addMediaItemNotSet(
@@ -967,6 +971,7 @@ internal class MediaServiceHandlerImpl(
     ) {
         player.moveMediaItem(fromIndex, newIndex)
         _currentSongIndex.value = player.currentMediaItemIndex
+        updateNextPreviousTrackAvailability()
     }
 
     private fun skipSegment(position: Long) {
@@ -1431,6 +1436,7 @@ internal class MediaServiceHandlerImpl(
         playWhenReady: Boolean,
     ) {
         player.setMediaItem(mediaItem, playWhenReady)
+        updateNextPreviousTrackAvailability()
     }
 
     override fun clearMediaItems() {
@@ -3014,6 +3020,7 @@ internal class MediaServiceHandlerImpl(
             PlayerConstants.STATE_READY -> {
                 Logger.d(TAG, "onPlaybackStateChanged: Ready")
                 _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
+                updateNextPreviousTrackAvailability()
             }
 
             else -> {
@@ -3026,7 +3033,8 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
-        _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
+        _controlState.update { it.copy(isPlaying = isPlaying) }
+        updateNextPreviousTrackAvailability()
         if (isPlaying) {
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
@@ -3315,6 +3323,7 @@ internal class MediaServiceHandlerImpl(
         super.onTimelineChanged(list, reason)
         Logger.d(TAG, "onTimelineChanged: Reason: $reason, Items: ${list.size}")
         reorderShuffledQueue(list)
+        updateNextPreviousTrackAvailability()
     }
 
     override fun onCastStateChanged(castState: GenericCastState) {
