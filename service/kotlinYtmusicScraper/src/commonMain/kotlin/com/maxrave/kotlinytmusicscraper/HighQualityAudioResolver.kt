@@ -76,6 +76,7 @@ internal object HighQualityAudioResolver {
             RegexOption.IGNORE_CASE,
         )
     private val featTailRegex = Regex("""\s+(feat\.?|ft\.?)\s+.*$""", RegexOption.IGNORE_CASE)
+    private val channelNoiseRegex = Regex("""(\s*-\s*Topic$|vevo$|official$)""", RegexOption.IGNORE_CASE)
     private val nonAlnumRegex = Regex("""[^a-z0-9\s]""")
     private val multiSpaceRegex = Regex("""\s+""")
 
@@ -86,26 +87,46 @@ internal object HighQualityAudioResolver {
         durationSeconds: Int,
     ): VerifiedHighQualityStream? {
         if (title.isBlank() || durationSeconds !in 20..900) return null
-        val cleanTitle = cleanQueryPiece(title)
-        val cleanAuthor = cleanQueryPiece(author.replace(Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE), ""))
+
+        // Split "Artist - Track Title" YouTube uploads into real artist + title.
+        val (effectiveTitle, effectiveAuthor) = extractTitleAndAuthor(title, author)
+        val cleanTitle = cleanQueryPiece(effectiveTitle)
+        val cleanAuthor = cleanQueryPiece(effectiveAuthor.replace(channelNoiseRegex, ""))
         if (cleanTitle.isBlank()) return null
 
-        val query =
+        val primaryQuery =
             if (cleanAuthor.isNotBlank() && !cleanTitle.contains(cleanAuthor, ignoreCase = true)) {
                 "$cleanTitle $cleanAuthor"
             } else {
                 cleanTitle
             }
+        val queries =
+            buildList {
+                add(primaryQuery)
+                if (cleanTitle != primaryQuery && cleanTitle.length >= 4) {
+                    add(cleanTitle)
+                }
+            }
 
-        // Race all mirrors in parallel so the fastest verified 320 kbps match wins immediately.
-        return withTimeoutOrNull(2400L) {
+        // Race mirrors x queries in parallel so the fastest verified 320 kbps match wins immediately.
+        return withTimeoutOrNull(2600L) {
             coroutineScope {
                 val jobs =
-                    mirrors.map { mirror ->
-                        async {
-                            val candidates = fetchCandidates(httpClient, mirror, query)
-                            val best = selectBestCandidate(title, author, durationSeconds, candidates) ?: return@async null
-                            verifyStream(httpClient, best)
+                    mirrors.flatMap { mirror ->
+                        queries.map { q ->
+                            async {
+                                val candidates = fetchCandidates(httpClient, mirror, q)
+                                val best =
+                                    selectBestCandidate(
+                                        ytTitle = effectiveTitle,
+                                        ytAuthor = effectiveAuthor,
+                                        rawYtTitle = title,
+                                        rawYtAuthor = author,
+                                        ytDurationSec = durationSeconds,
+                                        candidates = candidates,
+                                    ) ?: return@async null
+                                verifyStream(httpClient, best)
+                            }
                         }
                     }
                 val pending = jobs.toMutableList()
@@ -129,6 +150,24 @@ internal object HighQualityAudioResolver {
         }
     }
 
+    internal fun extractTitleAndAuthor(
+        title: String,
+        author: String,
+    ): Pair<String, String> {
+        val decodedTitle = decodeHtmlEntities(title).trim()
+        val decodedAuthor = decodeHtmlEntities(author).trim()
+        val dashIdx = decodedTitle.indexOf(" - ")
+        if (dashIdx > 1 && dashIdx < decodedTitle.length - 4) {
+            val left = decodedTitle.substring(0, dashIdx).trim()
+            val right = decodedTitle.substring(dashIdx + 3).trim()
+            if (left.isNotEmpty() && right.isNotEmpty()) {
+                val combinedAuthor = if (decodedAuthor.isBlank()) left else "$left, $decodedAuthor"
+                return right to combinedAuthor
+            }
+        }
+        return decodedTitle to decodedAuthor
+    }
+
     private suspend fun fetchCandidates(
         httpClient: HttpClient,
         endpoint: String,
@@ -136,10 +175,10 @@ internal object HighQualityAudioResolver {
     ): List<ExternalTrackCandidate> =
         runCatching {
             val response =
-                withTimeoutOrNull(1600L) {
+                withTimeoutOrNull(1700L) {
                     httpClient.get(endpoint) {
                         parameter("query", query)
-                        parameter("limit", "10")
+                        parameter("limit", "12")
                     }
                 } ?: return emptyList()
             if (response.status.value !in 200..299) return emptyList()
@@ -200,10 +239,12 @@ internal object HighQualityAudioResolver {
         ytAuthor: String,
         ytDurationSec: Int,
         candidates: List<ExternalTrackCandidate>,
+        rawYtTitle: String = ytTitle,
+        rawYtAuthor: String = ytAuthor,
     ): ExternalTrackCandidate? {
         val normYtTitle = normalizeTitle(ytTitle)
-        val normYtAuthor = normalizeText(ytAuthor.replace(Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE), ""))
-        val combinedYtContext = normalizeText("$ytTitle $ytAuthor")
+        val normYtAuthor = normalizeText(ytAuthor.replace(channelNoiseRegex, ""))
+        val combinedYtContext = normalizeText("$rawYtTitle $rawYtAuthor $ytTitle $ytAuthor")
         if (normYtTitle.isBlank()) return null
 
         var best: ExternalTrackCandidate? = null
@@ -211,33 +252,38 @@ internal object HighQualityAudioResolver {
 
         for (c in candidates) {
             val durDiff = abs(c.durationSec - ytDurationSec)
-            if (durDiff > 4) continue
-            if (hasVariantConflict(ytTitle, c.title)) continue
+            if (durDiff > 12) continue
+            if (hasVariantConflict(rawYtTitle, c.title)) continue
 
             val normCandTitle = normalizeTitle(c.title)
             if (normCandTitle.isBlank()) continue
 
+            val exactTitle = normCandTitle == normYtTitle
             val titleScore =
                 when {
-                    normCandTitle == normYtTitle -> 100
+                    exactTitle -> 100
                     normYtTitle.contains(normCandTitle) && normCandTitle.length * 100 >= normYtTitle.length * 65 -> 80
                     normCandTitle.contains(normYtTitle) && normYtTitle.length * 100 >= normCandTitle.length * 65 -> 75
                     else -> 0
                 }
             if (titleScore == 0) continue
 
+            // Partial title matches still require tight ±5s duration match; exact title + artist
+            // matches allow up to ±12s (common when YouTube plays a music video with intro/outro).
+            if (!exactTitle && durDiff > 5) continue
+
             val artistMatches =
                 c.artists.any { artist ->
                     val normArtist = normalizeText(artist)
                     if (normArtist.length < 2) return@any false
                     normYtAuthor.contains(normArtist) ||
-                        normArtist.contains(normYtAuthor).and(normYtAuthor.length >= 2) ||
+                        (normYtAuthor.length >= 2 && normArtist.contains(normYtAuthor)) ||
                         combinedYtContext.contains(normArtist) ||
                         sharesArtistToken(normYtAuthor, normArtist)
                 }
             if (!artistMatches) continue
 
-            val score = titleScore - (durDiff * 5)
+            val score = titleScore - (durDiff * 4)
             if (score > bestScore) {
                 bestScore = score
                 best = c
@@ -252,7 +298,7 @@ internal object HighQualityAudioResolver {
     ): VerifiedHighQualityStream? =
         runCatching {
             val head =
-                withTimeoutOrNull(1200L) {
+                withTimeoutOrNull(1300L) {
                     httpClient.head(candidate.url320)
                 } ?: return null
             if (head.status.value !in 200..206) return null
