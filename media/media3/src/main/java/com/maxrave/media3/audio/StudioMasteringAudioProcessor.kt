@@ -37,9 +37,11 @@ import kotlin.math.tanh
 @UnstableApi
 class StudioMasteringAudioProcessor(
     private val enabled: () -> Boolean = { true },
+    private val outputFloat: Boolean = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q,
 ) : BaseAudioProcessor() {
     private var sampleRate = 0
     private var channelCount = 0
+    private var inputEncoding = C.ENCODING_INVALID
 
     // 5 biquad stages: [b0, b1, b2, a1, a2] per stage
     private var coeffs = DoubleArray(STAGE_COUNT * 5)
@@ -67,7 +69,8 @@ class StudioMasteringAudioProcessor(
     private var rngState: Int = 0x5A17_9C3B
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
+        val enc = inputAudioFormat.encoding
+        if ((enc != C.ENCODING_PCM_16BIT && enc != C.ENCODING_PCM_FLOAT) ||
             inputAudioFormat.sampleRate <= 0 ||
             inputAudioFormat.channelCount <= 0
         ) {
@@ -75,6 +78,7 @@ class StudioMasteringAudioProcessor(
         }
         sampleRate = inputAudioFormat.sampleRate
         channelCount = inputAudioFormat.channelCount
+        inputEncoding = enc
         val fs = sampleRate.toDouble()
         coeffs = buildMasteringCoeffs(fs)
         state = DoubleArray(channelCount * STAGE_COUNT * 4)
@@ -88,7 +92,8 @@ class StudioMasteringAudioProcessor(
         gainSmoothAlpha = exp(-1.0 / (fs * SOUND_CHECK_GAIN_TAU_SEC))
         rmsEnergy = SOUND_CHECK_TARGET_ENERGY
         currentSoundCheckGain = 1.0
-        return inputAudioFormat
+        val outEncoding = if (outputFloat) C.ENCODING_PCM_FLOAT else C.ENCODING_PCM_16BIT
+        return AudioProcessor.AudioFormat(sampleRate, channelCount, outEncoding)
     }
 
     override fun onFlush() {
@@ -115,24 +120,32 @@ class StudioMasteringAudioProcessor(
         val remaining = inputBuffer.remaining()
         if (remaining == 0) return
 
-        val out = replaceOutputBuffer(remaining).order(ByteOrder.LITTLE_ENDIAN)
+        val inBytesPerSample = if (inputEncoding == C.ENCODING_PCM_FLOAT) 4 else 2
+        val outBytesPerSample = if (outputFloat) 4 else 2
+        val inBuf = inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
+        val inFrameSize = channelCount * inBytesPerSample
+        val frameCount = if (inFrameSize > 0) remaining / inFrameSize else 0
+        val outSize = frameCount * channelCount * outBytesPerSample
+        val out = replaceOutputBuffer(outSize).order(ByteOrder.LITTLE_ENDIAN)
+
         if (!enabled() || sampleRate <= 0 || channelCount <= 0) {
-            out.put(inputBuffer)
+            for (i in 0 until frameCount * channelCount) {
+                val sample = if (inputEncoding == C.ENCODING_PCM_FLOAT) inBuf.float.toDouble() else inBuf.short.toDouble() * INV_PCM16_SCALE
+                if (outputFloat) out.putFloat(sample.toFloat()) else out.putShort(quantizeWithTpdf(sample))
+            }
+            inBuf.position(inBuf.limit())
             out.flip()
             return
         }
 
-        val inBuf = inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
-        val frameSize = channelCount * 2
-        val frameCount = remaining / frameSize
         val c = coeffs
         val s = state
         val isStereo = channelCount == 2
 
         for (f in 0 until frameCount) {
             if (isStereo) {
-                val rawL = inBuf.short.toDouble() * INV_PCM16_SCALE
-                val rawR = inBuf.short.toDouble() * INV_PCM16_SCALE
+                val rawL = if (inputEncoding == C.ENCODING_PCM_FLOAT) inBuf.float.toDouble() else inBuf.short.toDouble() * INV_PCM16_SCALE
+                val rawR = if (inputEncoding == C.ENCODING_PCM_FLOAT) inBuf.float.toDouble() else inBuf.short.toDouble() * INV_PCM16_SCALE
                 val scGain = updateSoundCheckGain(0.5 * (rawL * rawL + rawR * rawR))
                 var l = rawL * scGain
                 var r = rawR * scGain
@@ -155,21 +168,29 @@ class StudioMasteringAudioProcessor(
                 l = softLimitSample(mid + side)
                 r = softLimitSample(mid - side)
 
-                out.putShort(quantizeWithTpdf(l))
-                out.putShort(quantizeWithTpdf(r))
+                if (outputFloat) {
+                    out.putFloat(l.toFloat())
+                    out.putFloat(r.toFloat())
+                } else {
+                    out.putShort(quantizeWithTpdf(l))
+                    out.putShort(quantizeWithTpdf(r))
+                }
             } else {
                 for (ch in 0 until channelCount) {
-                    var sample = inBuf.short.toDouble() * INV_PCM16_SCALE
+                    val raw = if (inputEncoding == C.ENCODING_PCM_FLOAT) inBuf.float.toDouble() else inBuf.short.toDouble() * INV_PCM16_SCALE
+                    var sample = raw
                     sample = processChannelBiquads(sample, ch, c, s)
                     sample += computeAirSheen(sample, ch)
                     sample = softLimitSample(sample)
-                    out.putShort(quantizeWithTpdf(sample))
+                    if (outputFloat) {
+                        out.putFloat(sample.toFloat())
+                    } else {
+                        out.putShort(quantizeWithTpdf(sample))
+                    }
                 }
             }
         }
-        while (inBuf.hasRemaining()) {
-            out.put(inBuf.get())
-        }
+        inBuf.position(inBuf.limit())
         out.flip()
     }
 

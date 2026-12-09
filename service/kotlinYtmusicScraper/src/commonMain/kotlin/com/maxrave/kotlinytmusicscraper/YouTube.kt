@@ -1780,8 +1780,14 @@ class YouTube {
                         }
                     val raced = racedDeferred.await()
                     // Zero-wait fast path: once a playable stream winner arrives with videoDetails, do not
-                    // block playback on a slow WEB_REMIX call — give WEB_REMIX at most 120ms if still running.
-                    val webWaitMs = if (raced != null && raced.videoDetails != null) 120L else 1800L
+                    // block playback on a slow WEB_REMIX call — give WEB_REMIX up to 900ms when signed in
+                    // (so YouTube Music Premium 256k Opus isn't dropped), or 120ms when anonymous.
+                    val webWaitMs =
+                        when {
+                            raced == null || raced.videoDetails == null -> 1800L
+                            !cookie.isNullOrBlank() -> 900L
+                            else -> 120L
+                        }
                     val webRemixRes =
                         kotlinx.coroutines.withTimeoutOrNull(webWaitMs) { webRemixDeferred.await() }
                             .also { webRemixDeferred.cancel() }

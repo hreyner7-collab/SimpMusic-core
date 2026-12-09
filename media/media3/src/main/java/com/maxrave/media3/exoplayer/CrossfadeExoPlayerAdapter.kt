@@ -798,7 +798,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                 // before spatial effects spread them. Then the crossfade filter
                                 // sweeps the tails, and sleep fade is the master attenuation; only
                                 // the 8D pan and pass-through visualizer tap come after Sonic.
-                                arrayOf(equalizer, karaoke, echo, reverb, widen, studioMastering, crossfadeFilter, sleepFade),
+                                arrayOf(equalizer, karaoke, echo, reverb, widen, crossfadeFilter, sleepFade),
                                 SilenceSkippingAudioProcessor(
                                     2_000_000,
                                     (20_000 / 2_000_000).toFloat(),
@@ -813,7 +813,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                 // duration even when playback speed or DJ tempo changes.
                                 // DefaultAudioSink builds its pipeline from getAudioProcessors()
                                 // (media3 1.11.1 DefaultAudioSink.java:759).
-                                private val processorsWithEightD = super.getAudioProcessors() + eightD + visualizer
+                                private val processorsWithEightD = super.getAudioProcessors() + studioMastering + eightD + visualizer
 
                                 override fun getAudioProcessors(): Array<AudioProcessor> = processorsWithEightD
                             },

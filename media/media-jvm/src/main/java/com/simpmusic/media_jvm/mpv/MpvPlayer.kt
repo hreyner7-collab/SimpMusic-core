@@ -459,6 +459,7 @@ class MpvPlayer private constructor(
                 optionalOption("audio-resample-linear", "no")
                 optionalOption("audio-swresample-o", "resampler=soxr,precision=33,cheby=1,cutoff=1.0")
                 optionalOption("dither-depth", "auto")
+                optionalOption("gapless-audio", "yes")
                 optionalOption("replaygain", "track")
                 optionalOption("replaygain-clip", "no")
                 optionalOption("volume-max", "100")
@@ -1291,6 +1292,7 @@ class MpvPlayer private constructor(
     private fun studioMasteringEntry(): String? {
         if (mirrorMode || studioMasteringRejected || !playbackRestarted) return null
         return "@studio:lavfi=[" +
+            "dynaudnorm=f=200:g=7:m=1.5:p=0.891:s=8," +
             "highpass=f=28:poles=2," +
             "lowshelf=f=58:g=2.0:width_type=q:w=0.71," +
             "equalizer=f=240:g=-1.2:width_type=q:w=1.05," +

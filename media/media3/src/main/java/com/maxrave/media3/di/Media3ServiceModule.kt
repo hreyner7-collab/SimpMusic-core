@@ -629,6 +629,7 @@ private fun provideAudioAttributes(): AudioAttributes =
         .Builder()
         .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
         .setUsage(C.USAGE_MEDIA)
+        .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
         .build()
 
 @UnstableApi
