@@ -2431,6 +2431,17 @@ class YouTube {
      * Search Tidal official API for metadata (bpm, key, keyScale).
      * Token is managed in-memory and auto-refreshed when expired.
      */
+    suspend fun resolveHighQualityAudioStream(
+        title: String,
+        author: String,
+        durationSeconds: Int,
+    ): VerifiedHighQualityStream? =
+        ytMusic.resolveHighQualityAudioStream(
+            title = title,
+            author = author,
+            durationSeconds = durationSeconds,
+        )
+
     suspend fun searchTidalMetadata(
         query: String,
         durationSeconds: Int,

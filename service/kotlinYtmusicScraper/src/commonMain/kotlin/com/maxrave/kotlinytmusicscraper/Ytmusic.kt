@@ -1430,6 +1430,18 @@ class Ytmusic {
         return normalJson.decodeFromString(RemoteConfig.serializer(), text)
     }
 
+    internal suspend fun resolveHighQualityAudioStream(
+        title: String,
+        author: String,
+        durationSeconds: Int,
+    ): VerifiedHighQualityStream? =
+        HighQualityAudioResolver.resolve(
+            httpClient = httpClient,
+            title = title,
+            author = author,
+            durationSeconds = durationSeconds,
+        )
+
     companion object {
         private const val TIDAL_AUTH_URL = "https://auth.tidal.com/v1/oauth2/token"
         private const val TIDAL_SEARCH_URL = "https://tidal.com/v2/client-search/"

@@ -342,101 +342,175 @@ internal class StreamRepositoryImpl(
                                 url != null && youTube.isManifestUrl(url)
                             }.maxByOrNull { it.width ?: 0 } ?: formatList.find { it.itag == videoItag }
                     }
-                    // One line per resolved stream and never the URL: a googlevideo URL carries the
-                    // listener's IP address.
-                    Logger.i(
-                        "Stream",
-                        "$videoId: ${data.third}, itag ${format?.itag} ${format?.mimeType?.substringBefore(';')}" +
-                            (if (muxed) ", HLS" else "") +
-                            ", expires in ${response.streamingData?.expiresInSeconds}s",
-                    )
-                    val rangeEnd = format?.contentLength?.takeIf { it > 0 }
-                    val resolvedUrl =
-                        if (data.first != null) {
-                            if (muxed) {
-                                response.streamingData?.hlsManifestUrl
+                    val durationSecond = response.videoDetails?.lengthSeconds?.toIntOrNull()
+                    val ytBitrate = format?.bitrate ?: 0
+                    val verifiedExternal =
+                        if (
+                            !isVideo &&
+                            !muxed &&
+                            itag != ITAG.AUDIO_OPUS_LOW &&
+                            ytBitrate < 240_000 &&
+                            durationSecond != null &&
+                            durationSecond in 20..900
+                        ) {
+                            val trackTitle = response.videoDetails?.title.orEmpty()
+                            val trackAuthor = response.videoDetails?.author.orEmpty()
+                            if (trackTitle.isNotBlank()) {
+                                youTube.resolveHighQualityAudioStream(
+                                    title = trackTitle,
+                                    author = trackAuthor,
+                                    durationSeconds = durationSecond,
+                                )
                             } else {
-                                format?.url?.let { url ->
-                                    val withCpn = if (url.contains("cpn=")) url else "$url&cpn=${data.first}"
-                                    if (youTube.isManifestUrl(url) || withCpn.contains("range=") || rangeEnd == null) {
-                                        withCpn
-                                    } else {
-                                        "$withCpn&range=0-$rangeEnd"
-                                    }
-                                }
+                                null
                             }
                         } else {
-                            if (muxed) {
-                                response.streamingData?.hlsManifestUrl
+                            null
+                        }
+
+                    // One line per resolved stream and never the URL: a googlevideo URL carries the
+                    // listener's IP address.
+                    if (verifiedExternal != null) {
+                        Logger.i(
+                            "Stream",
+                            "$videoId: upgraded to ${verifiedExternal.sourceName} " +
+                                "(${verifiedExternal.bitrateBps / 1000} kbps verified, ${verifiedExternal.contentLength} bytes)",
+                        )
+                    } else {
+                        Logger.i(
+                            "Stream",
+                            "$videoId: ${data.third}, itag ${format?.itag} ${format?.mimeType?.substringBefore(';')}" +
+                                (if (muxed) ", HLS" else "") +
+                                ", expires in ${response.streamingData?.expiresInSeconds}s",
+                        )
+                    }
+                    val rangeEnd = format?.contentLength?.takeIf { it > 0 }
+                    val resolvedUrl =
+                        verifiedExternal?.url
+                            ?: if (data.first != null) {
+                                if (muxed) {
+                                    response.streamingData?.hlsManifestUrl
+                                } else {
+                                    format?.url?.let { url ->
+                                        val withCpn = if (url.contains("cpn=")) url else "$url&cpn=${data.first}"
+                                        if (youTube.isManifestUrl(url) || withCpn.contains("range=") || rangeEnd == null) {
+                                            withCpn
+                                        } else {
+                                            "$withCpn&range=0-$rangeEnd"
+                                        }
+                                    }
+                                }
                             } else {
-                                format?.url?.let { url ->
-                                    if (youTube.isManifestUrl(url) || url.contains("range=") || rangeEnd == null) {
-                                        url
-                                    } else {
-                                        "$url&range=0-$rangeEnd"
+                                if (muxed) {
+                                    response.streamingData?.hlsManifestUrl
+                                } else {
+                                    format?.url?.let { url ->
+                                        if (youTube.isManifestUrl(url) || url.contains("range=") || rangeEnd == null) {
+                                            url
+                                        } else {
+                                            "$url&range=0-$rangeEnd"
+                                        }
                                     }
                                 }
                             }
-                        }
                     if (!isDownloading && !isVideo && !muxed && resolvedUrl != null) {
                         putCachedStreamUrl(
                             streamCacheKey,
                             resolvedUrl,
-                            response.streamingData?.expiresInSeconds?.toLong() ?: 0L,
+                            if (verifiedExternal != null) 21_600L else (response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
                         )
                     }
                     // Emit stream URL immediately so playback starts without waiting for Room DB or Tidal lookup.
                     emit(resolvedUrl)
-                    val durationSecond = response.videoDetails?.lengthSeconds?.toIntOrNull()
                     backgroundScope.launch {
                         val formatEntity =
-                            NewFormatEntity(
-                                videoId = if (VIDEO_QUALITY.itags.contains(format?.itag)) "${MERGING_DATA_TYPE.VIDEO}$videoId" else videoId,
-                                itag = format?.itag ?: itag,
-                                mimeType =
-                                    Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
-                                        .find(
-                                            format?.mimeType ?: "",
-                                        )?.groupValues
-                                        ?.getOrNull(1) ?: format?.mimeType ?: "",
-                                codecs =
-                                    Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
-                                        .find(
-                                            format?.mimeType ?: "",
-                                        )?.groupValues
-                                        ?.getOrNull(2) ?: format?.mimeType ?: "",
-                                bitrate = format?.bitrate,
-                                sampleRate = format?.audioSampleRate,
-                                contentLength = format?.contentLength,
-                                loudnessDb =
-                                    response.playerConfig
-                                        ?.audioConfig
-                                        ?.loudnessDb
-                                        ?.toFloat(),
-                                lengthSeconds = response.videoDetails?.lengthSeconds?.toInt(),
-                                playbackTrackingVideostatsPlaybackUrl =
-                                    response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
-                                        "https://s.youtube.com",
-                                        "https://music.youtube.com",
-                                    ),
-                                playbackTrackingAtrUrl =
-                                    response.playbackTracking?.atrUrl?.baseUrl?.replace(
-                                        "https://s.youtube.com",
-                                        "https://music.youtube.com",
-                                    ),
-                                playbackTrackingVideostatsWatchtimeUrl =
-                                    response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
-                                        "https://s.youtube.com",
-                                        "https://music.youtube.com",
-                                    ),
-                                cpn = data.first,
-                                expiredTime = now().plusSeconds(response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
-                                audioUrl = if (muxed) response.streamingData?.hlsManifestUrl else format?.url,
-                                videoUrl = if (muxed) response.streamingData?.hlsManifestUrl else videoFormat?.url,
-                                bpm = null,
-                                musicKey = null,
-                                keyScale = null,
-                            )
+                            if (verifiedExternal != null) {
+                                NewFormatEntity(
+                                    videoId = videoId,
+                                    itag = itag,
+                                    mimeType = verifiedExternal.mimeType,
+                                    codecs = verifiedExternal.codecs,
+                                    bitrate = verifiedExternal.bitrateBps,
+                                    sampleRate = verifiedExternal.sampleRateHz,
+                                    contentLength = verifiedExternal.contentLength,
+                                    loudnessDb =
+                                        response.playerConfig
+                                            ?.audioConfig
+                                            ?.loudnessDb
+                                            ?.toFloat(),
+                                    lengthSeconds = durationSecond,
+                                    playbackTrackingVideostatsPlaybackUrl =
+                                        response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
+                                            "https://s.youtube.com",
+                                            "https://music.youtube.com",
+                                        ),
+                                    playbackTrackingAtrUrl =
+                                        response.playbackTracking?.atrUrl?.baseUrl?.replace(
+                                            "https://s.youtube.com",
+                                            "https://music.youtube.com",
+                                        ),
+                                    playbackTrackingVideostatsWatchtimeUrl =
+                                        response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
+                                            "https://s.youtube.com",
+                                            "https://music.youtube.com",
+                                        ),
+                                    cpn = data.first,
+                                    expiredTime = now().plusSeconds(21_600L),
+                                    audioUrl = verifiedExternal.url,
+                                    videoUrl = videoFormat?.url,
+                                    bpm = null,
+                                    musicKey = null,
+                                    keyScale = null,
+                                )
+                            } else {
+                                NewFormatEntity(
+                                    videoId = if (VIDEO_QUALITY.itags.contains(format?.itag)) "${MERGING_DATA_TYPE.VIDEO}$videoId" else videoId,
+                                    itag = format?.itag ?: itag,
+                                    mimeType =
+                                        Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
+                                            .find(
+                                                format?.mimeType ?: "",
+                                            )?.groupValues
+                                            ?.getOrNull(1) ?: format?.mimeType ?: "",
+                                    codecs =
+                                        Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
+                                            .find(
+                                                format?.mimeType ?: "",
+                                            )?.groupValues
+                                            ?.getOrNull(2) ?: format?.mimeType ?: "",
+                                    bitrate = format?.bitrate,
+                                    sampleRate = format?.audioSampleRate,
+                                    contentLength = format?.contentLength,
+                                    loudnessDb =
+                                        response.playerConfig
+                                            ?.audioConfig
+                                            ?.loudnessDb
+                                            ?.toFloat(),
+                                    lengthSeconds = response.videoDetails?.lengthSeconds?.toInt(),
+                                    playbackTrackingVideostatsPlaybackUrl =
+                                        response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
+                                            "https://s.youtube.com",
+                                            "https://music.youtube.com",
+                                        ),
+                                    playbackTrackingAtrUrl =
+                                        response.playbackTracking?.atrUrl?.baseUrl?.replace(
+                                            "https://s.youtube.com",
+                                            "https://music.youtube.com",
+                                        ),
+                                    playbackTrackingVideostatsWatchtimeUrl =
+                                        response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
+                                            "https://s.youtube.com",
+                                            "https://music.youtube.com",
+                                        ),
+                                    cpn = data.first,
+                                    expiredTime = now().plusSeconds(response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
+                                    audioUrl = if (muxed) response.streamingData?.hlsManifestUrl else format?.url,
+                                    videoUrl = if (muxed) response.streamingData?.hlsManifestUrl else videoFormat?.url,
+                                    bpm = null,
+                                    musicKey = null,
+                                    keyScale = null,
+                                )
+                            }
                         runCatching { insertNewFormat(formatEntity) }
                         // After TIDAL answers "too many requests", further lookups only fail again and
                         // compete with playback for the connection, so they pause for a while.
