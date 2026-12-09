@@ -30,7 +30,7 @@ class StudioMasteringAudioProcessorTest {
     fun masteringCoeffsAreFiniteAtStandardSampleRates() {
         for (rate in listOf(44_100.0, 48_000.0, 96_000.0)) {
             val coeffs = StudioMasteringAudioProcessor.buildMasteringCoeffs(rate)
-            assertEquals(20, coeffs.size)
+            assertEquals(StudioMasteringAudioProcessor.STAGE_COUNT * 5, coeffs.size)
             assertTrue("Non-finite coefficient at $rate Hz", coeffs.all { it.isFinite() })
         }
     }
@@ -62,6 +62,6 @@ class StudioMasteringAudioProcessorTest {
             val v = abs(out.short.toInt())
             if (v > maxAbs) maxAbs = v
         }
-        assertTrue("Expected healthy output amplitude, got $maxAbs", maxAbs in 10_000..32_767)
+        assertTrue("Expected healthy output amplitude, got $maxAbs", maxAbs in 10_000..29_300)
     }
 }

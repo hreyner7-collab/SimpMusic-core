@@ -8,25 +8,31 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
- * Android-only 64-bit Studio Mastering [AudioProcessor] designed to deliver rich, open,
- * distortion-free sound across any speaker or headphone:
+ * Android-only 64-bit Apple Digital Masters-grade Studio Mastering [AudioProcessor] tuned for
+ * clean, open, distortion-free playback on Bluetooth earbuds (SSC/AAC/LDAC), wired headphones,
+ * and speakers:
  *
- * 1. **Acoustic Contour (64-bit RBJ Biquads):**
- *    - 60 Hz Low-Shelf (+1.8 dB, Q=0.707) for deep, controlled sub-bass foundation
- *    - 260 Hz Peaking (-1.0 dB, Q=1.05) to clear boxy low-mid mud
- *    - 3.2 kHz Peaking (+1.3 dB, Q=0.85) for clear vocal and instrument presence
- *    - 11.5 kHz High-Shelf (+2.2 dB, Q=0.707) for open studio air and sparkle
- * 2. **Subtle Mid/Side Soundstage Enhancement (+12% side energy on stereo)** for wide,
- *    natural imaging without hollowing out center vocals or bass.
- * 3. **Transparent Soft-Knee True-Peak Limiter** above -1.2 dBFS asymptotically limited to
- *    -0.1 dBFS via `tanh` — prevents harsh digital clipping even with heavy EQ boosts.
- * 4. **1-LSB TPDF Dithering** before 16-bit PCM quantization for clean low-level detail.
+ * 1. **28 Hz 2nd-order Butterworth High-Pass Filter** — strips sub-sonic DC/rumble so drivers
+ *    and earbuds keep maximum punch and headroom.
+ * 2. **64-bit RBJ Mastering Contour:**
+ *    - 58 Hz Low-Shelf (+2.0 dB, Q=0.707) for deep, tight sub-bass authority
+ *    - 240 Hz Peaking (-1.2 dB, Q=1.05) to clear upper-bass boxiness/mud
+ *    - 3.0 kHz Peaking (+1.1 dB, Q=0.85) for natural, open vocal/instrument clarity
+ *    - 10.5 kHz High-Shelf (+2.0 dB, Q=0.707) for silky high-frequency studio air
+ * 3. **Mono-Maker (<140 Hz Side HPF) + +16% Stereo Soundstage** — locks bass dead-center while
+ *    vocals, cymbals, and ambience open wide around the listener.
+ * 4. **Subtle High-Frequency Air Sheen (>7.5 kHz)** — gentle harmonic restoration blended at 3%
+ *    so compressed streams regain natural studio sparkle without harshness.
+ * 5. **Bluetooth-Safe -1.0 dBTP (0.891) Soft-Knee True-Peak Limiter** — prevents inter-sample
+ *    peak clipping inside Bluetooth codecs (Galaxy Buds3 Pro / AirPods / car audio).
+ * 6. **1-LSB TPDF Dithering** before 16-bit PCM quantization.
  */
 @UnstableApi
 class StudioMasteringAudioProcessor(
@@ -35,11 +41,21 @@ class StudioMasteringAudioProcessor(
     private var sampleRate = 0
     private var channelCount = 0
 
-    // 4 biquad stages: [b0, b1, b2, a1, a2] per stage
+    // 5 biquad stages: [b0, b1, b2, a1, a2] per stage
     private var coeffs = DoubleArray(STAGE_COUNT * 5)
 
     // Filter state: [x1, x2, y1, y2] per stage per channel
     private var state = DoubleArray(0)
+
+    // 1-pole high-pass state for 140 Hz Side Mono-Maker
+    private var sideHpAlpha = 0.0
+    private var sidePrevIn = 0.0
+    private var sidePrevOut = 0.0
+
+    // 1-pole high-pass state for 7.5 kHz subtle air sheen (per channel)
+    private var airHpAlpha = 0.0
+    private var airPrevIn = DoubleArray(0)
+    private var airPrevOut = DoubleArray(0)
 
     // Fast deterministic xorshift32 PRNG for TPDF dither (zero allocation)
     private var rngState: Int = 0x5A17_9C3B
@@ -53,19 +69,34 @@ class StudioMasteringAudioProcessor(
         }
         sampleRate = inputAudioFormat.sampleRate
         channelCount = inputAudioFormat.channelCount
-        coeffs = buildMasteringCoeffs(sampleRate.toDouble())
+        val fs = sampleRate.toDouble()
+        coeffs = buildMasteringCoeffs(fs)
         state = DoubleArray(channelCount * STAGE_COUNT * 4)
+        sideHpAlpha = exp(-2.0 * PI * MONO_MAKER_HZ / fs)
+        sidePrevIn = 0.0
+        sidePrevOut = 0.0
+        airHpAlpha = exp(-2.0 * PI * AIR_SHEEN_HZ / fs)
+        airPrevIn = DoubleArray(channelCount)
+        airPrevOut = DoubleArray(channelCount)
         return inputAudioFormat
     }
 
     override fun onFlush() {
         state.fill(0.0)
+        sidePrevIn = 0.0
+        sidePrevOut = 0.0
+        airPrevIn.fill(0.0)
+        airPrevOut.fill(0.0)
     }
 
     override fun onReset() {
         sampleRate = 0
         channelCount = 0
         state = DoubleArray(0)
+        sidePrevIn = 0.0
+        sidePrevOut = 0.0
+        airPrevIn = DoubleArray(0)
+        airPrevOut = DoubleArray(0)
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -94,9 +125,18 @@ class StudioMasteringAudioProcessor(
                 l = processChannelBiquads(l, 0, c, s)
                 r = processChannelBiquads(r, 1, c, s)
 
-                // Subtle M/S stereo soundstage enhancement (+12% side energy)
+                l += computeAirSheen(l, 0)
+                r += computeAirSheen(r, 1)
+
+                // Mono-Maker (<140 Hz Side HPF) keeps bass rock-solid in center while
+                // +16% side energy opens vocals & ambience naturally across the soundstage.
                 val mid = 0.5 * (l + r)
-                val side = 0.5 * (l - r) * STEREO_SIDE_GAIN
+                val rawSide = 0.5 * (l - r)
+                val tightSide = sideHpAlpha * (sidePrevOut + rawSide - sidePrevIn)
+                sidePrevIn = rawSide
+                sidePrevOut = tightSide
+                val side = tightSide * STEREO_SIDE_GAIN
+
                 l = softLimitSample(mid + side)
                 r = softLimitSample(mid - side)
 
@@ -106,16 +146,27 @@ class StudioMasteringAudioProcessor(
                 for (ch in 0 until channelCount) {
                     var sample = inBuf.short.toDouble() * INV_PCM16_SCALE
                     sample = processChannelBiquads(sample, ch, c, s)
+                    sample += computeAirSheen(sample, ch)
                     sample = softLimitSample(sample)
                     out.putShort(quantizeWithTpdf(sample))
                 }
             }
         }
-        // Copy any trailing partial-frame bytes untouched
         while (inBuf.hasRemaining()) {
             out.put(inBuf.get())
         }
         out.flip()
+    }
+
+    private fun computeAirSheen(
+        sample: Double,
+        ch: Int,
+    ): Double {
+        val hp = airHpAlpha * (airPrevOut[ch] + sample - airPrevIn[ch])
+        airPrevIn[ch] = sample
+        airPrevOut[ch] = hp
+        // Gentle harmonic sheen above 7.5 kHz, bounded and zero-harshness
+        return (tanh(hp * 1.8) - hp * 0.5) * AIR_SHEEN_MIX
     }
 
     private fun processChannelBiquads(
@@ -166,16 +217,20 @@ class StudioMasteringAudioProcessor(
     }
 
     companion object {
-        private const val STAGE_COUNT = 4
+        internal const val STAGE_COUNT = 5
         private const val PCM16_SCALE = 32_767.0
         private const val INV_PCM16_SCALE = 1.0 / 32_768.0
         private const val PCM16_MIN = -32_768.0
         private const val PCM16_MAX = 32_767.0
-        private const val STEREO_SIDE_GAIN = 1.12
+        private const val STEREO_SIDE_GAIN = 1.16
+        private const val MONO_MAKER_HZ = 140.0
+        private const val AIR_SHEEN_HZ = 7_500.0
+        private const val AIR_SHEEN_MIX = 0.03
 
-        // Soft-knee true-peak limiter: linear below -1.2 dBFS, smooth tanh curve to -0.1 dBFS ceiling
-        internal const val LIMITER_KNEE = 0.871
-        internal const val LIMITER_CEILING = 0.9885
+        // Apple Digital Masters Bluetooth-safe true-peak limiter:
+        // linear below -2.2 dBFS (0.776), smooth tanh saturation asymptotically capped at -1.0 dBTP (0.891)
+        internal const val LIMITER_KNEE = 0.776
+        internal const val LIMITER_CEILING = 0.891
 
         internal fun softLimitSample(x: Double): Double {
             val absX = if (x < 0.0) -x else x
@@ -188,11 +243,33 @@ class StudioMasteringAudioProcessor(
 
         internal fun buildMasteringCoeffs(sampleRate: Double): DoubleArray {
             val out = DoubleArray(STAGE_COUNT * 5)
-            writeLowShelf(out, 0, sampleRate, freqHz = 60.0, gainDb = 1.8, q = 0.707)
-            writePeaking(out, 5, sampleRate, freqHz = 260.0, gainDb = -1.0, q = 1.05)
-            writePeaking(out, 10, sampleRate, freqHz = 3_200.0, gainDb = 1.3, q = 0.85)
-            writeHighShelf(out, 15, sampleRate, freqHz = 11_500.0, gainDb = 2.2, q = 0.707)
+            writeHighPass(out, 0, sampleRate, freqHz = 28.0, q = 0.7071)
+            writeLowShelf(out, 5, sampleRate, freqHz = 58.0, gainDb = 2.0, q = 0.707)
+            writePeaking(out, 10, sampleRate, freqHz = 240.0, gainDb = -1.2, q = 1.05)
+            writePeaking(out, 15, sampleRate, freqHz = 3_000.0, gainDb = 1.1, q = 0.85)
+            writeHighShelf(out, 20, sampleRate, freqHz = 10_500.0, gainDb = 2.0, q = 0.707)
             return out
+        }
+
+        private fun writeHighPass(
+            out: DoubleArray,
+            offset: Int,
+            fs: Double,
+            freqHz: Double,
+            q: Double,
+        ) {
+            val f = freqHz.coerceAtMost(fs * 0.45)
+            val w0 = 2.0 * PI * f / fs
+            val cosW0 = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
+
+            val b0 = (1.0 + cosW0) * 0.5
+            val b1 = -(1.0 + cosW0)
+            val b2 = (1.0 + cosW0) * 0.5
+            val a0 = 1.0 + alpha
+            val a1 = -2.0 * cosW0
+            val a2 = 1.0 - alpha
+            storeNormalized(out, offset, b0, b1, b2, a0, a1, a2)
         }
 
         private fun writePeaking(

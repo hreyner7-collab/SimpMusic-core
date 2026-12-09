@@ -456,7 +456,7 @@ class MpvPlayer private constructor(
                 optionalOption("audio-pitch-correction", "no")
                 optionalOption("ad-lavc-threads", "1")
             } else {
-                optionalOption("audio-swresample-o", "resampler=soxr,precision=20")
+                optionalOption("audio-swresample-o", "resampler=soxr,precision=24")
             }
             optionalOption("network-timeout", "15")
             if (System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) {
@@ -1286,12 +1286,13 @@ class MpvPlayer private constructor(
     private fun studioMasteringEntry(): String? {
         if (mirrorMode || studioMasteringRejected || !playbackRestarted) return null
         return "@studio:lavfi=[" +
-            "lowshelf=f=60:g=1.8:width_type=q:w=0.71," +
-            "equalizer=f=260:g=-1.0:width_type=q:w=1.05," +
-            "equalizer=f=3200:g=1.3:width_type=q:w=0.85," +
-            "highshelf=f=11500:g=2.2:width_type=q:w=0.71," +
-            "stereotools=slev=1.12," +
-            "alimiter=limit=0.97:attack=3:release=40:level=disabled]"
+            "highpass=f=28:poles=2," +
+            "lowshelf=f=58:g=2.0:width_type=q:w=0.71," +
+            "equalizer=f=240:g=-1.2:width_type=q:w=1.05," +
+            "equalizer=f=3000:g=1.1:width_type=q:w=0.85," +
+            "highshelf=f=10500:g=2.0:width_type=q:w=0.71," +
+            "stereotools=slev=1.16," +
+            "alimiter=limit=0.891:attack=3:release=45:level=disabled]"
     }
 
     private fun applyAudioFilters(): Boolean {
