@@ -57,6 +57,12 @@ class StudioMasteringAudioProcessor(
     private var airPrevIn = DoubleArray(0)
     private var airPrevOut = DoubleArray(0)
 
+    // Apple Sound Check (-16 LUFS) slow RMS loudness leveler state
+    private var rmsEnergy = SOUND_CHECK_TARGET_ENERGY
+    private var currentSoundCheckGain = 1.0
+    private var rmsAlpha = 0.0
+    private var gainSmoothAlpha = 0.0
+
     // Fast deterministic xorshift32 PRNG for TPDF dither (zero allocation)
     private var rngState: Int = 0x5A17_9C3B
 
@@ -78,6 +84,10 @@ class StudioMasteringAudioProcessor(
         airHpAlpha = exp(-2.0 * PI * AIR_SHEEN_HZ / fs)
         airPrevIn = DoubleArray(channelCount)
         airPrevOut = DoubleArray(channelCount)
+        rmsAlpha = exp(-1.0 / (fs * SOUND_CHECK_RMS_TAU_SEC))
+        gainSmoothAlpha = exp(-1.0 / (fs * SOUND_CHECK_GAIN_TAU_SEC))
+        rmsEnergy = SOUND_CHECK_TARGET_ENERGY
+        currentSoundCheckGain = 1.0
         return inputAudioFormat
     }
 
@@ -87,6 +97,8 @@ class StudioMasteringAudioProcessor(
         sidePrevOut = 0.0
         airPrevIn.fill(0.0)
         airPrevOut.fill(0.0)
+        rmsEnergy = SOUND_CHECK_TARGET_ENERGY
+        currentSoundCheckGain = 1.0
     }
 
     override fun onReset() {
@@ -119,8 +131,11 @@ class StudioMasteringAudioProcessor(
 
         for (f in 0 until frameCount) {
             if (isStereo) {
-                var l = inBuf.short.toDouble() * INV_PCM16_SCALE
-                var r = inBuf.short.toDouble() * INV_PCM16_SCALE
+                val rawL = inBuf.short.toDouble() * INV_PCM16_SCALE
+                val rawR = inBuf.short.toDouble() * INV_PCM16_SCALE
+                val scGain = updateSoundCheckGain(0.5 * (rawL * rawL + rawR * rawR))
+                var l = rawL * scGain
+                var r = rawR * scGain
 
                 l = processChannelBiquads(l, 0, c, s)
                 r = processChannelBiquads(r, 1, c, s)
@@ -156,6 +171,19 @@ class StudioMasteringAudioProcessor(
             out.put(inBuf.get())
         }
         out.flip()
+    }
+
+    private fun updateSoundCheckGain(frameEnergy: Double): Double {
+        // Ignore near-silence so pauses/intros don't pump background noise
+        if (frameEnergy > SOUND_CHECK_GATE_ENERGY) {
+            rmsEnergy = rmsAlpha * rmsEnergy + (1.0 - rmsAlpha) * frameEnergy
+        }
+        val rms = sqrt(rmsEnergy.coerceAtLeast(1e-8))
+        val targetGain =
+            (SOUND_CHECK_TARGET_RMS / rms).coerceIn(SOUND_CHECK_MIN_GAIN, SOUND_CHECK_MAX_GAIN)
+        currentSoundCheckGain =
+            gainSmoothAlpha * currentSoundCheckGain + (1.0 - gainSmoothAlpha) * targetGain
+        return currentSoundCheckGain
     }
 
     private fun computeAirSheen(
@@ -226,6 +254,16 @@ class StudioMasteringAudioProcessor(
         private const val MONO_MAKER_HZ = 140.0
         private const val AIR_SHEEN_HZ = 7_500.0
         private const val AIR_SHEEN_MIX = 0.03
+
+        // Apple Sound Check (-16 LUFS equivalent RMS = 0.1585) with gentle ±3.5 dB range
+        // and slow 1.8s RMS / 0.8s gain smoothing so transients stay completely natural.
+        private const val SOUND_CHECK_TARGET_RMS = 0.1585
+        private const val SOUND_CHECK_TARGET_ENERGY = SOUND_CHECK_TARGET_RMS * SOUND_CHECK_TARGET_RMS
+        private const val SOUND_CHECK_GATE_ENERGY = 0.0001 // -40 dBFS silence gate
+        private const val SOUND_CHECK_MIN_GAIN = 0.668 // -3.5 dB max attenuation on brickwalled masters
+        private const val SOUND_CHECK_MAX_GAIN = 1.496 // +3.5 dB max lift on quiet dynamic masters
+        private const val SOUND_CHECK_RMS_TAU_SEC = 1.8
+        private const val SOUND_CHECK_GAIN_TAU_SEC = 0.8
 
         // Apple Digital Masters Bluetooth-safe true-peak limiter:
         // linear below -2.2 dBFS (0.776), smooth tanh saturation asymptotically capped at -1.0 dBTP (0.891)

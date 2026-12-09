@@ -786,7 +786,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 ): AudioSink =
                     DefaultAudioSink
                         .Builder(context)
-                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableFloatOutput(enableFloatOutput || android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q)
                         .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
                         .setAudioProcessorChain(
                             object : DefaultAudioSink.DefaultAudioProcessorChain(

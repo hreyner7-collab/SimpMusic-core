@@ -456,7 +456,12 @@ class MpvPlayer private constructor(
                 optionalOption("audio-pitch-correction", "no")
                 optionalOption("ad-lavc-threads", "1")
             } else {
-                optionalOption("audio-swresample-o", "resampler=soxr,precision=24")
+                optionalOption("audio-resample-linear", "no")
+                optionalOption("audio-swresample-o", "resampler=soxr,precision=33,cheby=1,cutoff=1.0")
+                optionalOption("dither-depth", "auto")
+                optionalOption("replaygain", "track")
+                optionalOption("replaygain-clip", "no")
+                optionalOption("volume-max", "100")
             }
             optionalOption("network-timeout", "15")
             if (System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) {
