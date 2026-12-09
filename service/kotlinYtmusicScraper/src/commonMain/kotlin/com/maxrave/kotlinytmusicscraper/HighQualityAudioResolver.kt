@@ -7,6 +7,10 @@ import io.ktor.client.request.head
 import io.ktor.client.request.parameter
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -86,26 +90,42 @@ internal object HighQualityAudioResolver {
         val cleanAuthor = cleanQueryPiece(author.replace(Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE), ""))
         if (cleanTitle.isBlank()) return null
 
-        val query = if (cleanAuthor.isNotBlank() && !cleanTitle.contains(cleanAuthor, ignoreCase = true)) {
-            "$cleanTitle $cleanAuthor"
-        } else {
-            cleanTitle
-        }
-
-        return withTimeoutOrNull(2800L) {
-            for (mirror in mirrors) {
-                val candidates = fetchCandidates(httpClient, mirror, query)
-                val best = selectBestCandidate(title, author, durationSeconds, candidates) ?: continue
-                val verified = verifyStream(httpClient, best)
-                if (verified != null) {
-                    Logger.i(
-                        TAG,
-                        "Verified 320k match for '$title' ($author): ${verified.bitrateBps / 1000} kbps, ${verified.contentLength} bytes",
-                    )
-                    return@withTimeoutOrNull verified
-                }
+        val query =
+            if (cleanAuthor.isNotBlank() && !cleanTitle.contains(cleanAuthor, ignoreCase = true)) {
+                "$cleanTitle $cleanAuthor"
+            } else {
+                cleanTitle
             }
-            null
+
+        // Race all mirrors in parallel so the fastest verified 320 kbps match wins immediately.
+        return withTimeoutOrNull(2400L) {
+            coroutineScope {
+                val jobs =
+                    mirrors.map { mirror ->
+                        async {
+                            val candidates = fetchCandidates(httpClient, mirror, query)
+                            val best = selectBestCandidate(title, author, durationSeconds, candidates) ?: return@async null
+                            verifyStream(httpClient, best)
+                        }
+                    }
+                val pending = jobs.toMutableList()
+                while (pending.isNotEmpty()) {
+                    val (done, result) =
+                        select<Pair<Deferred<VerifiedHighQualityStream?>, VerifiedHighQualityStream?>> {
+                            pending.forEach { d -> d.onAwait { d to it } }
+                        }
+                    pending.remove(done)
+                    if (result != null) {
+                        jobs.forEach { it.cancel() }
+                        Logger.i(
+                            TAG,
+                            "Verified 320k match for '$title' ($author): ${result.bitrateBps / 1000} kbps, ${result.contentLength} bytes",
+                        )
+                        return@coroutineScope result
+                    }
+                }
+                null
+            }
         }
     }
 
@@ -116,10 +136,10 @@ internal object HighQualityAudioResolver {
     ): List<ExternalTrackCandidate> =
         runCatching {
             val response =
-                withTimeoutOrNull(1800L) {
+                withTimeoutOrNull(1600L) {
                     httpClient.get(endpoint) {
                         parameter("query", query)
-                        parameter("limit", "8")
+                        parameter("limit", "10")
                     }
                 } ?: return emptyList()
             if (response.status.value !in 200..299) return emptyList()
@@ -232,7 +252,7 @@ internal object HighQualityAudioResolver {
     ): VerifiedHighQualityStream? =
         runCatching {
             val head =
-                withTimeoutOrNull(1500L) {
+                withTimeoutOrNull(1200L) {
                     httpClient.head(candidate.url320)
                 } ?: return null
             if (head.status.value !in 200..206) return null

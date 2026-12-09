@@ -107,6 +107,16 @@ class Ytmusic {
         }
     private var httpClient = createClient()
     private var downloadClient: HttpClient? = null
+    private var externalAudioClient: HttpClient? = null
+
+    private fun getExternalAudioClient(): HttpClient =
+        externalAudioClient ?: HttpClient(getEngine()) {
+            expectSuccess = false
+            install(HttpRedirect) {
+                checkHttpMethod = false
+                allowHttpsDowngrade = true
+            }
+        }.also { externalAudioClient = it }
 
     private fun getDownloadClient(): HttpClient =
         downloadClient ?: HttpClient(getEngine()) {
@@ -1436,7 +1446,7 @@ class Ytmusic {
         durationSeconds: Int,
     ): VerifiedHighQualityStream? =
         HighQualityAudioResolver.resolve(
-            httpClient = httpClient,
+            httpClient = getExternalAudioClient(),
             title = title,
             author = author,
             durationSeconds = durationSeconds,

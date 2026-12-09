@@ -87,4 +87,33 @@ class HighQualityAudioResolverTest {
         // Wrong artist must be rejected
         assertNull(HighQualityAudioResolver.selectBestCandidate("Blinding Lights", "Some Other Artist", 200, candidates))
     }
+
+    @Test
+    fun liveEndToEndProductionResolverFetchesVerified320kFast() {
+        val yt = Ytmusic()
+        val result =
+            kotlinx.coroutines.runBlocking {
+                yt.resolveHighQualityAudioStream(
+                    title = "Blinding Lights",
+                    author = "The Weeknd",
+                    durationSeconds = 200,
+                )
+            }
+        assertNotNull(result, "Expected live verified 320 kbps AAC match for Blinding Lights")
+        kotlin.test.assertTrue(
+            result.url.startsWith("https://aac.saavncdn.com/"),
+            "Expected aac.saavncdn.com URL, got ${result.url}",
+        )
+        kotlin.test.assertTrue(
+            result.bitrateBps >= 300_000,
+            "Expected verified bitrate >= 300 kbps, got ${result.bitrateBps}",
+        )
+        kotlin.test.assertTrue(
+            result.contentLength > 5_000_000L,
+            "Expected real content length > 5MB, got ${result.contentLength}",
+        )
+        println(
+            "LIVE_VERIFIED_OK: ${result.sourceName} | ${result.bitrateBps / 1000} kbps | ${result.sampleRateHz} Hz | ${result.contentLength} bytes | ${result.url}",
+        )
+    }
 }

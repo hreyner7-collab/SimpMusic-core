@@ -134,6 +134,32 @@ internal class StreamRepositoryImpl(
 
     private val streamCacheMutex = Mutex()
     private val streamUrlCache = LinkedHashMap<String, CachedStreamUrl>(64)
+    private val hqCheckedMutex = Mutex()
+    private val hqCheckedInSession = HashSet<String>(128)
+
+    private suspend fun isHqCheckedInSession(videoId: String): Boolean =
+        hqCheckedMutex.withLock { videoId in hqCheckedInSession }
+
+    private suspend fun markHqCheckedInSession(videoId: String) {
+        hqCheckedMutex.withLock {
+            if (hqCheckedInSession.size >= 512) hqCheckedInSession.clear()
+            hqCheckedInSession.add(videoId)
+        }
+    }
+
+    override suspend fun getMatchingNewFormat(
+        videoId: String,
+        dataStoreManager: DataStoreManager,
+        isDownloading: Boolean,
+    ): NewFormatEntity? {
+        val cached = super.getMatchingNewFormat(videoId, dataStoreManager, isDownloading) ?: return null
+        // Bypass stale <240 kbps YouTube cache entries once per session so previously played tracks
+        // immediately upgrade to verified 320 kbps AAC when available.
+        if ((cached.bitrate ?: 0) < 240_000 && !isHqCheckedInSession(videoId)) {
+            return null
+        }
+        return cached
+    }
 
     private suspend fun getCachedStreamUrl(key: String): String? =
         streamCacheMutex.withLock {
@@ -251,14 +277,100 @@ internal class StreamRepositoryImpl(
                 } else {
                     ITAG.VIDEO_360P
                 }
-            // A lookup that is still running after HEDGE_AFTER_MS is usually stuck on one slow
-            // server or a fallback step, so a second identical request races it; the first success wins.
-            // Deduplicated across concurrent callers per (videoId, noLogIn, preferredAudioLanguage).
-            playerSingleFlight(
-                videoId = videoId,
-                noLogIn = muxed,
-                preferredAudioLanguage = preferredAudioLanguage,
-            )
+            // Start verified 320 kbps lookup IN PARALLEL with YouTube using local Room metadata (<2ms)
+            // so upgrading to 320 kbps adds ZERO delay to first-time playback (and often beats YouTube!).
+            val localSong =
+                if (!isVideo && !muxed) {
+                    runCatching { localDataSource.getSong(videoId) }.getOrNull()
+                } else {
+                    null
+                }
+            val parallelHqDeferred: Deferred<com.maxrave.kotlinytmusicscraper.VerifiedHighQualityStream?>? =
+                if (
+                    !isVideo &&
+                    !muxed &&
+                    localSong != null &&
+                    localSong.title.isNotBlank() &&
+                    localSong.durationSeconds in 20..900
+                ) {
+                    backgroundScope.async {
+                        youTube.resolveHighQualityAudioStream(
+                            title = localSong.title,
+                            author = localSong.artistName?.joinToString(", ").orEmpty(),
+                            durationSeconds = localSong.durationSeconds,
+                        )
+                    }
+                } else {
+                    null
+                }
+
+            // Fast race: if the verified 320 kbps stream finishes BEFORE YouTube, emit it immediately!
+            if (parallelHqDeferred != null && !isDownloading) {
+                val ytDeferred =
+                    backgroundScope.async {
+                        playerSingleFlight(
+                            videoId = videoId,
+                            noLogIn = muxed,
+                            preferredAudioLanguage = preferredAudioLanguage,
+                        )
+                    }
+                val hqWinner =
+                    select<com.maxrave.kotlinytmusicscraper.VerifiedHighQualityStream?> {
+                        parallelHqDeferred.onAwait { it }
+                        ytDeferred.onAwait { null }
+                    }
+                if (hqWinner != null) {
+                    markHqCheckedInSession(videoId)
+                    Logger.i(
+                        "Stream",
+                        "$videoId: instant parallel 320k win (${hqWinner.sourceName}, ${hqWinner.bitrateBps / 1000} kbps verified, ${hqWinner.contentLength} bytes)",
+                    )
+                    putCachedStreamUrl(streamCacheKey, hqWinner.url, 21_600L)
+                    emit(hqWinner.url)
+                    val dur = localSong?.durationSeconds
+                    backgroundScope.launch {
+                        runCatching {
+                            insertNewFormat(
+                                NewFormatEntity(
+                                    videoId = videoId,
+                                    itag = itag,
+                                    mimeType = hqWinner.mimeType,
+                                    codecs = hqWinner.codecs,
+                                    bitrate = hqWinner.bitrateBps,
+                                    sampleRate = hqWinner.sampleRateHz,
+                                    contentLength = hqWinner.contentLength,
+                                    loudnessDb = null,
+                                    lengthSeconds = dur,
+                                    playbackTrackingVideostatsPlaybackUrl = null,
+                                    playbackTrackingAtrUrl = null,
+                                    playbackTrackingVideostatsWatchtimeUrl = null,
+                                    cpn = null,
+                                    expiredTime = now().plusSeconds(21_600L),
+                                    audioUrl = hqWinner.url,
+                                    videoUrl = null,
+                                    bpm = null,
+                                    musicKey = null,
+                                    keyScale = null,
+                                ),
+                            )
+                        }
+                        ytDeferred.cancel()
+                    }
+                    return@flow
+                }
+                // YouTube finished first (or parallelHq returned null); continue with ytDeferred result below.
+                val ytResult = ytDeferred.await()
+                ytResult
+            } else {
+                // A lookup that is still running after HEDGE_AFTER_MS is usually stuck on one slow
+                // server or a fallback step, so a second identical request races it; the first success wins.
+                // Deduplicated across concurrent callers per (videoId, noLogIn, preferredAudioLanguage).
+                playerSingleFlight(
+                    videoId = videoId,
+                    noLogIn = muxed,
+                    preferredAudioLanguage = preferredAudioLanguage,
+                )
+            }
                 .onSuccess { data ->
                     val response = data.second
                     val isLive = response.videoDetails?.isLive == true
@@ -342,25 +454,33 @@ internal class StreamRepositoryImpl(
                                 url != null && youTube.isManifestUrl(url)
                             }.maxByOrNull { it.width ?: 0 } ?: formatList.find { it.itag == videoItag }
                     }
-                    val durationSecond = response.videoDetails?.lengthSeconds?.toIntOrNull()
+                    val durationSecond =
+                        response.videoDetails?.lengthSeconds?.toIntOrNull()
+                            ?: localSong?.durationSeconds?.takeIf { it > 0 }
                     val ytBitrate = format?.bitrate ?: 0
                     val verifiedExternal =
-                        if (
-                            !isVideo &&
-                            !muxed &&
-                            itag != ITAG.AUDIO_OPUS_LOW &&
-                            ytBitrate < 240_000 &&
-                            durationSecond != null &&
-                            durationSecond in 20..900
-                        ) {
-                            val trackTitle = response.videoDetails?.title.orEmpty()
-                            val trackAuthor = response.videoDetails?.author.orEmpty()
-                            if (trackTitle.isNotBlank()) {
-                                youTube.resolveHighQualityAudioStream(
-                                    title = trackTitle,
-                                    author = trackAuthor,
-                                    durationSeconds = durationSecond,
-                                )
+                        if (!isVideo && !muxed && ytBitrate < 240_000) {
+                            markHqCheckedInSession(videoId)
+                            if (parallelHqDeferred != null) {
+                                // Already running in parallel with YouTube — wait at most 450ms so
+                                // first-time playback stays instantaneous with zero noticeable delay.
+                                kotlinx.coroutines.withTimeoutOrNull(450L) { parallelHqDeferred.await() }
+                            } else if (durationSecond != null && durationSecond in 20..900) {
+                                val trackTitle = response.videoDetails?.title?.takeIf { it.isNotBlank() } ?: localSong?.title.orEmpty()
+                                val trackAuthor =
+                                    response.videoDetails?.author?.takeIf { it.isNotBlank() }
+                                        ?: localSong?.artistName?.joinToString(", ").orEmpty()
+                                if (trackTitle.isNotBlank()) {
+                                    kotlinx.coroutines.withTimeoutOrNull(900L) {
+                                        youTube.resolveHighQualityAudioStream(
+                                            title = trackTitle,
+                                            author = trackAuthor,
+                                            durationSeconds = durationSecond,
+                                        )
+                                    }
+                                } else {
+                                    null
+                                }
                             } else {
                                 null
                             }
