@@ -358,7 +358,15 @@ private fun provideResolvingDataSourceFactory(
                         resolved = true
                     }
             } else {
-                streamRepository.getMatchingNewFormat(mediaId, dataStoreManager)?.let {
+                // Mid-song chunk (position > 0): ALWAYS stay on the exact same format/container
+                // that started the song — never switch container (WebM <-> MP4) mid-stream!
+                val cachedFormat =
+                    if (dataSpec.position > 0L) {
+                        streamRepository.getNewFormat(mediaId).lastOrNull()
+                    } else {
+                        streamRepository.getMatchingNewFormat(mediaId, dataStoreManager)
+                    }
+                cachedFormat?.let {
                     val audioUrl = it.audioUrl
                     if (audioUrl != null && it.expiredTime > now()) {
                         Logger.d("Stream", audioUrl)
@@ -367,7 +375,15 @@ private fun provideResolvingDataSourceFactory(
                         val is403Url = if (formatFresh) false else (streamRepository.is403Url(audioUrl).firstOrNull() != false)
                         Logger.d("Stream", "is 403 $is403Url (fresh=$formatFresh)")
                         if (!is403Url) {
-                            dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(audioUrl).toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                            val cleanUrl = stripConflictingRangeQuery(audioUrl)
+                            val isExternalCdn = cleanUrl.contains("saavncdn.com")
+                            dataSpecReturn =
+                                if (isExternalCdn) {
+                                    // Direct CDN MP4: stream cleanly without YouTube 512KB chunk chopping
+                                    dataSpec.withUri(cleanUrl.toUri())
+                                } else {
+                                    dataSpec.withUri(cleanUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                                }
                             resolved = true
                             return@withTimeoutOrNull
                         }
@@ -383,7 +399,19 @@ private fun provideResolvingDataSourceFactory(
                     ?.let {
                         Logger.d("Stream", it)
                         Logger.d("Stream", "Audio")
-                        dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(it).toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                        val cleanUrl = stripConflictingRangeQuery(it)
+                        val isExternalCdn = cleanUrl.contains("saavncdn.com")
+                        if (isExternalCdn && dataSpec.position == 0L) {
+                            // Clear any stale partial YouTube WebM chunks in playerCache so ExoPlayer
+                            // never mixes WebM bytes with MP4/AAC bytes under the same mediaId key.
+                            runCatching { playerCache.removeResource(mediaId) }
+                        }
+                        dataSpecReturn =
+                            if (isExternalCdn) {
+                                dataSpec.withUri(cleanUrl.toUri())
+                            } else {
+                                dataSpec.withUri(cleanUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                            }
                         resolved = true
                     }
             }
@@ -515,7 +543,7 @@ private fun provideRendererFactory(context: Context): DefaultRenderersFactory =
         ): AudioSink =
             DefaultAudioSink
                 .Builder(context)
-                .setEnableFloatOutput(enableFloatOutput || android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q)
+                .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessorChain(
                     DefaultAudioSink.DefaultAudioProcessorChain(

@@ -463,34 +463,9 @@ internal class StreamRepositoryImpl(
                             markHqCheckedInSession(videoId)
                             if (parallelHqDeferred != null) {
                                 // Already running in parallel with YouTube — wait at most 650ms so
-                                // first-time playback stays instantaneous with zero noticeable delay.
-                                // If it finishes slightly later in background, save it to Room DB so
-                                // subsequent plays hit 320 kbps immediately.
-                                val fastHq = kotlinx.coroutines.withTimeoutOrNull(650L) { parallelHqDeferred.await() }
-                                if (fastHq == null && parallelHqDeferred.isActive) {
-                                    backgroundScope.launch {
-                                        val lateHq = runCatching { parallelHqDeferred.await() }.getOrNull() ?: return@launch
-                                        runCatching {
-                                            val current = localDataSource.getNewFormat(videoId)
-                                            if (current != null && (current.bitrate ?: 0) < 240_000) {
-                                                insertNewFormat(
-                                                    current.copy(
-                                                        itag = itag,
-                                                        mimeType = lateHq.mimeType,
-                                                        codecs = lateHq.codecs,
-                                                        bitrate = lateHq.bitrateBps,
-                                                        sampleRate = lateHq.sampleRateHz,
-                                                        contentLength = lateHq.contentLength,
-                                                        expiredTime = now().plusSeconds(21_600L),
-                                                        audioUrl = lateHq.url,
-                                                    ),
-                                                )
-                                                putCachedStreamUrl(streamCacheKey, lateHq.url, 21_600L)
-                                            }
-                                        }
-                                    }
-                                }
-                                fastHq
+                                // first-time playback stays instantaneous. Never overwrite Room DB
+                                // mid-song with a different container (MP4 vs WebM) after emitting YouTube!
+                                kotlinx.coroutines.withTimeoutOrNull(650L) { parallelHqDeferred.await() }
                             } else if (durationSecond != null && durationSecond in 20..900) {
                                 val trackTitle = response.videoDetails?.title?.takeIf { it.isNotBlank() } ?: localSong?.title.orEmpty()
                                 val trackAuthor =

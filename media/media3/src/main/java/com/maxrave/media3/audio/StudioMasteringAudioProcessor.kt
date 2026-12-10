@@ -37,7 +37,7 @@ import kotlin.math.tanh
 @UnstableApi
 class StudioMasteringAudioProcessor(
     private val enabled: () -> Boolean = { true },
-    private val outputFloat: Boolean = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q,
+    private val outputFloat: Boolean = false,
     private val dynamicLoudnessEnabled: () -> Boolean = { false },
     private val volumeFraction: () -> Float = { 1f },
 ) : BaseAudioProcessor() {
