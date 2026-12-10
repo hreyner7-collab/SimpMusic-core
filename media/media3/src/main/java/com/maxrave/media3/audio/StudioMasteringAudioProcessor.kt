@@ -38,6 +38,8 @@ import kotlin.math.tanh
 class StudioMasteringAudioProcessor(
     private val enabled: () -> Boolean = { true },
     private val outputFloat: Boolean = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q,
+    private val dynamicLoudnessEnabled: () -> Boolean = { false },
+    private val volumeFraction: () -> Float = { 1f },
 ) : BaseAudioProcessor() {
     private var sampleRate = 0
     private var channelCount = 0
@@ -48,6 +50,13 @@ class StudioMasteringAudioProcessor(
 
     // Filter state: [x1, x2, y1, y2] per stage per channel
     private var state = DoubleArray(0)
+
+    // Optional Fletcher-Munson dynamic loudness shelves (2 biquads: 55 Hz low-shelf + 10.5 kHz high-shelf)
+    // Strictly inactive unless user toggles Dynamic Loudness ON in Settings.
+    private var loudnessCoeffs = DoubleArray(LOUDNESS_STAGE_COUNT * 5)
+    private var loudnessState = DoubleArray(0)
+    private var lastLoudnessVol = -1f
+    private var loudnessActive = false
 
     // 1-pole high-pass state for 140 Hz Side Mono-Maker
     private var sideHpAlpha = 0.0
@@ -82,6 +91,9 @@ class StudioMasteringAudioProcessor(
         val fs = sampleRate.toDouble()
         coeffs = buildMasteringCoeffs(fs)
         state = DoubleArray(channelCount * STAGE_COUNT * 4)
+        loudnessState = DoubleArray(channelCount * LOUDNESS_STAGE_COUNT * 4)
+        lastLoudnessVol = -1f
+        loudnessActive = false
         sideHpAlpha = exp(-2.0 * PI * MONO_MAKER_HZ / fs)
         sidePrevIn = 0.0
         sidePrevOut = 0.0
@@ -98,6 +110,7 @@ class StudioMasteringAudioProcessor(
 
     override fun onFlush() {
         state.fill(0.0)
+        loudnessState.fill(0.0)
         sidePrevIn = 0.0
         sidePrevOut = 0.0
         airPrevIn.fill(0.0)
@@ -141,6 +154,9 @@ class StudioMasteringAudioProcessor(
         val c = coeffs
         val s = state
         val isStereo = channelCount == 2
+        val applyLoudness = refreshDynamicLoudness()
+        val lc = loudnessCoeffs
+        val ls = loudnessState
 
         for (f in 0 until frameCount) {
             if (isStereo) {
@@ -152,6 +168,11 @@ class StudioMasteringAudioProcessor(
 
                 l = processChannelBiquads(l, 0, c, s)
                 r = processChannelBiquads(r, 1, c, s)
+
+                if (applyLoudness) {
+                    l = processDynamicLoudnessBiquads(l, 0, lc, ls)
+                    r = processDynamicLoudnessBiquads(r, 1, lc, ls)
+                }
 
                 l += computeAirSheen(l, 0)
                 r += computeAirSheen(r, 1)
@@ -192,6 +213,51 @@ class StudioMasteringAudioProcessor(
         }
         inBuf.position(inBuf.limit())
         out.flip()
+    }
+
+    private fun refreshDynamicLoudness(): Boolean {
+        if (!dynamicLoudnessEnabled() || sampleRate <= 0) {
+            loudnessActive = false
+            return false
+        }
+        val vol = volumeFraction().coerceIn(0f, 1f)
+        if (vol >= 0.70f) {
+            loudnessActive = false
+            return false
+        }
+        if (!loudnessActive || kotlin.math.abs(vol - lastLoudnessVol) >= 0.02f) {
+            lastLoudnessVol = vol
+            // Smooth Fletcher-Munson scale: 0.0 at >=70% volume -> 1.0 at <=15% volume
+            val amount = ((0.70f - vol) / 0.55f).coerceIn(0f, 1f).toDouble()
+            val bassDb = 3.5 * amount
+            val trebleDb = 2.4 * amount
+            val fs = sampleRate.toDouble()
+            writeLowShelf(loudnessCoeffs, 0, fs, freqHz = 55.0, gainDb = bassDb, q = 0.707)
+            writeHighShelf(loudnessCoeffs, 5, fs, freqHz = 10_500.0, gainDb = trebleDb, q = 0.707)
+            loudnessActive = true
+        }
+        return true
+    }
+
+    private fun processDynamicLoudnessBiquads(
+        input: Double,
+        channel: Int,
+        c: DoubleArray,
+        s: DoubleArray,
+    ): Double {
+        var x = input
+        val chBase = channel * LOUDNESS_STAGE_COUNT * 4
+        for (stage in 0 until LOUDNESS_STAGE_COUNT) {
+            val cb = stage * 5
+            val sb = chBase + stage * 4
+            val y = c[cb] * x + c[cb + 1] * s[sb] + c[cb + 2] * s[sb + 1] - c[cb + 3] * s[sb + 2] - c[cb + 4] * s[sb + 3]
+            s[sb + 1] = s[sb]
+            s[sb] = x
+            s[sb + 3] = s[sb + 2]
+            s[sb + 2] = y
+            x = y
+        }
+        return x
     }
 
     private fun updateSoundCheckGain(frameEnergy: Double): Double {
@@ -267,6 +333,7 @@ class StudioMasteringAudioProcessor(
 
     companion object {
         internal const val STAGE_COUNT = 5
+        private const val LOUDNESS_STAGE_COUNT = 2
         private const val PCM16_SCALE = 32_767.0
         private const val INV_PCM16_SCALE = 1.0 / 32_768.0
         private const val PCM16_MIN = -32_768.0

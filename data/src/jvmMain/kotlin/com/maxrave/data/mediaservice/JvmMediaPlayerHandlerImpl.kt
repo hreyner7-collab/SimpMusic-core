@@ -560,6 +560,16 @@ class JvmMediaPlayerHandlerImpl(
         }
         normalizeVolume =
             runBlocking { dataStoreManager.normalizeVolume.first() == TRUE }
+        coroutineScope.launch {
+            dataStoreManager.studioMasteringEnabled.distinctUntilChanged().collectLatest { v ->
+                player.setStudioMasteringEnabled(v == TRUE)
+            }
+        }
+        coroutineScope.launch {
+            dataStoreManager.dynamicLoudnessEnabled.distinctUntilChanged().collectLatest { v ->
+                player.setDynamicLoudnessEnabled(v == TRUE)
+            }
+        }
         _nowPlaying.value = player.currentMediaItem
         if (runBlocking { dataStoreManager.saveStateOfPlayback.first() } == TRUE) {
             Logger.d(TAG, "SaveStateOfPlayback TRUE")

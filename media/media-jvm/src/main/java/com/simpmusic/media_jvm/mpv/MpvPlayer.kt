@@ -212,6 +212,10 @@ interface MpvPlayerHandle {
 
     fun setKaraokeEffect(effect: KaraokeEffect): Boolean = true
 
+    fun setStudioMasteringEnabled(enabled: Boolean) = Unit
+
+    fun setDynamicLoudnessEnabled(enabled: Boolean) = Unit
+
     fun setLooping(loop: Boolean)
 
     fun release()
@@ -1019,6 +1023,9 @@ class MpvPlayer private constructor(
             sleepPercent = sleep.coerceIn(0, 100)
             applyVolume()
         }
+        if (dynamicLoudnessEnabled && !mirrorMode && playbackRestarted) {
+            applyAudioFilters()
+        }
     }
 
     /**
@@ -1289,8 +1296,26 @@ class MpvPlayer private constructor(
      * transition would be the one thing in the mix that refuses to fade. 8D is last, after the
      * speed change.
      */
+    @Volatile
+    private var studioMasteringEnabled: Boolean = true
+
+    @Volatile
+    private var dynamicLoudnessEnabled: Boolean = false
+
+    override fun setStudioMasteringEnabled(enabled: Boolean) {
+        if (studioMasteringEnabled == enabled) return
+        studioMasteringEnabled = enabled
+        if (!mirrorMode && playbackRestarted) applyAudioFilters()
+    }
+
+    override fun setDynamicLoudnessEnabled(enabled: Boolean) {
+        if (dynamicLoudnessEnabled == enabled) return
+        dynamicLoudnessEnabled = enabled
+        if (!mirrorMode && playbackRestarted) applyAudioFilters()
+    }
+
     private fun studioMasteringEntry(): String? {
-        if (mirrorMode || studioMasteringRejected || !playbackRestarted) return null
+        if (mirrorMode || !studioMasteringEnabled || studioMasteringRejected || !playbackRestarted) return null
         return "@studio:lavfi=[" +
             "dynaudnorm=f=200:g=7:m=1.5:p=0.891:s=8," +
             "highpass=f=28:poles=2," +
@@ -1302,9 +1327,19 @@ class MpvPlayer private constructor(
             "alimiter=limit=0.891:attack=3:release=45:level=disabled]"
     }
 
+    private fun dynamicLoudnessEntry(): String? {
+        if (mirrorMode || !dynamicLoudnessEnabled || !playbackRestarted) return null
+        val vol = (masterPercent / 100.0).coerceIn(0.0, 1.0)
+        if (vol >= 0.70) return null
+        val amount = ((0.70 - vol) / 0.55).coerceIn(0.0, 1.0)
+        val bassDb = "%.2f".format(java.util.Locale.US, 3.5 * amount)
+        val trebleDb = "%.2f".format(java.util.Locale.US, 2.4 * amount)
+        return "@loudness:lavfi=[lowshelf=f=55:g=$bassDb:width_type=q:w=0.71,highshelf=f=10500:g=$trebleDb:width_type=q:w=0.71]"
+    }
+
     private fun applyAudioFilters(): Boolean {
         val base = listOfNotNull(eqEntry, karaokeEntry) + fxEntries
-        val studio = listOfNotNull(studioMasteringEntry())
+        val studio = listOfNotNull(studioMasteringEntry(), dynamicLoudnessEntry())
         val others = base + studio + crossfadeEntries
         val eightD = eightDEntries()
         if (writeAf((others + eightD).joinToString(","))) {

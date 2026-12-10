@@ -766,7 +766,12 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         val echo = EchoAudioProcessor { internalAudioEffects }
         val reverb = ConvolutionReverbAudioProcessor { internalAudioEffects }
         val widen = StereoWidenerAudioProcessor { internalAudioEffects }
-        val studioMastering = com.maxrave.media3.audio.StudioMasteringAudioProcessor()
+        val studioMastering =
+            com.maxrave.media3.audio.StudioMasteringAudioProcessor(
+                enabled = { internalStudioMasteringEnabled },
+                dynamicLoudnessEnabled = { internalDynamicLoudnessEnabled },
+                volumeFraction = { currentMediaVolumeFraction() },
+            )
         val eightD = EightDAudioProcessor(eightDOrbit)
         var ownerPlayer: ExoPlayer? = null
         val visualizer =
@@ -1820,6 +1825,39 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
      * never passes through this pipeline at all, which is why the settings screen greys the
      * equalizer out for the duration.
      */
+    @Volatile
+    private var internalStudioMasteringEnabled: Boolean = true
+
+    @Volatile
+    private var internalDynamicLoudnessEnabled: Boolean = false
+
+    @Volatile
+    private var cachedVolFraction: Float = 1f
+
+    @Volatile
+    private var cachedVolAtMs: Long = 0L
+
+    private fun currentMediaVolumeFraction(): Float {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - cachedVolAtMs < 250L) return cachedVolFraction
+        cachedVolAtMs = now
+        val ctx = context ?: return cachedVolFraction
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return cachedVolFraction
+        val max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+        if (max > 0) {
+            cachedVolFraction = (am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC).toFloat() / max.toFloat()).coerceIn(0f, 1f)
+        }
+        return cachedVolFraction
+    }
+
+    override fun setStudioMasteringEnabled(enabled: Boolean) {
+        internalStudioMasteringEnabled = enabled
+    }
+
+    override fun setDynamicLoudnessEnabled(enabled: Boolean) {
+        internalDynamicLoudnessEnabled = enabled
+    }
+
     override fun setEqualizer(
         bandsDb: List<Float>,
         preampDb: Float,

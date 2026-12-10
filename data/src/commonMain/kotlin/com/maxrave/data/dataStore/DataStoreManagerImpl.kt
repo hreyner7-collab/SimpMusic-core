@@ -272,6 +272,32 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val studioMasteringEnabled: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[STUDIO_MASTERING_ENABLED] ?: TRUE
+        }
+
+    override suspend fun setStudioMasteringEnabled(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[STUDIO_MASTERING_ENABLED] = if (enabled) TRUE else FALSE
+            }
+        }
+    }
+
+    override val dynamicLoudnessEnabled: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[DYNAMIC_LOUDNESS_ENABLED] ?: FALSE
+        }
+
+    override suspend fun setDynamicLoudnessEnabled(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[DYNAMIC_LOUDNESS_ENABLED] = if (enabled) TRUE else FALSE
+            }
+        }
+    }
+
     override val skipSilent: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[SKIP_SILENT] ?: FALSE
@@ -2066,6 +2092,8 @@ internal class DataStoreManagerImpl(
         val DJ_EVERY = stringPreferencesKey("dj_every")
         val STEREO_WIDEN_ENABLED = stringPreferencesKey("stereo_widen_enabled")
         val STEREO_WIDEN_AMOUNT = stringPreferencesKey("stereo_widen_amount")
+        val STUDIO_MASTERING_ENABLED = stringPreferencesKey("studio_mastering_enabled")
+        val DYNAMIC_LOUDNESS_ENABLED = stringPreferencesKey("dynamic_loudness_enabled")
         val SPOTIFY_OAUTH_CLIENT_ID = stringPreferencesKey("spotify_oauth_client_id")
         val SPOTIFY_OAUTH_REFRESH_TOKEN = stringPreferencesKey("spotify_oauth_refresh_token")
         val SPOTIFY_OAUTH_ACCESS_TOKEN = stringPreferencesKey("spotify_oauth_access_token")

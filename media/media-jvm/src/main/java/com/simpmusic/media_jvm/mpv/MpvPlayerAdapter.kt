@@ -1435,6 +1435,8 @@ class MpvPlayerAdapter internal constructor(
         if (internalEqualizerBands.isNotEmpty() || internalEqualizerPreamp != 0f) {
             setEqualizer(internalEqualizerBands, internalEqualizerPreamp)
         }
+        setStudioMasteringEnabled(internalStudioMasteringEnabled)
+        setDynamicLoudnessEnabled(internalDynamicLoudnessEnabled)
         // Same reasoning for the effects tier, and the same handle to miss: an empty chain means a
         // track started mid-session would play dry while the switches still read "on".
         val effects = internalAudioEffects
@@ -1488,6 +1490,26 @@ class MpvPlayerAdapter internal constructor(
 
     @Volatile
     private var internalEqualizerPreamp: Float = 0f
+
+    @Volatile
+    private var internalStudioMasteringEnabled: Boolean = true
+
+    @Volatile
+    private var internalDynamicLoudnessEnabled: Boolean = false
+
+    override fun setStudioMasteringEnabled(enabled: Boolean) {
+        internalStudioMasteringEnabled = enabled
+        coroutineScope.launch {
+            forEachLiveHandle { it.setStudioMasteringEnabled(enabled) }
+        }
+    }
+
+    override fun setDynamicLoudnessEnabled(enabled: Boolean) {
+        internalDynamicLoudnessEnabled = enabled
+        coroutineScope.launch {
+            forEachLiveHandle { it.setDynamicLoudnessEnabled(enabled) }
+        }
+    }
 
     override fun setEqualizer(
         bandsDb: List<Float>,

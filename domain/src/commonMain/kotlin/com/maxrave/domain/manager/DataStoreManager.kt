@@ -87,6 +87,14 @@ interface DataStoreManager {
 
     suspend fun setNormalizeVolume(normalize: Boolean)
 
+    val studioMasteringEnabled: Flow<String>
+
+    suspend fun setStudioMasteringEnabled(enabled: Boolean)
+
+    val dynamicLoudnessEnabled: Flow<String>
+
+    suspend fun setDynamicLoudnessEnabled(enabled: Boolean)
+
     val skipSilent: Flow<String>
 
     suspend fun setSkipSilent(skip: Boolean)

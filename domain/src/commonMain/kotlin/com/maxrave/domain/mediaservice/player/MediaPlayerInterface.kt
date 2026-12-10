@@ -200,6 +200,12 @@ interface MediaPlayerInterface {
         preampDb: Float,
     ) = Unit
 
+    /** Toggle the platform Studio Mastering DSP chain live (A/B switch). */
+    fun setStudioMasteringEnabled(enabled: Boolean) = Unit
+
+    /** Toggle volume-aware Fletcher-Munson dynamic loudness compensation (OFF by default). */
+    fun setDynamicLoudnessEnabled(enabled: Boolean) = Unit
+
     /**
      * Apply the delay/echo and reverb effects, or remove them.
      *

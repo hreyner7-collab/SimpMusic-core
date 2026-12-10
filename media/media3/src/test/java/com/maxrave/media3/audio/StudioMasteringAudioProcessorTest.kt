@@ -64,4 +64,41 @@ class StudioMasteringAudioProcessorTest {
         }
         assertTrue("Expected healthy output amplitude, got $maxAbs", maxAbs in 10_000..29_300)
     }
+
+    @Test
+    fun floatOutputAndDynamicLoudnessToggleWorkCleanly() {
+        var loudnessOn = false
+        val processor =
+            StudioMasteringAudioProcessor(
+                outputFloat = true,
+                dynamicLoudnessEnabled = { loudnessOn },
+                volumeFraction = { 0.25f },
+            )
+        val inFormat = AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT)
+        val outFormat = processor.configure(inFormat)
+        assertEquals(C.ENCODING_PCM_FLOAT, outFormat.encoding)
+        processor.flush()
+
+        val frames = 256
+        val input = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) {
+            val s = (sin(2.0 * PI * 60.0 * i / 48_000.0) * 12_000.0).toInt().toShort()
+            input.putShort(s)
+            input.putShort(s)
+        }
+        input.flip()
+
+        loudnessOn = true
+        processor.queueInput(input)
+        val out = processor.output.order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(frames * 8, out.remaining())
+
+        var maxAbs = 0f
+        while (out.hasRemaining()) {
+            val v = abs(out.float)
+            assertTrue("Float output must be finite", v.isFinite())
+            if (v > maxAbs) maxAbs = v
+        }
+        assertTrue("Expected float peak <= limiter ceiling, got $maxAbs", maxAbs in 0.1f..0.90f)
+    }
 }
