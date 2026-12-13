@@ -4,6 +4,8 @@ import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.common.QUALITY
 import com.maxrave.common.VIDEO_QUALITY
+import com.maxrave.common.handleInterruptedIfJvm
+import com.maxrave.common.preferMp4AudioContainer
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.mapping.toSponsorSkipSegments
 import com.maxrave.data.mapping.toTrack
@@ -424,14 +426,30 @@ internal class StreamRepositoryImpl(
                             ?: formatList.find { !it.isAudio && it.url.isNullOrEmpty().not() }
                     val audioTwinItag = ITAG.highQualityTwinOf(itag)
                     val audioFormat =
-                        formatList.find { it.itag == itag && !youTube.isManifestUrl(it.url.orEmpty()) }
-                            ?: audioTwinItag?.let { twin ->
-                                formatList.find { it.itag == twin && !youTube.isManifestUrl(it.url.orEmpty()) }
-                            }
-                            ?: formatList.find { it.itag == ITAG.AUDIO_OPUS_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
-                            ?: formatList.find { it.itag == ITAG.AUDIO_AAC_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
-                            ?: formatList.find { it.isAudio && !it.url.isNullOrEmpty() && !youTube.isManifestUrl(it.url.orEmpty()) }
-                            ?: formatList.find { it.itag == ITAG.MUXED_360P && !it.url.isNullOrEmpty() && !youTube.isManifestUrl(it.url.orEmpty()) }
+                        if (preferMp4AudioContainer) {
+                            // iOS AVPlayer plays MP4/AAC natively (and rejects audio/webm containers
+                            // such as itag 251/250/249 with -11828). Verified 320 kbps AAC MP4 from
+                            // JioSaavn still wins first above; this only guards YouTube-only fallback.
+                            formatList.find { it.itag == ITAG.AUDIO_AAC_HIGH && !youTube.isManifestUrl(it.url.orEmpty()) }
+                                ?: formatList.find { it.itag == ITAG.AUDIO_AAC_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
+                                ?: formatList.find {
+                                    it.isAudio &&
+                                        it.mimeType.startsWith("audio/mp4", ignoreCase = true) &&
+                                        !it.url.isNullOrEmpty() &&
+                                        !youTube.isManifestUrl(it.url.orEmpty())
+                                }
+                                ?: formatList.find { it.itag == ITAG.MUXED_360P && !it.url.isNullOrEmpty() && !youTube.isManifestUrl(it.url.orEmpty()) }
+                                ?: formatList.find { it.isAudio && !it.url.isNullOrEmpty() && !youTube.isManifestUrl(it.url.orEmpty()) }
+                        } else {
+                            formatList.find { it.itag == itag && !youTube.isManifestUrl(it.url.orEmpty()) }
+                                ?: audioTwinItag?.let { twin ->
+                                    formatList.find { it.itag == twin && !youTube.isManifestUrl(it.url.orEmpty()) }
+                                }
+                                ?: formatList.find { it.itag == ITAG.AUDIO_OPUS_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
+                                ?: formatList.find { it.itag == ITAG.AUDIO_AAC_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
+                                ?: formatList.find { it.isAudio && !it.url.isNullOrEmpty() && !youTube.isManifestUrl(it.url.orEmpty()) }
+                                ?: formatList.find { it.itag == ITAG.MUXED_360P && !it.url.isNullOrEmpty() && !youTube.isManifestUrl(it.url.orEmpty()) }
+                        }
                     var format =
                         if (isVideo) {
                             videoFormat
@@ -505,7 +523,7 @@ internal class StreamRepositoryImpl(
                                 ", expires in ${response.streamingData?.expiresInSeconds}s",
                         )
                     }
-                    val rangeEnd = format?.contentLength?.takeIf { it > 0 }
+                    val rangeEnd = format?.contentLength?.takeIf { it > 0 && !preferMp4AudioContainer }
                     val resolvedUrl =
                         verifiedExternal?.url
                             ?: if (data.first != null) {
@@ -671,8 +689,7 @@ internal class StreamRepositoryImpl(
                                     }
                                 }.onFailure {
                                     if (it is kotlinx.coroutines.CancellationException) throw it
-                                    if (it is InterruptedException) {
-                                        Thread.currentThread().interrupt()
+                                    if (handleInterruptedIfJvm(it)) {
                                         Logger.d("Stream", "Tidal metadata interrupted")
                                     } else if (it.message?.contains("429") == true) {
                                         val backoffSeconds = minOf(300L * (1L shl tidal429Streak.coerceAtMost(3)), 3600L)
