@@ -5,6 +5,4 @@ import io.ktor.util.ContentEncoder
 
 expect fun createBrotliEncoder(): ContentEncoder
 
-fun ContentEncodingConfig.brotli(quality: Float? = null) {
-    customEncoder(createBrotliEncoder(), quality)
-}
+expect fun ContentEncodingConfig.brotli(quality: Float? = null)

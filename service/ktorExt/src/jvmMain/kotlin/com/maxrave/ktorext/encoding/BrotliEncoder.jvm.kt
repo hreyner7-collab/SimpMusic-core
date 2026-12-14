@@ -1,5 +1,6 @@
 package com.maxrave.ktorext.encoding
 
+import io.ktor.client.plugins.compression.ContentEncodingConfig
 import io.ktor.util.ContentEncoder
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
@@ -28,3 +29,7 @@ object BrotliEncoder : ContentEncoder {
 }
 
 actual fun createBrotliEncoder(): ContentEncoder = BrotliEncoder
+
+actual fun ContentEncodingConfig.brotli(quality: Float?) {
+    customEncoder(createBrotliEncoder(), quality)
+}

@@ -28,6 +28,8 @@ import com.maxrave.domain.repository.DiscordRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
+import com.maxrave.domain.utils.toSongEntity
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +44,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -64,13 +67,16 @@ import platform.AVFAudio.setActive
 import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerItem
 import platform.AVFoundation.AVPlayerItemDidPlayToEndTimeNotification
+import platform.AVFoundation.AVPlayerItemFailedToPlayToEndTimeErrorKey
 import platform.AVFoundation.AVPlayerItemFailedToPlayToEndTimeNotification
+import platform.AVFoundation.AVURLAsset
 import platform.AVFoundation.automaticallyWaitsToMinimizeStalling
 import platform.AVFoundation.currentItem
 import platform.AVFoundation.currentTime
 import platform.AVFoundation.duration
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
+import platform.AVFoundation.preferredForwardBufferDuration
 import platform.AVFoundation.rate
 import platform.AVFoundation.replaceCurrentItemWithPlayerItem
 import platform.AVFoundation.seekToTime
@@ -78,6 +84,7 @@ import platform.AVFoundation.volume
 import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMakeWithSeconds
 import platform.Foundation.NSData
+import platform.Foundation.NSError
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSNumber
 import platform.Foundation.NSURL
@@ -182,6 +189,8 @@ private class IosAvMediaPlayer(
             ) { notification ->
                 val failedItem = notification?.`object`
                 if (failedItem != null && failedItem !== avPlayer.currentItem) return@addObserverForName
+                val err = notification?.userInfo?.get(AVPlayerItemFailedToPlayToEndTimeErrorKey) as? NSError
+                println("SimpMusic iOS: AVPlayerItem failed: ${err?.localizedDescription ?: "unknown error"} (code=${err?.code})")
                 _isPlaying = false
                 _playbackState = PlayerConstants.STATE_IDLE
                 onExternalPlayStateChanged()
@@ -288,7 +297,37 @@ private class IosAvMediaPlayer(
         configureAudioSession()
         refreshSystemOutputVolume()
         val nsUrl = NSURL.URLWithString(url) ?: return
-        val item = AVPlayerItem.playerItemWithURL(nsUrl)
+        val host = nsUrl.host ?: ""
+        val item =
+            if (host.contains("googlevideo.com", ignoreCase = true)) {
+                // Match the Innertube client User-Agent encoded in the stream URL so googlevideo
+                // does not reject AppleCoreMedia's default UA with HTTP 403.
+                val ua =
+                    when {
+                        url.contains("c=VISIONOS", ignoreCase = true) -> YouTubeClient.VISIONOS.userAgent
+                        url.contains("c=IOS", ignoreCase = true) -> YouTubeClient.IOS.userAgent
+                        url.contains("c=ANDROID_VR", ignoreCase = true) -> YouTubeClient.ANDROID_VR.userAgent
+                        url.contains("c=ANDROID", ignoreCase = true) -> YouTubeClient.ANDROID.userAgent
+                        else -> YouTubeClient.USER_AGENT_WEB
+                    }
+                val asset =
+                    AVURLAsset.URLAssetWithURL(
+                        URL = nsUrl,
+                        options =
+                            mapOf(
+                                "AVURLAssetHTTPHeaderFieldsKey" to
+                                    mapOf(
+                                        "User-Agent" to ua,
+                                    ),
+                            ),
+                    )
+                AVPlayerItem.playerItemWithAsset(asset)
+            } else {
+                AVPlayerItem.playerItemWithURL(nsUrl)
+            }
+        // Keep forward buffer compact on older 4 GB RAM iPhones (e.g., iPhone 11) so streaming
+        // never balloons memory while still preventing audio dropouts.
+        item.preferredForwardBufferDuration = 15.0
         attachStudioMasteringTap(item, masteringConfig)
         avPlayer.replaceCurrentItemWithPlayerItem(item)
         avPlayer.volume = volume * sleepFadeFactor
@@ -788,12 +827,20 @@ private class IosMediaPlayerHandlerImpl(
         resolveJob?.cancel()
         resolveJob =
             coroutineScope.launch(Dispatchers.IO) {
-                // Hydrate SongEntity from Room so HighQualityAudioResolver has local metadata
-                // immediately for the parallel 320 kbps AAC race, and sync liked state.
-                val songEntity =
+                // Hydrate (or seed) SongEntity in Room BEFORE calling getStream so
+                // StreamRepositoryImpl immediately sees local title/artist/duration and races
+                // verified 320 kbps AAC alongside YouTube on every first-time song tap.
+                var songEntity =
                     runCatching {
                         songRepository.getSongById(mediaItem.mediaId).firstOrNull()
                     }.getOrNull()
+                if (songEntity == null && matchingTrack != null) {
+                    val seeded = matchingTrack.toSongEntity()
+                    runCatching {
+                        songRepository.insertSong(seeded).lastOrNull()
+                    }
+                    songEntity = seeded
+                }
                 if (songEntity != null) {
                     withContext(Dispatchers.Main) {
                         if (_nowPlaying.value?.mediaId == mediaItem.mediaId) {
@@ -815,18 +862,27 @@ private class IosMediaPlayerHandlerImpl(
                                 isVideo = false,
                                 muxed = false,
                             ).firstOrNull { !it.isNullOrBlank() }
+                    }.onFailure { err ->
+                        println("SimpMusic iOS: stream resolve error for ${mediaItem.mediaId}: $err")
                     }.getOrNull()
 
                 withContext(Dispatchers.Main) {
                     if (_nowPlaying.value?.mediaId != mediaItem.mediaId) return@withContext
                     if (!streamUrl.isNullOrBlank()) {
+                        val host = NSURL.URLWithString(streamUrl)?.host ?: "unknown"
+                        println("SimpMusic iOS: playing ${mediaItem.mediaId} via $host")
+                        lastReportedDurationMs = 0L
                         iosPlayer.loadUrlAndPlay(streamUrl, autoPlay)
                         val dur = iosPlayer.duration
+                        if (dur > 0L) {
+                            lastReportedDurationMs = dur
+                        }
                         _simpleMediaState.value = SimpleMediaState.Ready(dur)
                         if (autoPlay) {
                             startProgressUpdate()
                         }
                     } else {
+                        println("SimpMusic iOS: failed to resolve stream URL for ${mediaItem.mediaId}")
                         _simpleMediaState.value = SimpleMediaState.Initial
                         showToast(ToastType.PlayerError("Unable to resolve stream URL"))
                     }
@@ -1185,25 +1241,29 @@ private class IosMediaPlayerHandlerImpl(
 
     override fun getProgress(): Long = iosPlayer.currentPosition
 
+    private var lastReportedDurationMs: Long = 0L
+
     override fun startProgressUpdate() {
         progressJob?.cancel()
         progressJob =
-            coroutineScope.launch {
+            coroutineScope.launch(Dispatchers.Main) {
                 var tick = 0
                 while (isActive && iosPlayer.isPlaying) {
                     val pos = iosPlayer.currentPosition
                     val dur = iosPlayer.duration
-                    if (dur > 0L && _simpleMediaState.value is SimpleMediaState.Ready) {
+                    if (dur > 0L && dur != lastReportedDurationMs) {
+                        lastReportedDurationMs = dur
                         _simpleMediaState.value = SimpleMediaState.Ready(dur)
+                        updateNowPlayingInfo()
                     }
                     _simpleMediaState.value = SimpleMediaState.Progress(pos)
-                    // Track iPhone hardware volume changes smoothly for opt-in Fletcher-Munson Dynamic Loudness.
+                    // Track iPhone hardware volume changes cleanly for opt-in Dynamic Loudness.
                     iosPlayer.refreshSystemOutputVolume()
-                    if (tick % 2 == 0) {
+                    if (tick % 4 == 0) {
                         updateNowPlayingInfo()
                     }
                     tick++
-                    delay(250L)
+                    delay(500L)
                 }
             }
     }

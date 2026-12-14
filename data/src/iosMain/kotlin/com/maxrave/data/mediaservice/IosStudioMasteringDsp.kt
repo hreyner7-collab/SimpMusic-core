@@ -45,6 +45,8 @@ import platform.MediaToolbox.MTAudioProcessingTapRef
 import platform.MediaToolbox.MTAudioProcessingTapRefVar
 import platform.MediaToolbox.kMTAudioProcessingTapCallbacksVersion_0
 import platform.MediaToolbox.kMTAudioProcessingTapCreationFlag_PreEffects
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
 import kotlin.concurrent.Volatile
 import kotlin.math.PI
 import kotlin.math.abs
@@ -825,8 +827,10 @@ internal fun attachStudioMasteringTap(
                     params.setAudioTapProcessor(tap)
                     val mix = AVMutableAudioMix()
                     mix.setInputParameters(listOf(params))
-                    item.audioMix = mix
                     CFRelease(tap)
+                    dispatch_async(dispatch_get_main_queue()) {
+                        item.audioMix = mix
+                    }
                 } else {
                     holderRef.dispose()
                 }
