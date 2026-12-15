@@ -1,6 +1,7 @@
 package com.maxrave.spotify.auth
 
 import io.ktor.utils.io.core.*
+import okio.ByteString.Companion.toByteString
 import kotlin.io.encoding.Base64
 
 /**
@@ -76,6 +77,55 @@ object SpotifyTotp {
         }
 
         return result.toString()
+    }
+
+    /**
+     * Pure-KMP RFC 6238 / RFC 4226 TOTP (HMAC-SHA1, 30s period, 6 digits) matching
+     * `GoogleAuthenticator` bit-for-bit on iOS without JVM crypto dependencies.
+     */
+    internal fun computeRfc6238Totp(
+        secret: String,
+        timestampMs: Long,
+    ): String {
+        val keyBytes = base32Decode(secret)
+        val counter = timestampMs / 30_000L
+        val counterBytes = ByteArray(8)
+        var value = counter
+        for (i in 7 downTo 0) {
+            counterBytes[i] = (value and 0xFFL).toByte()
+            value = value ushr 8
+        }
+        val hash = counterBytes.toByteString().hmacSha1(keyBytes.toByteString()).toByteArray()
+        val offset = hash[hash.lastIndex].toInt() and 0x0F
+        val binary =
+            ((hash[offset].toInt() and 0x7F) shl 24) or
+                ((hash[offset + 1].toInt() and 0xFF) shl 16) or
+                ((hash[offset + 2].toInt() and 0xFF) shl 8) or
+                (hash[offset + 3].toInt() and 0xFF)
+        val otp = binary % 1_000_000
+        return otp.toString().padStart(6, '0')
+    }
+
+    internal fun base32Decode(encoded: String): ByteArray {
+        val cleaned = encoded.uppercase().filter { it != '=' && !it.isWhitespace() }
+        if (cleaned.isEmpty()) return ByteArray(0)
+        val out = ByteArray((cleaned.length * 5) / 8)
+        var buffer = 0
+        var bitsLeft = 0
+        var outIndex = 0
+        for (ch in cleaned) {
+            val idx = BASE32_ALPHABET.indexOf(ch)
+            if (idx < 0) continue
+            buffer = (buffer shl 5) or idx
+            bitsLeft += 5
+            if (bitsLeft >= 8) {
+                bitsLeft -= 8
+                if (outIndex < out.size) {
+                    out[outIndex++] = ((buffer shr bitsLeft) and 0xFF).toByte()
+                }
+            }
+        }
+        return if (outIndex == out.size) out else out.copyOf(outIndex)
     }
 }
 

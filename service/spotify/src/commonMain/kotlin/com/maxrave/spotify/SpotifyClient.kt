@@ -195,11 +195,6 @@ class SpotifyClient {
         contentType(ContentType.Application.Json)
         header("Authorization", "Bearer $authToken")
         header("Client-Token", clientToken)
-        header(
-            HttpHeaders
-                .AcceptEncoding,
-            "gzip, deflate, br",
-        )
         val variable =
             "{\"searchTerm\":\"${q}\",\"offset\":0,\"limit\":3,\"numberOfTopResults\":3,\"includeAudiobooks\":true,\"includePreReleases\":false}"
         val sha = "bc1ca2fcd0ba1013a0fc88e6cc4f190af501851e3dafd3e1ef85840297694428"
@@ -223,11 +218,6 @@ class SpotifyClient {
         headers {
             append(HttpHeaders.Accept, "application/protobuf")
             append(HttpHeaders.ContentType, "application/protobuf")
-            append(
-                HttpHeaders
-                    .AcceptEncoding,
-                "gzip, deflate, br",
-            )
             append(HttpHeaders.Authorization, "Bearer $token")
             append("Client-Token", clientToken)
             append(HttpHeaders.UserAgent, "Spotify/9.0.34.593 iOS/18.4 (iPhone15,3)")
@@ -249,7 +239,6 @@ class SpotifyClient {
             headers {
                 append(HttpHeaders.Accept, "application/json")
                 append(HttpHeaders.ContentType, "application/json")
-                append(HttpHeaders.AcceptEncoding, "gzip, deflate, br")
                 append(
                     HttpHeaders.UserAgent,
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0",
