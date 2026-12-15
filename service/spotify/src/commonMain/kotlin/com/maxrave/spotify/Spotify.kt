@@ -143,7 +143,11 @@ class Spotify {
         spotifyClient.getSpotifyCanvas(trackId, token, clientToken).body<CanvasResponse>()
     }
 
-    private suspend inline fun <reified T> unwrapSuccess(crossinline block: suspend () -> HttpResponse): T {
+    private suspend inline fun <reified T> unwrapSuccess(
+        maxAutoWaitSec: Long = 30L,
+        noinline onRateLimitWait: (suspend (Long) -> Unit)? = null,
+        crossinline block: suspend () -> HttpResponse,
+    ): T {
         var attempt = 0
         while (true) {
             apiPaceMutex.withLock {
@@ -162,12 +166,13 @@ class Spotify {
             }
             if (status == 429) {
                 val retryAfter = SpotifyRateLimitPolicy.parseRetryAfterSeconds(response.headers[HttpHeaders.RetryAfter])
-                val delayMs = SpotifyRateLimitPolicy.computeRetryDelayMs(attempt, retryAfter)
+                val delayMs = SpotifyRateLimitPolicy.computeRetryDelayMs(attempt, retryAfter, maxAutoWaitSec = maxAutoWaitSec)
                 if (delayMs != null) {
                     apiPaceMutex.withLock {
                         val until = Clock.System.now().toEpochMilliseconds() + delayMs
                         if (until > nextApiSlotAtMs) nextApiSlotAtMs = until
                     }
+                    onRateLimitWait?.invoke((delayMs / 1000L).coerceAtLeast(1L))
                     delay(delayMs)
                     attempt++
                     continue
@@ -201,9 +206,10 @@ class Spotify {
         clientToken: String,
         limit: Int = 50,
         offset: Int = 0,
+        onRateLimitWait: (suspend (Long) -> Unit)? = null,
     ): Result<SpotifyUserPlaylistsResponse> =
         runCatching {
-            unwrapSuccess { spotifyClient.getUserPlaylists(token, clientToken, limit, offset) }
+            unwrapSuccess(onRateLimitWait = onRateLimitWait) { spotifyClient.getUserPlaylists(token, clientToken, limit, offset) }
         }
 
     suspend fun getSavedTracks(
@@ -211,9 +217,10 @@ class Spotify {
         clientToken: String,
         limit: Int = 50,
         offset: Int = 0,
+        onRateLimitWait: (suspend (Long) -> Unit)? = null,
     ): Result<SpotifySavedTracksResponse> =
         runCatching {
-            unwrapSuccess { spotifyClient.getSavedTracks(token, clientToken, limit, offset) }
+            unwrapSuccess(onRateLimitWait = onRateLimitWait) { spotifyClient.getSavedTracks(token, clientToken, limit, offset) }
         }
 
     suspend fun getSavedAlbums(
@@ -221,9 +228,10 @@ class Spotify {
         clientToken: String,
         limit: Int = 50,
         offset: Int = 0,
+        onRateLimitWait: (suspend (Long) -> Unit)? = null,
     ): Result<SpotifySavedAlbumsResponse> =
         runCatching {
-            unwrapSuccess { spotifyClient.getSavedAlbums(token, clientToken, limit, offset) }
+            unwrapSuccess(onRateLimitWait = onRateLimitWait) { spotifyClient.getSavedAlbums(token, clientToken, limit, offset) }
         }
 
     suspend fun getPlaylistMeta(

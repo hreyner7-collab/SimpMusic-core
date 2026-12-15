@@ -2,6 +2,8 @@ package com.maxrave.domain.repository
 
 import com.maxrave.domain.utils.Resource
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 enum class SpotifyLibraryKind {
     LIKED_SONGS,
@@ -21,6 +23,13 @@ data class SpotifyLibraryItem(
     val lastSyncedAtMs: Long? = null,
 )
 
+data class SpotifyLibraryLoadProgress(
+    val stage: String,
+    val detail: String = "",
+    val progress: Float = 0f,
+    val itemsFound: Int = 0,
+)
+
 data class SpotifyImportProgress(
     val total: Int,
     val processed: Int,
@@ -31,9 +40,14 @@ data class SpotifyImportProgress(
     val playlistTitle: String = "",
     val isFinished: Boolean = false,
     val errorMessage: String? = null,
+    val stageMessage: String = "",
+    val progressFraction: Float? = null,
 )
 
 interface SpotifyLibraryRepository {
+    val libraryLoadProgress: StateFlow<SpotifyLibraryLoadProgress?>
+        get() = EMPTY_SPOTIFY_LOAD_PROGRESS
+
     fun isSpotifyConnected(): Flow<Boolean>
 
     /** True while the user is signed in through their own Spotify developer app. */
@@ -57,3 +71,5 @@ interface SpotifyLibraryRepository {
 
     fun syncAllSpotifyLibrary(): Flow<SpotifyImportProgress>
 }
+
+private val EMPTY_SPOTIFY_LOAD_PROGRESS: StateFlow<SpotifyLibraryLoadProgress?> = MutableStateFlow(null)

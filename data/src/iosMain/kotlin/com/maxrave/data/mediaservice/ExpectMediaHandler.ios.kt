@@ -159,9 +159,37 @@ import platform.UIKit.UIGraphicsImageRendererFormat
 import platform.UIKit.UIImage
 import kotlin.concurrent.Volatile
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 
 private const val IOS_MEDIA_TAG = "IosMediaHandler"
+
+/**
+ * Resolves the authoritative track duration on iOS.
+ * Apple CoreMedia (`AVPlayerItem.duration`) frequently mis-reports ~2.0x duration on YouTube
+ * fragmented MP4 (`itag=140`, `range=0-...`) audio streams. When authoritative metadata duration
+ * (from YouTube `dur=` URL parameter, `NewFormatEntity.lengthSeconds`, or `SongEntity.durationSeconds`)
+ * is known and `AVPlayerItem.duration` deviates wildly (> max(15s, 25%)), prefer metadata duration.
+ */
+internal fun resolveAccurateIosDurationMs(
+    rawPlayerMs: Long,
+    knownMetadataMs: Long,
+): Long {
+    if (knownMetadataMs > 0L) {
+        if (rawPlayerMs <= 0L) return knownMetadataMs
+        val toleranceMs = maxOf(15_000L, knownMetadataMs / 4L)
+        if (abs(rawPlayerMs - knownMetadataMs) > toleranceMs) {
+            return knownMetadataMs
+        }
+    }
+    return rawPlayerMs.coerceAtLeast(0L)
+}
+
+internal fun extractStreamUrlDurationMs(url: String): Long {
+    val match = Regex("""(?:[?&])dur=([0-9]+(?:\.[0-9]+)?)""").find(url) ?: return 0L
+    val sec = match.groupValues.getOrNull(1)?.toDoubleOrNull() ?: return 0L
+    return if (sec > 0.0 && sec.isFinite()) (sec * 1000.0).toLong() else 0L
+}
 
 actual fun createMediaServiceHandler(
     dataStoreManager: DataStoreManager,
@@ -439,7 +467,13 @@ private class IosAvMediaPlayer(
     }
 
     fun setFallbackDurationMs(durationMs: Long) {
-        _fallbackDurationMs = durationMs.coerceAtLeast(0L)
+        if (durationMs > 0L) {
+            _fallbackDurationMs = durationMs
+        }
+    }
+
+    fun clearFallbackDurationMs() {
+        _fallbackDurationMs = 0L
     }
 
     override fun setStudioMasteringEnabled(enabled: Boolean) {
@@ -537,6 +571,10 @@ private class IosAvMediaPlayer(
             } else {
                 AVPlayerItem.playerItemWithURL(nsUrl)
             }
+        val urlDurMs = extractStreamUrlDurationMs(url)
+        if (urlDurMs > 0L) {
+            _fallbackDurationMs = urlDurMs
+        }
         item.preferredForwardBufferDuration = 15.0
         item.audioTimePitchAlgorithm =
             if (playbackParameters.pitch != 1.0f) {
@@ -928,13 +966,18 @@ private class IosAvMediaPlayer(
     override val duration: Long
         get() {
             val item = avPlayer.currentItem
-            if (item != null) {
-                val sec = CMTimeGetSeconds(item.duration)
-                if (!sec.isNaN() && !sec.isInfinite() && sec > 0.0) {
-                    return (sec * 1000.0).toLong()
+            val rawMs =
+                if (item != null) {
+                    val sec = CMTimeGetSeconds(item.duration)
+                    if (!sec.isNaN() && !sec.isInfinite() && sec > 0.0) {
+                        (sec * 1000.0).toLong()
+                    } else {
+                        0L
+                    }
+                } else {
+                    0L
                 }
-            }
-            return _fallbackDurationMs
+            return resolveAccurateIosDurationMs(rawPlayerMs = rawMs, knownMetadataMs = _fallbackDurationMs)
         }
 
     override val bufferedPosition: Long
@@ -1252,6 +1295,7 @@ private class IosMediaPlayerHandlerImpl(
         center.previousTrackCommand.setEnabled(true)
         center.previousTrackCommand.addTargetWithHandler { _ ->
             iosPlayer.seekToPrevious()
+            updateNowPlayingInfo()
             MPRemoteCommandHandlerStatusSuccess
         }
         center.changePlaybackPositionCommand.setEnabled(true)
@@ -1264,20 +1308,10 @@ private class IosMediaPlayerHandlerImpl(
             updateNowPlayingInfo()
             MPRemoteCommandHandlerStatusSuccess
         }
-        center.skipForwardCommand.setEnabled(true)
-        center.skipForwardCommand.preferredIntervals = listOf(10.0)
-        center.skipForwardCommand.addTargetWithHandler { _ ->
-            iosPlayer.seekForward()
-            updateNowPlayingInfo()
-            MPRemoteCommandHandlerStatusSuccess
-        }
-        center.skipBackwardCommand.setEnabled(true)
-        center.skipBackwardCommand.preferredIntervals = listOf(10.0)
-        center.skipBackwardCommand.addTargetWithHandler { _ ->
-            iosPlayer.seekBack()
-            updateNowPlayingInfo()
-            MPRemoteCommandHandlerStatusSuccess
-        }
+        // Explicitly disable 10s skip commands so iOS Lock Screen & Control Center display
+        // Music Next (>>) and Previous (<<) track buttons instead of Podcast ±10s buttons.
+        center.skipForwardCommand.setEnabled(false)
+        center.skipBackwardCommand.setEnabled(false)
     }
 
     private fun handleTrackEnded() {
@@ -1330,6 +1364,20 @@ private class IosMediaPlayerHandlerImpl(
                 runCatching {
                     streamRepository.getFormatFlow(videoId).collectLatest { entity ->
                         _format.value = entity
+                        val formatDurMs = entity?.lengthSeconds?.takeIf { it > 0 }?.times(1000L) ?: 0L
+                        if (formatDurMs > 0L && _nowPlaying.value?.mediaId == videoId) {
+                            withContext(Dispatchers.Main) {
+                                if (_nowPlaying.value?.mediaId == videoId) {
+                                    iosPlayer.setFallbackDurationMs(formatDurMs)
+                                    val resolved = iosPlayer.duration
+                                    if (resolved > 0L && resolved != lastReportedDurationMs) {
+                                        lastReportedDurationMs = resolved
+                                        _simpleMediaState.value = SimpleMediaState.Ready(resolved)
+                                        updateNowPlayingInfo()
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1397,7 +1445,10 @@ private class IosMediaPlayerHandlerImpl(
             _queueData.value?.data?.listTracks?.firstOrNull { it.videoId == mediaItem.mediaId }
         val fallbackDurMs =
             (matchingTrack?.durationSeconds?.takeIf { it > 0 }?.times(1000L)) ?: 0L
-        iosPlayer.setFallbackDurationMs(fallbackDurMs)
+        iosPlayer.clearFallbackDurationMs()
+        if (fallbackDurMs > 0L) {
+            iosPlayer.setFallbackDurationMs(fallbackDurMs)
+        }
         _nowPlayingState.value =
             NowPlayingTrackState(
                 mediaItem = mediaItem,

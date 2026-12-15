@@ -10,6 +10,7 @@ import com.maxrave.domain.repository.PlaylistRepository
 import com.maxrave.domain.repository.SearchRepository
 import com.maxrave.domain.repository.SpotifyLibraryItem
 import com.maxrave.domain.repository.SpotifyLibraryKind
+import com.maxrave.domain.repository.SpotifyLibraryLoadProgress
 import com.maxrave.domain.repository.SpotifyLibraryRepository
 import com.maxrave.domain.utils.ParsedPlaylistLink
 import com.maxrave.domain.utils.PlaylistLinkParser
@@ -32,6 +33,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -110,6 +114,9 @@ internal class SpotifyLibraryRepositoryImpl(
     @Volatile private var lastKnownAuthKey: String = ""
     @Volatile private var cachedLibraryItems: List<SpotifyLibraryItem> = emptyList()
     @Volatile private var cachedLibraryAtMs: Long = 0L
+
+    private val _libraryLoadProgress = MutableStateFlow<SpotifyLibraryLoadProgress?>(null)
+    override val libraryLoadProgress: StateFlow<SpotifyLibraryLoadProgress?> = _libraryLoadProgress.asStateFlow()
 
     override fun isSpotifyConnected(): Flow<Boolean> =
         combine(dataStoreManager.spdc, dataStoreManager.spotifyOAuthRefreshToken) { spdc, own ->
@@ -447,134 +454,234 @@ internal class SpotifyLibraryRepositoryImpl(
 
         val existingValidRecords = validSyncRecords()
         val items = mutableListOf<SpotifyLibraryItem>()
+        _libraryLoadProgress.value =
+            SpotifyLibraryLoadProgress(
+                stage = "Connecting to Spotify",
+                detail = "Authenticating your Spotify session…",
+                progress = 0.12f,
+                itemsFound = 0,
+            )
 
-        // 1. Saved / Liked Songs count
-        val likedResp =
-            withAuthRetry { p, c ->
-                spotify.getSavedTracks(token = p, clientToken = c, limit = 1, offset = 0)
+        try {
+            val reportRateLimit: suspend (Long) -> Unit = { sec ->
+                _libraryLoadProgress.value =
+                    SpotifyLibraryLoadProgress(
+                        stage = "Spotify rate limit",
+                        detail = "Waiting ${sec}s before retrying…",
+                        progress = _libraryLoadProgress.value?.progress ?: 0.25f,
+                        itemsFound = items.size,
+                    )
             }
-        if (likedResp.isFailure) {
-            val err = likedResp.exceptionOrNull()
-            if (err is SpotifySessionExpiredException) {
-                return Resource.Error(err.message ?: "Spotify session expired — tap Reconnect Spotify to sign in again.")
-            }
-            if ((err as? SpotifyApiException)?.statusCode == 429) {
-                if (staleFallback.isNotEmpty()) {
-                    return Resource.Success(refreshLocalSyncStatus(staleFallback))
-                }
-                return Resource.Error(err.message ?: "Spotify rate-limited requests — wait a moment and tap Retry, or use Import Link.")
-            }
-            Logger.w(TAG, "Liked Songs count unavailable (${err?.message}); continuing to playlists")
-        }
-        likedResp.onSuccess { page ->
-            if (page.total > 0) {
-                val key = syncKey(SpotifyLibraryKind.LIKED_SONGS, LIKED_SONGS_ITEM_ID)
-                val synced = existingValidRecords[key]
-                items.add(
-                    SpotifyLibraryItem(
-                        id = LIKED_SONGS_ITEM_ID,
-                        kind = SpotifyLibraryKind.LIKED_SONGS,
-                        title = "Liked Songs",
-                        subtitle = "Spotify Liked Songs",
-                        thumbnailUrl = page.items.firstOrNull()?.effectiveTrack?.album?.images?.firstOrNull()?.url,
-                        trackCount = page.total,
-                        localPlaylistId = synced?.localPlaylistId,
-                        lastSyncedAtMs = synced?.lastSyncedAtMs,
-                    ),
+
+            // 1. Saved / Liked Songs count
+            _libraryLoadProgress.value =
+                SpotifyLibraryLoadProgress(
+                    stage = "Checking Liked Songs",
+                    detail = "Fetching your Spotify saved tracks…",
+                    progress = 0.28f,
+                    itemsFound = items.size,
                 )
-            }
-        }
-
-        // 2. User playlists (paginated)
-        var playlistOffset = 0
-        for (pageIdx in 0 until MAX_LIBRARY_LIST_PAGES) {
-            val res =
+            val likedResp =
                 withAuthRetry { p, c ->
-                    spotify.getUserPlaylists(token = p, clientToken = c, limit = 50, offset = playlistOffset)
+                    spotify.getSavedTracks(
+                        token = p,
+                        clientToken = c,
+                        limit = 1,
+                        offset = 0,
+                        onRateLimitWait = reportRateLimit,
+                    )
                 }
-            val page =
-                res.getOrElse { err ->
-                    if (items.isEmpty() && pageIdx == 0) {
-                        if (err !is SpotifySessionExpiredException && staleFallback.isNotEmpty()) {
-                            return Resource.Success(refreshLocalSyncStatus(staleFallback))
-                        }
-                        return Resource.Error(err.message ?: "Failed to load Spotify library")
+            if (likedResp.isFailure) {
+                val err = likedResp.exceptionOrNull()
+                if (err is SpotifySessionExpiredException) {
+                    return Resource.Error(err.message ?: "Spotify session expired — tap Reconnect Spotify to sign in again.")
+                }
+                if ((err as? SpotifyApiException)?.statusCode == 429) {
+                    if (staleFallback.isNotEmpty()) {
+                        return Resource.Success(refreshLocalSyncStatus(staleFallback))
                     }
-                    break
+                    return Resource.Error(err.message ?: "Spotify rate-limited requests — wait a moment and tap Retry, or use Import Link.")
                 }
-            page.items.forEach { pl ->
-                if (pl.id.isNotBlank()) {
-                    val key = syncKey(SpotifyLibraryKind.PLAYLIST, pl.id)
+                Logger.w(TAG, "Liked Songs count unavailable (${err?.message}); continuing to playlists")
+            }
+            likedResp.onSuccess { page ->
+                if (page.total > 0) {
+                    val key = syncKey(SpotifyLibraryKind.LIKED_SONGS, LIKED_SONGS_ITEM_ID)
                     val synced = existingValidRecords[key]
                     items.add(
                         SpotifyLibraryItem(
-                            id = pl.id,
-                            kind = SpotifyLibraryKind.PLAYLIST,
-                            title = pl.name.ifBlank { "Spotify Playlist" },
-                            subtitle = pl.owner?.displayName?.takeIf { it.isNotBlank() } ?: "Spotify Playlist",
-                            thumbnailUrl = pl.images?.firstOrNull()?.url,
-                            trackCount = pl.totalTracks,
+                            id = LIKED_SONGS_ITEM_ID,
+                            kind = SpotifyLibraryKind.LIKED_SONGS,
+                            title = "Liked Songs",
+                            subtitle = "Spotify Liked Songs",
+                            thumbnailUrl = page.items.firstOrNull()?.effectiveTrack?.album?.images?.firstOrNull()?.url,
+                            trackCount = page.total,
                             localPlaylistId = synced?.localPlaylistId,
                             lastSyncedAtMs = synced?.lastSyncedAtMs,
                         ),
                     )
                 }
             }
-            if (page.next == null || page.items.isEmpty()) break
-            playlistOffset += page.items.size
-        }
 
-        // 3. Saved albums (paginated)
-        var albumOffset = 0
-        for (pageIdx in 0 until MAX_LIBRARY_LIST_PAGES) {
-            val res =
-                withAuthRetry { p, c ->
-                    spotify.getSavedAlbums(token = p, clientToken = c, limit = 50, offset = albumOffset)
-                }
-            val page = res.getOrNull() ?: break
-            page.items.mapNotNull { it.album }.forEach { alb ->
-                if (alb.id.isNotBlank()) {
-                    val key = syncKey(SpotifyLibraryKind.ALBUM, alb.id)
-                    val synced = existingValidRecords[key]
-                    val artistLine = alb.artists.joinToString(", ") { it.name }.ifBlank { "Spotify Album" }
-                    items.add(
-                        SpotifyLibraryItem(
-                            id = alb.id,
-                            kind = SpotifyLibraryKind.ALBUM,
-                            title = alb.name.ifBlank { "Spotify Album" },
-                            subtitle = artistLine,
-                            thumbnailUrl = alb.images?.firstOrNull()?.url,
-                            trackCount = alb.totalTracks,
-                            localPlaylistId = synced?.localPlaylistId,
-                            lastSyncedAtMs = synced?.lastSyncedAtMs,
-                        ),
+            // 2. User playlists (paginated)
+            var playlistOffset = 0
+            for (pageIdx in 0 until MAX_LIBRARY_LIST_PAGES) {
+                val pageFrac = (0.45f + (pageIdx.toFloat() / MAX_LIBRARY_LIST_PAGES) * 0.28f).coerceAtMost(0.73f)
+                _libraryLoadProgress.value =
+                    SpotifyLibraryLoadProgress(
+                        stage = "Loading Spotify playlists",
+                        detail = "Page ${pageIdx + 1} · ${items.size} found so far",
+                        progress = pageFrac,
+                        itemsFound = items.size,
                     )
+                val res =
+                    withAuthRetry { p, c ->
+                        spotify.getUserPlaylists(
+                            token = p,
+                            clientToken = c,
+                            limit = 50,
+                            offset = playlistOffset,
+                            onRateLimitWait = reportRateLimit,
+                        )
+                    }
+                val page =
+                    res.getOrElse { err ->
+                        if (items.isEmpty() && pageIdx == 0) {
+                            if (err !is SpotifySessionExpiredException && staleFallback.isNotEmpty()) {
+                                return Resource.Success(refreshLocalSyncStatus(staleFallback))
+                            }
+                            return Resource.Error(err.message ?: "Failed to load Spotify library")
+                        }
+                        break
+                    }
+                page.items.forEach { pl ->
+                    if (pl.id.isNotBlank()) {
+                        val key = syncKey(SpotifyLibraryKind.PLAYLIST, pl.id)
+                        val synced = existingValidRecords[key]
+                        items.add(
+                            SpotifyLibraryItem(
+                                id = pl.id,
+                                kind = SpotifyLibraryKind.PLAYLIST,
+                                title = pl.name.ifBlank { "Spotify Playlist" },
+                                subtitle = pl.owner?.displayName?.takeIf { it.isNotBlank() } ?: "Spotify Playlist",
+                                thumbnailUrl = pl.images?.firstOrNull()?.url,
+                                trackCount = pl.totalTracks,
+                                localPlaylistId = synced?.localPlaylistId,
+                                lastSyncedAtMs = synced?.lastSyncedAtMs,
+                            ),
+                        )
+                    }
                 }
+                if (page.next == null || page.items.isEmpty()) break
+                playlistOffset += page.items.size
             }
-            if (page.next == null || page.items.isEmpty()) break
-            albumOffset += page.items.size
-        }
 
-        if (items.isNotEmpty()) {
-            val fetchedAt = Clock.System.now().toEpochMilliseconds()
-            cachedLibraryItems = items
-            cachedLibraryAtMs = fetchedAt
-            writeDiskLibraryCache(fetchedAt, items)
-        }
+            // 3. Saved albums (paginated)
+            var albumOffset = 0
+            for (pageIdx in 0 until MAX_LIBRARY_LIST_PAGES) {
+                val albumFrac = (0.78f + (pageIdx.toFloat() / MAX_LIBRARY_LIST_PAGES) * 0.18f).coerceAtMost(0.96f)
+                _libraryLoadProgress.value =
+                    SpotifyLibraryLoadProgress(
+                        stage = "Loading saved albums",
+                        detail = "Page ${pageIdx + 1} · ${items.size} found so far",
+                        progress = albumFrac,
+                        itemsFound = items.size,
+                    )
+                val res =
+                    withAuthRetry { p, c ->
+                        spotify.getSavedAlbums(
+                            token = p,
+                            clientToken = c,
+                            limit = 50,
+                            offset = albumOffset,
+                            onRateLimitWait = reportRateLimit,
+                        )
+                    }
+                val page = res.getOrNull() ?: break
+                page.items.mapNotNull { it.album }.forEach { alb ->
+                    if (alb.id.isNotBlank()) {
+                        val key = syncKey(SpotifyLibraryKind.ALBUM, alb.id)
+                        val synced = existingValidRecords[key]
+                        val artistLine = alb.artists.joinToString(", ") { it.name }.ifBlank { "Spotify Album" }
+                        items.add(
+                            SpotifyLibraryItem(
+                                id = alb.id,
+                                kind = SpotifyLibraryKind.ALBUM,
+                                title = alb.name.ifBlank { "Spotify Album" },
+                                subtitle = artistLine,
+                                thumbnailUrl = alb.images?.firstOrNull()?.url,
+                                trackCount = alb.totalTracks,
+                                localPlaylistId = synced?.localPlaylistId,
+                                lastSyncedAtMs = synced?.lastSyncedAtMs,
+                            ),
+                        )
+                    }
+                }
+                if (page.next == null || page.items.isEmpty()) break
+                albumOffset += page.items.size
+            }
 
-        return Resource.Success(items)
+            if (items.isNotEmpty()) {
+                val fetchedAt = Clock.System.now().toEpochMilliseconds()
+                cachedLibraryItems = items
+                cachedLibraryAtMs = fetchedAt
+                writeDiskLibraryCache(fetchedAt, items)
+            }
+            _libraryLoadProgress.value =
+                SpotifyLibraryLoadProgress(
+                    stage = "Spotify library ready",
+                    detail = "${items.size} collections loaded",
+                    progress = 1f,
+                    itemsFound = items.size,
+                )
+
+            return Resource.Success(items)
+        } finally {
+            _libraryLoadProgress.value = null
+        }
     }
 
     override fun importSpotifyItem(item: SpotifyLibraryItem): Flow<SpotifyImportProgress> =
         channelFlow {
             val key = syncKey(item.kind, item.id)
-            send(SpotifyImportProgress(total = item.trackCount, processed = 0, matched = 0, failed = 0, playlistTitle = item.title))
+            send(
+                SpotifyImportProgress(
+                    total = item.trackCount,
+                    processed = 0,
+                    matched = 0,
+                    failed = 0,
+                    playlistTitle = item.title,
+                    stageMessage = "Fetching tracklist from Spotify…",
+                    progressFraction = 0.06f,
+                ),
+            )
+
+            val onFetchPage: suspend (Int) -> Unit = { loadedCount ->
+                val fetchFrac =
+                    if (item.trackCount > 0) {
+                        (0.06f + (loadedCount.toFloat() / item.trackCount.toFloat()).coerceIn(0f, 1f) * 0.14f)
+                    } else {
+                        0.15f
+                    }
+                send(
+                    SpotifyImportProgress(
+                        total = maxOf(item.trackCount, loadedCount),
+                        processed = 0,
+                        matched = 0,
+                        failed = 0,
+                        currentTitle = "$loadedCount tracks loaded from Spotify…",
+                        playlistTitle = item.title,
+                        stageMessage = "Fetching tracklist from Spotify ($loadedCount tracks)…",
+                        progressFraction = fetchFrac,
+                    ),
+                )
+            }
 
             val fetched =
                 when (item.kind) {
-                    SpotifyLibraryKind.LIKED_SONGS -> fetchLikedTracks()
+                    SpotifyLibraryKind.LIKED_SONGS -> fetchLikedTracks(onFetchPage)
                     SpotifyLibraryKind.PLAYLIST -> {
-                        val apiRes = fetchPlaylistTracksViaApi(item.id, item.title, item.thumbnailUrl)
+                        val apiRes = fetchPlaylistTracksViaApi(item.id, item.title, item.thumbnailUrl, onFetchPage)
                         if (apiRes.isSuccess && apiRes.getOrNull()?.tracks?.isNotEmpty() == true) {
                             apiRes
                         } else {
@@ -584,7 +691,7 @@ internal class SpotifyLibraryRepositoryImpl(
                         }
                     }
                     SpotifyLibraryKind.ALBUM -> {
-                        val apiRes = fetchAlbumTracksViaApi(item.id, item.title, item.thumbnailUrl)
+                        val apiRes = fetchAlbumTracksViaApi(item.id, item.title, item.thumbnailUrl, onFetchPage)
                         if (apiRes.isSuccess && apiRes.getOrNull()?.tracks?.isNotEmpty() == true) {
                             apiRes
                         } else {
@@ -753,6 +860,17 @@ internal class SpotifyLibraryRepositoryImpl(
 
     override fun syncAllSpotifyLibrary(): Flow<SpotifyImportProgress> =
         channelFlow {
+            send(
+                SpotifyImportProgress(
+                    total = 0,
+                    processed = 0,
+                    matched = 0,
+                    failed = 0,
+                    playlistTitle = "Syncing Spotify Library",
+                    stageMessage = "Loading your Spotify playlists…",
+                    progressFraction = 0.03f,
+                ),
+            )
             val libraryRes = getUserSpotifyLibrary()
             val items =
                 (libraryRes as? Resource.Success)?.data.orEmpty()
@@ -786,14 +904,27 @@ internal class SpotifyLibraryRepositoryImpl(
                         itemFailed = prog.failed
                         itemPlaylistId = prog.targetLocalPlaylistId
                     } else {
+                        val subFrac =
+                            prog.progressFraction
+                                ?: if (prog.total > 0) (prog.processed.toFloat() / prog.total.toFloat()) else 0f
+                        val overallFrac =
+                            ((processed.toFloat() + subFrac.coerceIn(0f, 1f)) / total.toFloat()).coerceIn(0.03f, 0.99f)
+                        val trackNote =
+                            if (prog.total > 0 && prog.processed > 0) {
+                                "${prog.processed}/${prog.total} · ${prog.currentTitle}"
+                            } else {
+                                prog.currentTitle.ifBlank { prog.stageMessage.ifBlank { "Fetching tracks…" } }
+                            }
                         send(
                             SpotifyImportProgress(
                                 total = total,
                                 processed = processed,
-                                matched = totalMatched,
-                                failed = totalFailed,
-                                currentTitle = "${item.title}: ${prog.currentTitle}",
-                                playlistTitle = "Syncing Spotify Library",
+                                matched = totalMatched + prog.matched,
+                                failed = totalFailed + prog.failed,
+                                currentTitle = "${item.title}: $trackNote",
+                                playlistTitle = "Syncing Spotify (${processed + 1}/$total)",
+                                stageMessage = "Playlist ${processed + 1}/$total · ${item.title}",
+                                progressFraction = overallFrac,
                             ),
                         )
                     }
@@ -810,8 +941,10 @@ internal class SpotifyLibraryRepositoryImpl(
                         failed = totalFailed,
                         currentTitle = item.title,
                         targetLocalPlaylistId = lastPlaylistId,
-                        playlistTitle = "Syncing Spotify Library",
+                        playlistTitle = if (processed >= total) "Spotify Library" else "Syncing Spotify ($processed/$total)",
                         isFinished = processed >= total,
+                        stageMessage = if (processed >= total) "Finished syncing $total collections" else "Completed ${item.title}",
+                        progressFraction = (processed.toFloat() / total.toFloat()).coerceIn(0f, 1f),
                     ),
                 )
             }
@@ -823,7 +956,9 @@ internal class SpotifyLibraryRepositoryImpl(
         val tracks: List<ImportableTrack>,
     )
 
-    private suspend fun fetchLikedTracks(): Result<FetchedTrackCollection> {
+    private suspend fun fetchLikedTracks(
+        onPageLoaded: (suspend (Int) -> Unit)? = null,
+    ): Result<FetchedTrackCollection> {
         val collected = mutableListOf<ImportableTrack>()
         var thumb: String? = null
         var offset = 0
@@ -839,6 +974,7 @@ internal class SpotifyLibraryRepositoryImpl(
             page.items.mapNotNull { it.effectiveTrack }.forEach { dto ->
                 dto.toImportable()?.let { collected.add(it) }
             }
+            onPageLoaded?.invoke(collected.size)
             if (page.next == null || page.items.isEmpty()) break
             offset += page.items.size
         }
@@ -849,6 +985,7 @@ internal class SpotifyLibraryRepositoryImpl(
         playlistId: String,
         fallbackTitle: String,
         fallbackThumbnail: String?,
+        onPageLoaded: (suspend (Int) -> Unit)? = null,
     ): Result<FetchedTrackCollection> {
         var resolvedTitle = fallbackTitle
         var resolvedThumb = fallbackThumbnail
@@ -875,6 +1012,7 @@ internal class SpotifyLibraryRepositoryImpl(
                     }
                 }
             }
+            onPageLoaded?.invoke(collected.size)
             if (page.next == null || page.items.isEmpty()) break
             offset += page.items.size
         }
@@ -885,6 +1023,7 @@ internal class SpotifyLibraryRepositoryImpl(
         albumId: String,
         fallbackTitle: String,
         fallbackThumbnail: String?,
+        onPageLoaded: (suspend (Int) -> Unit)? = null,
     ): Result<FetchedTrackCollection> {
         val detail =
             withAuthRetry { p, c ->
@@ -900,6 +1039,7 @@ internal class SpotifyLibraryRepositoryImpl(
         firstPage?.items?.forEach { dto ->
             dto.toImportable(albumArtists)?.let { collected.add(it) }
         }
+        onPageLoaded?.invoke(collected.size)
         var nextUrl = firstPage?.next
         var pageGuard = 0
         while (!nextUrl.isNullOrBlank() && pageGuard < MAX_API_PAGES) {
@@ -912,6 +1052,7 @@ internal class SpotifyLibraryRepositoryImpl(
             nextPage.items.forEach { dto ->
                 dto.toImportable(albumArtists)?.let { collected.add(it) }
             }
+            onPageLoaded?.invoke(collected.size)
             nextUrl = nextPage.next
         }
         return Result.success(FetchedTrackCollection(title, thumb, collected))
@@ -1082,6 +1223,7 @@ internal class SpotifyLibraryRepositoryImpl(
                             matchedByIndex[index] = entity
                             processed++
                             if (entity != null) matchedCount++ else failedCount++
+                            val matchFrac = 0.20f + (processed.toFloat() / total.toFloat()).coerceIn(0f, 1f) * 0.75f
                             emitProgress(
                                 SpotifyImportProgress(
                                     total = total,
@@ -1090,6 +1232,8 @@ internal class SpotifyLibraryRepositoryImpl(
                                     failed = failedCount,
                                     currentTitle = track.title,
                                     playlistTitle = playlistTitle,
+                                    stageMessage = "Matching tracks ($processed/$total)…",
+                                    progressFraction = matchFrac,
                                 ),
                             )
                         }
@@ -1099,6 +1243,18 @@ internal class SpotifyLibraryRepositoryImpl(
         }
 
         val songs = matchedByIndex.filterNotNull().distinctBy { it.videoId }
+        emitProgress(
+            SpotifyImportProgress(
+                total = total,
+                processed = total,
+                matched = matchedCount,
+                failed = failedCount,
+                currentTitle = "Saving ${songs.size} matched tracks to Library…",
+                playlistTitle = playlistTitle,
+                stageMessage = "Saving playlist…",
+                progressFraction = 0.98f,
+            ),
+        )
         val finalId =
             if (songs.isNotEmpty()) {
                 upsertLocalPlaylist(
@@ -1124,6 +1280,8 @@ internal class SpotifyLibraryRepositoryImpl(
                 isFinished = true,
                 errorMessage =
                     if (songs.isEmpty()) "No matching YouTube Music tracks found for \"$playlistTitle\"." else null,
+                stageMessage = if (songs.isEmpty()) "No matches found" else "Saved ${songs.size} tracks",
+                progressFraction = 1f,
             ),
         )
     }
