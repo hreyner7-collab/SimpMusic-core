@@ -59,6 +59,7 @@ import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
 import com.maxrave.logger.Logger
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -1460,6 +1461,7 @@ private class IosMediaPlayerHandlerImpl(
                                 muxed = false,
                             ).firstOrNull { !it.isNullOrBlank() }
                     }.onFailure { err ->
+                        if (err is CancellationException) throw err
                         println("SimpMusic iOS: stream resolve error for ${mediaItem.mediaId}: $err")
                     }.getOrNull()
 
@@ -1778,12 +1780,19 @@ private class IosMediaPlayerHandlerImpl(
         }
         sleepSongsRemaining = if (minutes == Int.MAX_VALUE) 1 else 0
         sleepTimerJob?.cancel()
+        iosPlayer.sleepFadeFactor = 1f
+        // Publish active sleep timer state synchronously so UI badges and callers see it immediately.
+        _sleepTimerState.value =
+            if (minutes == Int.MAX_VALUE) {
+                SleepTimerState(isDone = false, timeRemaining = -1, songsRemaining = 1)
+            } else {
+                SleepTimerState(isDone = false, timeRemaining = minutes, songsRemaining = 0)
+            }
         sleepTimerJob =
             coroutineScope.launch(Dispatchers.Main) {
                 var stoppedPlayback = false
                 try {
                     if (minutes == Int.MAX_VALUE) {
-                        _sleepTimerState.value = SleepTimerState(isDone = false, timeRemaining = -1, songsRemaining = 1)
                         var dur = iosPlayer.duration
                         while (dur <= 0L && isActive) {
                             delay(500L)
