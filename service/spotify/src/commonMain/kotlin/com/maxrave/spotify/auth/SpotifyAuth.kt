@@ -63,33 +63,43 @@ class SpotifyAuth(
             val sTime = "$serverTime"
             val cTime = "$serverTime"
 
+            var lastStatusCode: Int? = null
             suspend fun fetchCandidate(reason: String, productType: String): PersonalTokenResponse? =
                 try {
-                    spotifyClient.getSpotifyAccessToken(
-                        spdc = cleanSpdc,
-                        otpValue = otpValue,
-                        reason = reason,
-                        sTime = sTime,
-                        cTime = cTime,
-                        totpVersion = totpVer,
-                        productType = productType,
-                    ).body<PersonalTokenResponse>()
+                    val response =
+                        spotifyClient.getSpotifyAccessToken(
+                            spdc = cleanSpdc,
+                            otpValue = otpValue,
+                            reason = reason,
+                            sTime = sTime,
+                            cTime = cTime,
+                            totpVersion = totpVer,
+                            productType = productType,
+                        )
+                    lastStatusCode = response.status.value
+                    if (response.status.value in 200..299) {
+                        response.body<PersonalTokenResponse>()
+                    } else {
+                        Logger.w("Auth", "Spotify /api/token ($reason/$productType) returned HTTP ${response.status.value}")
+                        null
+                    }
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    Logger.w("Auth", "Spotify /api/token ($reason/$productType) failed: ${e.message}")
                     null
                 }
 
             var tokenData = fetchCandidate(reason = "transport", productType = "web-player")
-            if (tokenData == null || tokenData.accessToken.isBlank() || tokenData.isAnonymous) {
+            if (tokenData == null || tokenData.accessToken.isBlank() || (cleanSpdc.isNotBlank() && tokenData.isAnonymous)) {
                 tokenData = fetchCandidate(reason = "init", productType = "web-player") ?: tokenData
             }
-            if (tokenData == null || tokenData.accessToken.isBlank() || tokenData.isAnonymous) {
+            if (tokenData == null || tokenData.accessToken.isBlank() || (cleanSpdc.isNotBlank() && tokenData.isAnonymous)) {
                 tokenData = fetchCandidate(reason = "init", productType = "mobile-web-player") ?: tokenData
             }
 
             // Validate token
             if (tokenData == null || tokenData.accessToken.isEmpty()) {
-                throw Exception("Unsuccessful token request")
+                val suffix = lastStatusCode?.let { " (HTTP $it)" } ?: ""
+                throw Exception("Unsuccessful token request$suffix")
             }
 
             if (tokenData.isAnonymous) {

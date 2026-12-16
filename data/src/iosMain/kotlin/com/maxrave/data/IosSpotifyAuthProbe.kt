@@ -40,7 +40,7 @@ suspend fun runIosSpotifyAuthSelfAudit(): Pair<Boolean, String> =
         val client = SpotifyClient()
         val auth = SpotifyAuth(client)
         val secretFetched = auth.getTotpSecret().getOrDefault(false)
-        val serverTimeBody = client.getSpotifyServerTime("probe_invalid_spdc").body<String>()
+        val serverTimeBody = client.getSpotifyServerTime("").body<String>()
         val serverTime =
             Json
                 .parseToJsonElement(serverTimeBody)
@@ -52,18 +52,30 @@ suspend fun runIosSpotifyAuthSelfAudit(): Pair<Boolean, String> =
             return false to "Unexpected Spotify serverTime=$serverTime"
         }
 
-        // Sending a synthetic probe sp_dc to /api/token with a real TOTP must be accepted by Spotify
-        // and answered with a valid JSON guest/anonymous token (proving TOTP + JSON decoding work!).
-        val probeTokenRes = auth.refreshToken("probe_invalid_spdc")
-        val probeToken = probeTokenRes.getOrNull()
-        if (probeToken == null || probeToken.accessToken.isBlank()) {
-            return false to "Spotify TOTP /api/token exchange failed on iOS: ${probeTokenRes.exceptionOrNull()?.message}"
+        // 3a. Anonymous TOTP /api/token round-trip (blank sp_dc -> no Cookie header):
+        // Spotify MUST accept our RFC 6238 TOTP + headers and return a 200 JSON guest token.
+        val anonTokenRes = auth.refreshToken("")
+        val anonToken = anonTokenRes.getOrNull()
+        if (anonToken == null || anonToken.accessToken.isBlank()) {
+            return false to "Spotify anonymous TOTP /api/token exchange failed on iOS: ${anonTokenRes.exceptionOrNull()?.message}"
+        }
+
+        // 3b. Cookie delivery proof (invalid sp_dc -> MUST send `Cookie: sp_dc=...` unstripped):
+        // If Ktor HttpCookies ever silently strips/overwrites `Cookie: sp_dc=...`, Spotify returns
+        // HTTP 200 anonymous instead of HTTP 401 Unauthorized. Verifying HTTP 401 proves real user
+        // `sp_dc` cookies actually reach Spotify intact!
+        val invalidSpdcRes = auth.refreshToken("probe_invalid_spdc")
+        val invalidSpdcErr = invalidSpdcRes.exceptionOrNull()?.message.orEmpty()
+        if (invalidSpdcRes.isSuccess || !invalidSpdcErr.contains("401")) {
+            return false to
+                "Spotify Cookie: sp_dc delivery check failed — expected HTTP 401 for invalid sp_dc, " +
+                "got success=${invalidSpdcRes.isSuccess} err='$invalidSpdcErr'"
         }
 
         true to
             "TOTP=$v22Otp(rfc=287082) clientTokenLen=${clientToken.length} " +
-            "secretFetched=$secretFetched serverTime=$serverTime probeTokenLen=${probeToken.accessToken.length} " +
-            "isAnonymous=${probeToken.isAnonymous}"
+            "secretFetched=$secretFetched serverTime=$serverTime anonTokenLen=${anonToken.accessToken.length} " +
+            "spdcCookieDelivered=HTTP401"
     }.getOrElse { err ->
         false to "SpotifyAuthProbe threw: ${err.message ?: err}"
     }
