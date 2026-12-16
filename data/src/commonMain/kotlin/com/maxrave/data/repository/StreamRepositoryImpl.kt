@@ -82,11 +82,21 @@ internal class StreamRepositoryImpl(
                     val created =
                         backgroundScope.async {
                             hedged(HEDGE_AFTER_MS) {
-                                youTube.player(
-                                    videoId,
-                                    noLogIn = noLogIn,
-                                    preferredAudioLanguage = preferredAudioLanguage,
-                                )
+                                val primary =
+                                    youTube.player(
+                                        videoId,
+                                        noLogIn = noLogIn,
+                                        preferredAudioLanguage = preferredAudioLanguage,
+                                    )
+                                if (primary.isSuccess || noLogIn) {
+                                    primary
+                                } else {
+                                    youTube.player(
+                                        videoId,
+                                        noLogIn = true,
+                                        preferredAudioLanguage = preferredAudioLanguage,
+                                    )
+                                }
                             }
                         }
                     inFlightPlayers[flightKey] = created
