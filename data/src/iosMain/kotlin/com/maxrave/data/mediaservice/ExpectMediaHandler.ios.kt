@@ -81,7 +81,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import platform.UIKit.UIApplication
+import platform.UIKit.UIBackgroundTaskIdentifier
+import platform.UIKit.UIBackgroundTaskInvalid
 import platform.AVFAudio.AVAudioSession
 import platform.AVFAudio.AVAudioSessionCategoryPlayback
 import platform.AVFAudio.AVAudioSessionInterruptionNotification
@@ -1125,6 +1129,7 @@ private class IosMediaPlayerHandlerImpl(
     private var progressJob: Job? = null
     private var bufferedJob: Job? = null
     private var resolveJob: Job? = null
+    private var resolveBgTaskId: UIBackgroundTaskIdentifier = UIBackgroundTaskInvalid
     private var formatJob: Job? = null
     private var artworkJob: Job? = null
     private var sleepTimerJob: Job? = null
@@ -1434,6 +1439,22 @@ private class IosMediaPlayerHandlerImpl(
             }
     }
 
+    private fun beginResolveBackgroundTask() {
+        endResolveBackgroundTask()
+        resolveBgTaskId =
+            UIApplication.sharedApplication.beginBackgroundTaskWithName("SimpMusicResolveNextTrack") {
+                endResolveBackgroundTask()
+            }
+    }
+
+    private fun endResolveBackgroundTask() {
+        val taskId = resolveBgTaskId
+        if (taskId != UIBackgroundTaskInvalid) {
+            resolveBgTaskId = UIBackgroundTaskInvalid
+            UIApplication.sharedApplication.endBackgroundTask(taskId)
+        }
+    }
+
     private fun resolveAndPlay(
         mediaItem: GenericMediaItem,
         autoPlay: Boolean,
@@ -1468,8 +1489,10 @@ private class IosMediaPlayerHandlerImpl(
         }
 
         resolveJob?.cancel()
+        beginResolveBackgroundTask()
         resolveJob =
             coroutineScope.launch(Dispatchers.IO) {
+                try {
                 var songEntity =
                     runCatching {
                         songRepository.getSongById(mediaItem.mediaId).firstOrNull()
@@ -1540,6 +1563,11 @@ private class IosMediaPlayerHandlerImpl(
                     }
                     syncControlState()
                     updateNowPlayingInfo()
+                }
+                } finally {
+                    withContext(NonCancellable + Dispatchers.Main) {
+                        endResolveBackgroundTask()
+                    }
                 }
             }
     }
