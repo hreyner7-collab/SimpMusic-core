@@ -59,6 +59,8 @@ class Spotify {
     private val spotifyClient = SpotifyClient()
     private val spotifyAuth = SpotifyAuth(spotifyClient)
     private val apiPaceMutex = Mutex()
+    private val pathfinderHashMutex = Mutex()
+    private val pathfinderHashes = SpotifyPathfinder.DEFAULT_HASHES.toMutableMap()
     @Volatile private var nextApiSlotAtMs: Long = 0L
 
     /**
@@ -270,6 +272,142 @@ class Spotify {
     ): Result<SpotifyAlbumTracksPageDto> =
         runCatching {
             unwrapSuccess { spotifyClient.getApiUrl(nextUrl, token, clientToken) }
+        }
+
+    private suspend fun getPathfinderHash(operationName: String): String =
+        pathfinderHashMutex.withLock {
+            pathfinderHashes[operationName]
+                ?: SpotifyPathfinder.DEFAULT_HASHES[operationName]
+                ?: error("Unknown Pathfinder operation: $operationName")
+        }
+
+    private suspend fun refreshPathfinderHashesFromWebPlayer(): Boolean =
+        pathfinderHashMutex.withLock {
+            runCatching {
+                val html = spotifyClient.getOpenSpotifyHomeHtml().bodyAsText()
+                val scripts = SpotifyPathfinder.extractWebPlayerScriptUrls(html)
+                var updated = 0
+                for (scriptUrl in scripts.take(8)) {
+                    val js = runCatching { spotifyClient.getRawTextUrl(scriptUrl).bodyAsText() }.getOrNull() ?: continue
+                    val discovered = SpotifyPathfinder.extractPersistedQueryHashes(js)
+                    if (discovered.isNotEmpty()) {
+                        pathfinderHashes.putAll(discovered)
+                        updated += discovered.size
+                    }
+                    if (pathfinderHashes.keys.containsAll(SpotifyPathfinder.DEFAULT_HASHES.keys) && updated >= 4) {
+                        break
+                    }
+                }
+                updated > 0
+            }.getOrDefault(false)
+        }
+
+    private suspend fun executePathfinderRaw(
+        operationName: String,
+        variables: kotlinx.serialization.json.JsonObject,
+        token: String,
+        clientToken: String,
+    ): String {
+        var retriedHash = false
+        while (true) {
+            val hash = getPathfinderHash(operationName)
+            val payload = SpotifyPathfinder.buildQueryPayload(operationName, hash, variables)
+            val response = spotifyClient.postPathfinderQuery(token, clientToken, payload)
+            val status = response.status.value
+            val body = response.bodyAsText()
+            if (status in 200..299) {
+                if (SpotifyPathfinder.isPersistedQueryNotFound(body) && !retriedHash) {
+                    retriedHash = true
+                    if (refreshPathfinderHashesFromWebPlayer()) continue
+                }
+                return body
+            }
+            if (status == 429) {
+                val retryAfter = SpotifyRateLimitPolicy.parseRetryAfterSeconds(response.headers[HttpHeaders.RetryAfter])
+                throw SpotifyApiException(
+                    statusCode = 429,
+                    retryAfterSeconds = retryAfter,
+                    message = "Spotify Pathfinder HTTP 429",
+                )
+            }
+            throw SpotifyApiException(
+                statusCode = status,
+                retryAfterSeconds = null,
+                message = "Spotify Pathfinder HTTP $status",
+            )
+        }
+    }
+
+    suspend fun getPathfinderLibraryPage(
+        token: String,
+        clientToken: String,
+        limit: Int = 100,
+        offset: Int = 0,
+    ): Result<PathfinderLibraryPage> =
+        runCatching {
+            val raw =
+                executePathfinderRaw(
+                    operationName = SpotifyPathfinder.OP_LIBRARY_V3,
+                    variables = SpotifyPathfinder.libraryV3Variables(limit = limit, offset = offset),
+                    token = token,
+                    clientToken = clientToken,
+                )
+            SpotifyPathfinder.parseLibraryV3Page(raw)
+        }
+
+    suspend fun getPathfinderLikedTracksPage(
+        token: String,
+        clientToken: String,
+        limit: Int = 100,
+        offset: Int = 0,
+    ): Result<PathfinderTrackPage> =
+        runCatching {
+            val raw =
+                executePathfinderRaw(
+                    operationName = SpotifyPathfinder.OP_FETCH_LIBRARY_TRACKS,
+                    variables = SpotifyPathfinder.libraryTracksVariables(limit = limit, offset = offset),
+                    token = token,
+                    clientToken = clientToken,
+                )
+            SpotifyPathfinder.parseLibraryTracksPage(raw)
+        }
+
+    suspend fun getPathfinderPlaylistPage(
+        playlistId: String,
+        token: String,
+        clientToken: String,
+        limit: Int = 100,
+        offset: Int = 0,
+        fallbackTitle: String = "Spotify Playlist",
+    ): Result<PathfinderTrackPage> =
+        runCatching {
+            val raw =
+                executePathfinderRaw(
+                    operationName = SpotifyPathfinder.OP_FETCH_PLAYLIST,
+                    variables = SpotifyPathfinder.fetchPlaylistVariables(playlistId = playlistId, limit = limit, offset = offset),
+                    token = token,
+                    clientToken = clientToken,
+                )
+            SpotifyPathfinder.parsePlaylistPage(raw, fallbackTitle = fallbackTitle)
+        }
+
+    suspend fun getPathfinderAlbumPage(
+        albumId: String,
+        token: String,
+        clientToken: String,
+        limit: Int = 100,
+        offset: Int = 0,
+        fallbackTitle: String = "Spotify Album",
+    ): Result<PathfinderTrackPage> =
+        runCatching {
+            val raw =
+                executePathfinderRaw(
+                    operationName = SpotifyPathfinder.OP_GET_ALBUM,
+                    variables = SpotifyPathfinder.getAlbumVariables(albumId = albumId, limit = limit, offset = offset),
+                    token = token,
+                    clientToken = clientToken,
+                )
+            SpotifyPathfinder.parseAlbumPage(raw, fallbackTitle = fallbackTitle)
         }
 
     suspend fun getPublicEmbedCollection(

@@ -360,6 +360,37 @@ class SpotifyClient {
         clientToken = clientToken,
     )
 
+    suspend fun postPathfinderQuery(
+        authToken: String,
+        clientToken: String,
+        bodyJson: String,
+    ) = jsonClient.post("https://api-partner.spotify.com/pathfinder/v2/query") {
+        userAgent(USER_AGENT)
+        header("Authorization", "Bearer $authToken")
+        if (clientToken.isNotBlank()) {
+            header("Client-Token", clientToken)
+        }
+        header("App-platform", "WebPlayer")
+        header("Spotify-App-Version", "1.2.61.20.g3b4cd5b2")
+        header("Origin", "https://open.spotify.com")
+        header("Referer", "https://open.spotify.com/")
+        header(HttpHeaders.Accept, "application/json")
+        header(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9")
+        contentType(ContentType.Application.Json)
+        setBody(bodyJson)
+    }
+
+    suspend fun getOpenSpotifyHomeHtml() =
+        spotifyClient.get("https://open.spotify.com/") {
+            userAgent(USER_AGENT)
+            header(HttpHeaders.Accept, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        }
+
+    suspend fun getRawTextUrl(url: String) =
+        spotifyClient.get(url) {
+            userAgent(USER_AGENT)
+        }
+
     suspend fun getPublicEmbedHtml(
         kind: String,
         id: String,

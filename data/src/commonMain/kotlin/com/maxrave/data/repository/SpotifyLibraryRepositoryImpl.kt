@@ -19,6 +19,8 @@ import com.maxrave.domain.utils.SpotifyTrackMatcher
 import com.maxrave.domain.utils.toSongEntity
 import com.maxrave.domain.utils.toTrack
 import com.maxrave.logger.Logger
+import com.maxrave.spotify.PathfinderLibraryEntryKind
+import com.maxrave.spotify.PathfinderTrackItem
 import com.maxrave.spotify.Spotify
 import com.maxrave.spotify.SpotifyApiException
 import com.maxrave.spotify.auth.SpotifyLoginRequest
@@ -57,8 +59,8 @@ private const val TAG = "SpotifyLibraryRepo"
 private const val SYNC_MAP_DATASTORE_KEY = "spotify_synced_playlist_map"
 private const val LIBRARY_CACHE_DATASTORE_KEY = "spotify_library_cache_v1"
 private const val LIKED_SONGS_ITEM_ID = "liked_songs"
-private const val MAX_LIBRARY_LIST_PAGES = 5
-private const val MAX_API_PAGES = 20
+private const val MAX_LIBRARY_LIST_PAGES = 10
+private const val MAX_API_PAGES = 30
 private const val LIBRARY_CACHE_TTL_MS = 5 * 60_000L
 
 private class SpotifySessionExpiredException(
@@ -473,7 +475,38 @@ internal class SpotifyLibraryRepositoryImpl(
                     )
             }
 
-            // 1. Saved / Liked Songs count
+            // Prefer Spotify's native Web Player Pathfinder v2 GraphQL API for browser sp_dc
+            // sessions: Spotify aggressively 429 rate-limits `api.spotify.com/v1/me/...` for the
+            // shared web-player clientId, whereas Pathfinder v2 returns all flattened playlists
+            // (including folders), Liked Songs, and Saved Albums cleanly with HTTP 200.
+            if (!hasOwnAppAuth) {
+                val pathfinderResult = loadLibraryViaPathfinder(existingValidRecords)
+                if (pathfinderResult.isSuccess) {
+                    val hydrated = pathfinderResult.getOrThrow()
+                    if (hydrated.isNotEmpty()) {
+                        val fetchedAt = Clock.System.now().toEpochMilliseconds()
+                        cachedLibraryItems = hydrated
+                        cachedLibraryAtMs = fetchedAt
+                        writeDiskLibraryCache(fetchedAt, hydrated)
+                    }
+                    _libraryLoadProgress.value =
+                        SpotifyLibraryLoadProgress(
+                            stage = "Spotify library ready",
+                            detail = "${hydrated.size} collections loaded",
+                            progress = 1f,
+                            itemsFound = hydrated.size,
+                        )
+                    return Resource.Success(hydrated)
+                } else {
+                    val pfErr = pathfinderResult.exceptionOrNull()
+                    if (pfErr is SpotifySessionExpiredException) {
+                        return Resource.Error(pfErr.message ?: "Spotify session expired — tap Reconnect Spotify to sign in again.")
+                    }
+                    Logger.w(TAG, "Pathfinder libraryV3 failed (${pfErr?.message}); falling back to REST Web API")
+                }
+            }
+
+            // 1. Saved / Liked Songs count (Own-App OAuth PKCE or REST fallback)
             _libraryLoadProgress.value =
                 SpotifyLibraryLoadProgress(
                     stage = "Checking Liked Songs",
@@ -956,9 +989,203 @@ internal class SpotifyLibraryRepositoryImpl(
         val tracks: List<ImportableTrack>,
     )
 
+    private fun PathfinderTrackItem.toImportable(): ImportableTrack? {
+        if (title.isBlank()) return null
+        return ImportableTrack(
+            title = title,
+            artists = artists,
+            durationMs = durationMs,
+        )
+    }
+
+    private suspend fun loadLibraryViaPathfinder(
+        existingValidRecords: Map<String, SyncedPlaylistRecord>,
+    ): Result<List<SpotifyLibraryItem>> {
+        val rawEntries = mutableListOf<SpotifyLibraryItem>()
+        val seenKeys = mutableSetOf<String>()
+        var offset = 0
+
+        for (pageIdx in 0 until MAX_LIBRARY_LIST_PAGES) {
+            val pageFrac = (0.20f + (pageIdx.toFloat() / MAX_LIBRARY_LIST_PAGES) * 0.24f).coerceAtMost(0.44f)
+            _libraryLoadProgress.value =
+                SpotifyLibraryLoadProgress(
+                    stage = "Loading Spotify library",
+                    detail = "Page ${pageIdx + 1} · ${rawEntries.size} collections found",
+                    progress = pageFrac,
+                    itemsFound = rawEntries.size,
+                )
+            val pageRes =
+                withAuthRetry { p, c ->
+                    if (c.isBlank()) {
+                        Result.failure(IllegalStateException("Client-Token unavailable for Pathfinder"))
+                    } else {
+                        spotify.getPathfinderLibraryPage(token = p, clientToken = c, limit = 100, offset = offset)
+                    }
+                }
+            val page = pageRes.getOrElse { return if (pageIdx == 0) Result.failure(it) else break }
+            for (entry in page.entries) {
+                val kind =
+                    when (entry.kind) {
+                        PathfinderLibraryEntryKind.LIKED_SONGS -> SpotifyLibraryKind.LIKED_SONGS
+                        PathfinderLibraryEntryKind.PLAYLIST -> SpotifyLibraryKind.PLAYLIST
+                        PathfinderLibraryEntryKind.ALBUM -> SpotifyLibraryKind.ALBUM
+                    }
+                val key = syncKey(kind, entry.id)
+                if (!seenKeys.add(key)) continue
+                val synced = existingValidRecords[key]
+                rawEntries.add(
+                    SpotifyLibraryItem(
+                        id = entry.id,
+                        kind = kind,
+                        title = entry.title,
+                        subtitle = entry.subtitle,
+                        thumbnailUrl = entry.thumbnailUrl,
+                        trackCount = entry.trackCount,
+                        localPlaylistId = synced?.localPlaylistId,
+                        lastSyncedAtMs = synced?.lastSyncedAtMs,
+                    ),
+                )
+            }
+            if (page.rawItemCount <= 0) break
+            offset += page.rawItemCount
+            if (offset >= page.totalCount) break
+        }
+
+        if (rawEntries.isEmpty()) return Result.success(emptyList())
+
+        // Hydrate exact track counts (libraryV3 omits counts on playlists/albums) concurrently
+        // with bounded concurrency so low-RAM phones stay responsive while showing live progress.
+        val totalToHydrate = rawEntries.size
+        val semaphore = Semaphore(4)
+        val progressMutex = Mutex()
+        var hydratedCount = 0
+        val hydratedItems =
+            coroutineScope {
+                rawEntries
+                    .map { item ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                val updated =
+                                    runCatching {
+                                        when (item.kind) {
+                                            SpotifyLibraryKind.LIKED_SONGS -> {
+                                                val page =
+                                                    withAuthRetry { p, c ->
+                                                        spotify.getPathfinderLikedTracksPage(token = p, clientToken = c, limit = 1, offset = 0)
+                                                    }.getOrNull()
+                                                if (page != null) {
+                                                    item.copy(
+                                                        trackCount = maxOf(item.trackCount, page.totalCount),
+                                                        thumbnailUrl = item.thumbnailUrl ?: page.thumbnailUrl,
+                                                    )
+                                                } else {
+                                                    item
+                                                }
+                                            }
+                                            SpotifyLibraryKind.PLAYLIST -> {
+                                                val page =
+                                                    withAuthRetry { p, c ->
+                                                        spotify.getPathfinderPlaylistPage(
+                                                            playlistId = item.id,
+                                                            token = p,
+                                                            clientToken = c,
+                                                            limit = 1,
+                                                            offset = 0,
+                                                            fallbackTitle = item.title,
+                                                        )
+                                                    }.getOrNull()
+                                                if (page != null) {
+                                                    item.copy(
+                                                        trackCount = maxOf(item.trackCount, page.totalCount),
+                                                        thumbnailUrl = item.thumbnailUrl ?: page.thumbnailUrl,
+                                                    )
+                                                } else {
+                                                    item
+                                                }
+                                            }
+                                            SpotifyLibraryKind.ALBUM -> {
+                                                val page =
+                                                    withAuthRetry { p, c ->
+                                                        spotify.getPathfinderAlbumPage(
+                                                            albumId = item.id,
+                                                            token = p,
+                                                            clientToken = c,
+                                                            limit = 1,
+                                                            offset = 0,
+                                                            fallbackTitle = item.title,
+                                                        )
+                                                    }.getOrNull()
+                                                if (page != null) {
+                                                    item.copy(
+                                                        trackCount = maxOf(item.trackCount, page.totalCount),
+                                                        thumbnailUrl = item.thumbnailUrl ?: page.thumbnailUrl,
+                                                    )
+                                                } else {
+                                                    item
+                                                }
+                                            }
+                                            SpotifyLibraryKind.TRACK -> item
+                                        }
+                                    }.getOrDefault(item)
+
+                                progressMutex.withLock {
+                                    hydratedCount++
+                                    if (hydratedCount == 1 || hydratedCount == totalToHydrate || hydratedCount % 4 == 0) {
+                                        val frac = (0.46f + (hydratedCount.toFloat() / totalToHydrate.toFloat()) * 0.50f).coerceIn(0.46f, 0.96f)
+                                        _libraryLoadProgress.value =
+                                            SpotifyLibraryLoadProgress(
+                                                stage = "Checking track counts",
+                                                detail = "$hydratedCount / $totalToHydrate collections synced",
+                                                progress = frac,
+                                                itemsFound = totalToHydrate,
+                                            )
+                                    }
+                                }
+                                updated
+                            }
+                        }
+                    }.awaitAll()
+            }
+
+        val sorted =
+            hydratedItems.sortedWith(
+                compareBy<SpotifyLibraryItem> { if (it.kind == SpotifyLibraryKind.LIKED_SONGS) 0 else 1 }
+                    .thenByDescending { it.trackCount }
+                    .thenBy { it.title.lowercase() },
+            )
+        return Result.success(sorted)
+    }
+
     private suspend fun fetchLikedTracks(
         onPageLoaded: (suspend (Int) -> Unit)? = null,
     ): Result<FetchedTrackCollection> {
+        // Try Pathfinder v2 first for Web Player sp_dc sessions (zero 429 rate limit).
+        val pfCollected = mutableListOf<ImportableTrack>()
+        var pfThumb: String? = null
+        var pfOffset = 0
+        var pfOk = false
+        for (pageIdx in 0 until MAX_API_PAGES) {
+            val res =
+                withAuthRetry { p, c ->
+                    if (c.isBlank()) {
+                        Result.failure(IllegalStateException("Own-app OAuth uses REST"))
+                    } else {
+                        spotify.getPathfinderLikedTracksPage(token = p, clientToken = c, limit = 100, offset = pfOffset)
+                    }
+                }
+            val page = res.getOrNull() ?: break
+            pfOk = true
+            if (pfThumb.isNullOrBlank()) pfThumb = page.thumbnailUrl
+            page.tracks.forEach { t -> t.toImportable()?.let { pfCollected.add(it) } }
+            onPageLoaded?.invoke(pfCollected.size)
+            if (page.rawItemCount <= 0) break
+            pfOffset += page.rawItemCount
+            if (pfOffset >= page.totalCount) break
+        }
+        if (pfOk) {
+            return Result.success(FetchedTrackCollection("Liked Songs", pfThumb, pfCollected))
+        }
+
         val collected = mutableListOf<ImportableTrack>()
         var thumb: String? = null
         var offset = 0
@@ -987,6 +1214,42 @@ internal class SpotifyLibraryRepositoryImpl(
         fallbackThumbnail: String?,
         onPageLoaded: (suspend (Int) -> Unit)? = null,
     ): Result<FetchedTrackCollection> {
+        // Try Pathfinder v2 first for Web Player sp_dc sessions (bypasses REST 429s & handles 1,000+ track playlists).
+        var pfTitle = fallbackTitle
+        var pfThumb = fallbackThumbnail
+        val pfCollected = mutableListOf<ImportableTrack>()
+        var pfOffset = 0
+        var pfOk = false
+        for (pageIdx in 0 until MAX_API_PAGES) {
+            val res =
+                withAuthRetry { p, c ->
+                    if (c.isBlank()) {
+                        Result.failure(IllegalStateException("Own-app OAuth uses REST"))
+                    } else {
+                        spotify.getPathfinderPlaylistPage(
+                            playlistId = playlistId,
+                            token = p,
+                            clientToken = c,
+                            limit = 100,
+                            offset = pfOffset,
+                            fallbackTitle = pfTitle,
+                        )
+                    }
+                }
+            val page = res.getOrNull() ?: break
+            pfOk = true
+            if (page.title.isNotBlank()) pfTitle = page.title
+            if (pfThumb.isNullOrBlank()) pfThumb = page.thumbnailUrl
+            page.tracks.forEach { t -> t.toImportable()?.let { pfCollected.add(it) } }
+            onPageLoaded?.invoke(pfCollected.size)
+            if (page.rawItemCount <= 0) break
+            pfOffset += page.rawItemCount
+            if (pfOffset >= page.totalCount) break
+        }
+        if (pfOk) {
+            return Result.success(FetchedTrackCollection(pfTitle, pfThumb, pfCollected))
+        }
+
         var resolvedTitle = fallbackTitle
         var resolvedThumb = fallbackThumbnail
         withAuthRetry { p, c ->
@@ -1025,6 +1288,41 @@ internal class SpotifyLibraryRepositoryImpl(
         fallbackThumbnail: String?,
         onPageLoaded: (suspend (Int) -> Unit)? = null,
     ): Result<FetchedTrackCollection> {
+        var pfTitle = fallbackTitle
+        var pfThumb = fallbackThumbnail
+        val pfCollected = mutableListOf<ImportableTrack>()
+        var pfOffset = 0
+        var pfOk = false
+        for (pageIdx in 0 until MAX_API_PAGES) {
+            val res =
+                withAuthRetry { p, c ->
+                    if (c.isBlank()) {
+                        Result.failure(IllegalStateException("Own-app OAuth uses REST"))
+                    } else {
+                        spotify.getPathfinderAlbumPage(
+                            albumId = albumId,
+                            token = p,
+                            clientToken = c,
+                            limit = 100,
+                            offset = pfOffset,
+                            fallbackTitle = pfTitle,
+                        )
+                    }
+                }
+            val page = res.getOrNull() ?: break
+            pfOk = true
+            if (page.title.isNotBlank()) pfTitle = page.title
+            if (pfThumb.isNullOrBlank()) pfThumb = page.thumbnailUrl
+            page.tracks.forEach { t -> t.toImportable()?.let { pfCollected.add(it) } }
+            onPageLoaded?.invoke(pfCollected.size)
+            if (page.rawItemCount <= 0) break
+            pfOffset += page.rawItemCount
+            if (pfOffset >= page.totalCount) break
+        }
+        if (pfOk) {
+            return Result.success(FetchedTrackCollection(pfTitle, pfThumb, pfCollected))
+        }
+
         val detail =
             withAuthRetry { p, c ->
                 spotify.getAlbumDetail(albumId, p, c)

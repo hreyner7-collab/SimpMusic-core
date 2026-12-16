@@ -72,10 +72,36 @@ suspend fun runIosSpotifyAuthSelfAudit(): Pair<Boolean, String> =
                 "got success=${invalidSpdcRes.isSuccess} err='$invalidSpdcErr'"
         }
 
+        // 4. Live iOS Darwin check: Spotify Pathfinder v2 GraphQL (`fetchPlaylist` + `getAlbum`)
+        val pfPlaylistRes =
+            spotify.getPathfinderPlaylistPage(
+                playlistId = "37i9dQZF1DXcBWIGoYBM5M",
+                token = anonToken.accessToken,
+                clientToken = clientToken,
+                limit = 3,
+                offset = 0,
+            )
+        val pfPlaylist = pfPlaylistRes.getOrNull()
+        if (pfPlaylist == null || pfPlaylist.tracks.isEmpty()) {
+            return false to "Spotify Pathfinder fetchPlaylist failed on iOS Darwin: ${pfPlaylistRes.exceptionOrNull()?.message}"
+        }
+        val pfAlbumRes =
+            spotify.getPathfinderAlbumPage(
+                albumId = "6N9PS4QXF1D0OWPk0Sxtb4",
+                token = anonToken.accessToken,
+                clientToken = clientToken,
+                limit = 3,
+                offset = 0,
+            )
+        val pfAlbum = pfAlbumRes.getOrNull()
+        if (pfAlbum == null || pfAlbum.tracks.isEmpty()) {
+            return false to "Spotify Pathfinder getAlbum failed on iOS Darwin: ${pfAlbumRes.exceptionOrNull()?.message}"
+        }
+
         true to
             "TOTP=$v22Otp(rfc=287082) clientTokenLen=${clientToken.length} " +
             "secretFetched=$secretFetched serverTime=$serverTime anonTokenLen=${anonToken.accessToken.length} " +
-            "spdcCookieDelivered=HTTP401"
+            "spdcCookieDelivered=HTTP401 pathfinderPlaylist=${pfPlaylist.totalCount} pathfinderAlbum=${pfAlbum.totalCount}"
     }.getOrElse { err ->
         false to "SpotifyAuthProbe threw: ${err.message ?: err}"
     }
