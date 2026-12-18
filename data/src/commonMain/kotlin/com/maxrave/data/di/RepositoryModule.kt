@@ -9,6 +9,7 @@ import com.maxrave.data.repository.AnalyticsRepositoryImpl
 import com.maxrave.data.repository.ArtistRepositoryImpl
 import com.maxrave.data.repository.AutoEqRepositoryImpl
 import com.maxrave.data.lyrics.LyricsRomanizerRepositoryImpl
+import com.maxrave.data.repository.CombinedMixRepositoryImpl
 import com.maxrave.data.repository.CommonRepositoryImpl
 import com.maxrave.data.repository.DiscordRepositoryImpl
 import com.maxrave.data.repository.HomeRepositoryImpl
@@ -29,6 +30,7 @@ import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.ArtistRepository
 import com.maxrave.domain.repository.AutoEqRepository
 import com.maxrave.domain.repository.LyricsRomanizerRepository
+import com.maxrave.domain.repository.CombinedMixRepository
 import com.maxrave.domain.repository.CommonRepository
 import com.maxrave.domain.repository.DiscordRepository
 import com.maxrave.domain.repository.HomeRepository
@@ -88,6 +90,10 @@ val repositoryModule =
 
         single<HomeRepository>(createdAtStart = true) {
             HomeRepositoryImpl(get(), get())
+        }
+
+        single<CombinedMixRepository> {
+            CombinedMixRepositoryImpl(get(), get(), get(), get(), get())
         }
 
         single<ImportRepository>(createdAtStart = true) {

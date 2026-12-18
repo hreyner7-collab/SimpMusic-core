@@ -5,9 +5,12 @@ import com.maxrave.spotify.model.SpotifyAlbumDetailResponse
 import com.maxrave.spotify.model.SpotifyAlbumTracksPageDto
 import com.maxrave.spotify.model.SpotifyEmbedCollection
 import com.maxrave.spotify.model.SpotifyPlaylistTracksResponse
+import com.maxrave.spotify.model.SpotifyRecentlyPlayedResponse
 import com.maxrave.spotify.model.SpotifySavedAlbumsResponse
 import com.maxrave.spotify.model.SpotifySavedTracksResponse
 import com.maxrave.spotify.model.SpotifySimplePlaylistDto
+import com.maxrave.spotify.model.SpotifyTopArtistsResponse
+import com.maxrave.spotify.model.SpotifyTopTracksResponse
 import com.maxrave.spotify.model.SpotifyUserPlaylistsResponse
 import com.maxrave.spotify.model.response.spotify.CanvasResponse
 import com.maxrave.spotify.model.response.spotify.ClientTokenResponse
@@ -234,6 +237,35 @@ class Spotify {
     ): Result<SpotifySavedAlbumsResponse> =
         runCatching {
             unwrapSuccess(onRateLimitWait = onRateLimitWait) { spotifyClient.getSavedAlbums(token, clientToken, limit, offset) }
+        }
+
+    suspend fun getRecentlyPlayed(
+        token: String,
+        clientToken: String,
+        limit: Int = 50,
+    ): Result<SpotifyRecentlyPlayedResponse> =
+        runCatching {
+            unwrapSuccess(maxAutoWaitSec = 5L) { spotifyClient.getRecentlyPlayed(token, clientToken, limit) }
+        }
+
+    suspend fun getTopTracks(
+        token: String,
+        clientToken: String,
+        timeRange: String = "medium_term",
+        limit: Int = 50,
+    ): Result<SpotifyTopTracksResponse> =
+        runCatching {
+            unwrapSuccess(maxAutoWaitSec = 5L) { spotifyClient.getTopTracks(token, clientToken, timeRange, limit) }
+        }
+
+    suspend fun getTopArtists(
+        token: String,
+        clientToken: String,
+        timeRange: String = "medium_term",
+        limit: Int = 30,
+    ): Result<SpotifyTopArtistsResponse> =
+        runCatching {
+            unwrapSuccess(maxAutoWaitSec = 5L) { spotifyClient.getTopArtists(token, clientToken, timeRange, limit) }
         }
 
     suspend fun getPlaylistMeta(

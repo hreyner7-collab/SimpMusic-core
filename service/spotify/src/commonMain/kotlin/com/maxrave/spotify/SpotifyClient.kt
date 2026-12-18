@@ -306,6 +306,38 @@ class SpotifyClient {
         clientToken = clientToken,
     )
 
+    suspend fun getRecentlyPlayed(
+        authToken: String,
+        clientToken: String,
+        limit: Int = 50,
+    ) = authorizedApiGet(
+        url = "https://api.spotify.com/v1/me/player/recently-played?limit=$limit",
+        authToken = authToken,
+        clientToken = clientToken,
+    )
+
+    suspend fun getTopTracks(
+        authToken: String,
+        clientToken: String,
+        timeRange: String = "medium_term",
+        limit: Int = 50,
+    ) = authorizedApiGet(
+        url = "https://api.spotify.com/v1/me/top/tracks?time_range=$timeRange&limit=$limit",
+        authToken = authToken,
+        clientToken = clientToken,
+    )
+
+    suspend fun getTopArtists(
+        authToken: String,
+        clientToken: String,
+        timeRange: String = "medium_term",
+        limit: Int = 30,
+    ) = authorizedApiGet(
+        url = "https://api.spotify.com/v1/me/top/artists?time_range=$timeRange&limit=$limit",
+        authToken = authToken,
+        clientToken = clientToken,
+    )
+
     suspend fun getPlaylistMeta(
         playlistId: String,
         authToken: String,

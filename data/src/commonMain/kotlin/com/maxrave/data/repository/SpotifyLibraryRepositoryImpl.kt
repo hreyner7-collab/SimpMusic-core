@@ -12,6 +12,7 @@ import com.maxrave.domain.repository.SpotifyLibraryItem
 import com.maxrave.domain.repository.SpotifyLibraryKind
 import com.maxrave.domain.repository.SpotifyLibraryLoadProgress
 import com.maxrave.domain.repository.SpotifyLibraryRepository
+import com.maxrave.domain.repository.SpotifyListeningSeed
 import com.maxrave.domain.utils.ParsedPlaylistLink
 import com.maxrave.domain.utils.PlaylistLinkParser
 import com.maxrave.domain.utils.Resource
@@ -1640,5 +1641,114 @@ internal class SpotifyLibraryRepositoryImpl(
             recordSyncedPlaylist(syncMapKey, finalId)
         }
         return finalId
+    }
+
+    override suspend fun getSpotifyListeningSeeds(): List<SpotifyListeningSeed> {
+        val seeds = mutableListOf<SpotifyListeningSeed>()
+
+        // 1. Live Spotify API signals when connected (gracefully ignores 403/missing scope on older sessions).
+        val connected = isSpotifyConnected().firstOrNull() == true
+        if (connected) {
+            runCatching {
+                withAuthRetry { personal, client ->
+                    spotify.getRecentlyPlayed(personal, client, limit = 30)
+                }.onSuccess { recent ->
+                    recent.items.forEachIndexed { idx, item ->
+                        val track = item.track ?: return@forEachIndexed
+                        if (track.isLocal || track.name.isBlank()) return@forEachIndexed
+                        val recencyWeight = (2.6 - idx * 0.04).coerceAtLeast(1.2)
+                        seeds.add(
+                            SpotifyListeningSeed(
+                                spotifyId = track.id,
+                                title = track.name,
+                                artists = track.artists.map { it.name }.filter { it.isNotBlank() },
+                                albumName = track.album?.name,
+                                thumbnailUrl = track.album?.images?.firstOrNull()?.url,
+                                durationMs = track.durationMs,
+                                weight = recencyWeight,
+                                isLiked = false,
+                            ),
+                        )
+                    }
+                }
+            }
+            runCatching {
+                withAuthRetry { personal, client ->
+                    spotify.getTopTracks(personal, client, timeRange = "short_term", limit = 30)
+                }.onSuccess { top ->
+                    top.items.forEachIndexed { idx, track ->
+                        if (track.isLocal || track.name.isBlank()) return@forEachIndexed
+                        val rankWeight = (3.0 - idx * 0.05).coerceAtLeast(1.3)
+                        seeds.add(
+                            SpotifyListeningSeed(
+                                spotifyId = track.id,
+                                title = track.name,
+                                artists = track.artists.map { it.name }.filter { it.isNotBlank() },
+                                albumName = track.album?.name,
+                                thumbnailUrl = track.album?.images?.firstOrNull()?.url,
+                                durationMs = track.durationMs,
+                                weight = rankWeight,
+                                isLiked = true,
+                            ),
+                        )
+                    }
+                }
+            }
+            runCatching {
+                withAuthRetry { personal, client ->
+                    spotify.getTopTracks(personal, client, timeRange = "medium_term", limit = 30)
+                }.onSuccess { top ->
+                    top.items.forEachIndexed { idx, track ->
+                        if (track.isLocal || track.name.isBlank()) return@forEachIndexed
+                        val rankWeight = (2.2 - idx * 0.03).coerceAtLeast(1.0)
+                        seeds.add(
+                            SpotifyListeningSeed(
+                                spotifyId = track.id,
+                                title = track.name,
+                                artists = track.artists.map { it.name }.filter { it.isNotBlank() },
+                                albumName = track.album?.name,
+                                thumbnailUrl = track.album?.images?.firstOrNull()?.url,
+                                durationMs = track.durationMs,
+                                weight = rankWeight,
+                                isLiked = false,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Always include Spotify-synced local playlists so cookie sessions & offline startups still blend!
+        runCatching {
+            val valid = validSyncRecords()
+            val videoIds = mutableListOf<String>()
+            for ((key, rec) in valid) {
+                val playlist = localDataSource.getLocalPlaylist(rec.localPlaylistId) ?: continue
+                val isLiked = key.startsWith("${SpotifyLibraryKind.LIKED_SONGS.name}:")
+                playlist.tracks.orEmpty().take(40).forEach { vid ->
+                    videoIds.add(vid)
+                }
+                if (videoIds.isNotEmpty()) {
+                    val songs = localDataSource.getSongByListVideoIdFull(videoIds.distinct().take(60))
+                    songs.forEachIndexed { idx, song ->
+                        seeds.add(
+                            SpotifyListeningSeed(
+                                spotifyId = "local:${song.videoId}",
+                                title = song.title,
+                                artists = song.artistName.orEmpty().filter { it.isNotBlank() },
+                                albumName = song.albumName,
+                                thumbnailUrl = song.thumbnails,
+                                durationMs = song.durationSeconds * 1000L,
+                                weight = if (isLiked) 2.1 - (idx * 0.02).coerceAtMost(0.6) else 1.5 - (idx * 0.015).coerceAtMost(0.5),
+                                isLiked = isLiked || song.liked,
+                            ),
+                        )
+                    }
+                    videoIds.clear()
+                }
+            }
+        }
+
+        return seeds
     }
 }

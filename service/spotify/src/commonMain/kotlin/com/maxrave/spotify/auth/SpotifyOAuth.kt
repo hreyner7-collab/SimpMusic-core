@@ -52,7 +52,7 @@ object SpotifyOAuth {
     /** The redirect address the user registers on their Spotify app. */
     const val REDIRECT_URI = "simpmusic://spotify-auth"
 
-    private const val SCOPES = "user-library-read playlist-read-private playlist-read-collaborative user-follow-read"
+    private const val SCOPES = "user-library-read playlist-read-private playlist-read-collaborative user-follow-read user-read-recently-played user-top-read"
     private const val AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
     private const val TOKEN_URL = "https://accounts.spotify.com/api/token"
 

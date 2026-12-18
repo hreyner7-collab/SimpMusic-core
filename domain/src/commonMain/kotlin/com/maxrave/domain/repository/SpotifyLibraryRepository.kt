@@ -44,11 +44,25 @@ data class SpotifyImportProgress(
     val progressFraction: Float? = null,
 )
 
+data class SpotifyListeningSeed(
+    val spotifyId: String?,
+    val title: String,
+    val artists: List<String>,
+    val albumName: String? = null,
+    val thumbnailUrl: String? = null,
+    val durationMs: Long = 0L,
+    val weight: Double = 1.0,
+    val isLiked: Boolean = false,
+)
+
 interface SpotifyLibraryRepository {
     val libraryLoadProgress: StateFlow<SpotifyLibraryLoadProgress?>
         get() = EMPTY_SPOTIFY_LOAD_PROGRESS
 
     fun isSpotifyConnected(): Flow<Boolean>
+
+    /** Returns tracks from Spotify recently played, top tracks, and synced local playlists for personalized mixes. */
+    suspend fun getSpotifyListeningSeeds(): List<SpotifyListeningSeed> = emptyList()
 
     /** True while the user is signed in through their own Spotify developer app. */
     fun hasOwnAppSession(): Flow<Boolean>

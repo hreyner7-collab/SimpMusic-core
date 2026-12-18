@@ -214,3 +214,45 @@ data class SpotifyEmbedCollection(
     val thumbnailUrl: String?,
     val tracks: List<SpotifyEmbedTrack>,
 )
+
+@Serializable
+data class SpotifyPlayHistoryItemDto(
+    @SerialName("track")
+    val track: SpotifyTrackDto? = null,
+    @SerialName("played_at")
+    val playedAt: String? = null,
+)
+
+@Serializable
+data class SpotifyRecentlyPlayedResponse(
+    @SerialName("items")
+    val items: List<SpotifyPlayHistoryItemDto> = emptyList(),
+)
+
+@Serializable
+data class SpotifyTopTracksResponse(
+    @SerialName("items")
+    val items: List<SpotifyTrackDto> = emptyList(),
+    @SerialName("total")
+    val total: Int = 0,
+)
+
+@Serializable
+data class SpotifyTopArtistDto(
+    @SerialName("id")
+    val id: String? = null,
+    @SerialName("name")
+    val name: String = "",
+    @SerialName("genres")
+    val genres: List<String> = emptyList(),
+    @SerialName("images")
+    val images: List<SpotifyImageDto> = emptyList(),
+)
+
+@Serializable
+data class SpotifyTopArtistsResponse(
+    @SerialName("items")
+    val items: List<SpotifyTopArtistDto> = emptyList(),
+    @SerialName("total")
+    val total: Int = 0,
+)
