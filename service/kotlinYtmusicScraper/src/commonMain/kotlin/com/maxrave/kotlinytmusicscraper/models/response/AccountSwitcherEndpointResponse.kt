@@ -189,7 +189,7 @@ data class AccountItem(
     fun toAccountInfo(email: String): AccountInfo? {
         val tokens = serviceEndpoint?.selectActiveIdentityEndpoint?.supportedTokens
         return AccountInfo(
-            name = accountName?.simpleText ?: return null,
+            name = accountName?.textOrNull() ?: return null,
             email = email,
             pageId =
                 onBehalfOfParameter
@@ -214,13 +214,19 @@ data class AccountItem(
 
 @Serializable
 data class AccountByline(
-    val simpleText: String,
+    val simpleText: String? = null,
+    val runs: List<Run?>? = null,
 )
 
 @Serializable
 data class AccountName(
-    val simpleText: String,
-)
+    val simpleText: String? = null,
+    val runs: List<Run?>? = null,
+) {
+    fun textOrNull(): String? =
+        simpleText?.takeIf { it.isNotBlank() }
+            ?: runs?.mapNotNull { it?.text }?.joinToString("")?.takeIf { it.isNotBlank() }
+}
 
 @Serializable
 data class AccountPhoto(
@@ -229,8 +235,13 @@ data class AccountPhoto(
 
 @Serializable
 data class ChannelHandle(
-    val simpleText: String,
-)
+    val simpleText: String? = null,
+    val runs: List<Run?>? = null,
+) {
+    fun textOrNull(): String? =
+        simpleText?.takeIf { it.isNotBlank() }
+            ?: runs?.mapNotNull { it?.text }?.joinToString("")?.takeIf { it.isNotBlank() }
+}
 
 @Serializable
 data class MobileBanner(
@@ -373,7 +384,7 @@ fun AccountSwitcherEndpointResponse.toListAccountInfo(): List<AccountInfo> {
                         .toAccountInfo(
                             email =
                                 accountItem.channelHandle
-                                    ?.simpleText ?: "",
+                                    ?.textOrNull() ?: "",
                         )?.let {
                             list.add(it)
                         }
