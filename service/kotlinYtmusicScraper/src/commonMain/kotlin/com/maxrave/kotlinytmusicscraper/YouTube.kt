@@ -1188,8 +1188,9 @@ class YouTube {
             return@runCatching likeStatus ?: LikeStatus.INDIFFERENT
         }
 
-    suspend fun getSongInfo(videoId: String): Result<SongInfo> =
-        runCatching {
+    suspend fun getSongInfo(videoId: String): Result<SongInfo> {
+        if (videoId.isBlank()) return Result.failure(IllegalArgumentException("Blank videoId"))
+        return runCatching {
             val ytNext = ytMusic.next(WEB, videoId, null, null, null, null, null).body<NextResponse>()
             val videoSecondary =
                 ytNext.contents.twoColumnWatchNextResults
@@ -1247,6 +1248,7 @@ class YouTube {
             )
             // Get author thumbnails, subscribers, description, like count
         }
+    }
 
     /**
      * A track's comments, from the Comments tab of YouTube Music's own watch page: the first page
