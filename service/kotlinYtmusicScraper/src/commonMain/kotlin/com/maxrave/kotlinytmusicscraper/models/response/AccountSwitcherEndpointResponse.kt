@@ -370,26 +370,32 @@ data class PageIdToken(
 
 fun AccountSwitcherEndpointResponse.toListAccountInfo(): List<AccountInfo> {
     if (this.code == "SUCCESS" && this.data != null) {
-        val list = mutableListOf<AccountInfo>()
-        this.data.contents
-            ?.firstOrNull()
-            ?.accountSectionListRenderer
-            ?.contents
-            ?.firstOrNull()
-            ?.accountItemSectionRenderer
-            ?.contents
-            ?.forEach { content ->
-                content?.accountItem?.let { accountItem ->
-                    accountItem
-                        .toAccountInfo(
-                            email =
-                                accountItem.channelHandle
-                                    ?.textOrNull() ?: "",
-                        )?.let {
-                            list.add(it)
-                        }
+        val sections = buildList {
+            data.contents?.let { addAll(it) }
+            data.actions?.forEach { action ->
+                action?.getMultiPageMenuAction?.menu?.multiPageMenuRenderer?.sections?.forEach { section ->
+                    if (section != null) add(section)
                 }
             }
+        }
+        val seen = mutableSetOf<Triple<String?, Int, String>>()
+        val list = mutableListOf<AccountInfo>()
+        sections.forEach { section ->
+            section.accountSectionListRenderer?.contents?.forEach { sectionContent ->
+                sectionContent?.accountItemSectionRenderer?.contents?.forEach { content ->
+                    content?.accountItem?.let { accountItem ->
+                        accountItem
+                            .toAccountInfo(
+                                email = accountItem.channelHandle?.textOrNull() ?: "",
+                            )?.let { info ->
+                                if (seen.add(Triple(info.pageId, info.authUser, info.name))) {
+                                    list.add(info)
+                                }
+                            }
+                    }
+                }
+            }
+        }
         return list
     } else {
         return emptyList()
