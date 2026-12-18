@@ -9,6 +9,7 @@ import com.maxrave.domain.data.model.library.LibraryCollectionPreview
 import com.maxrave.domain.data.model.library.LibraryOverview
 import com.maxrave.domain.data.model.promo.Promo
 import com.maxrave.domain.data.type.RecentlyType
+import com.maxrave.domain.extension.normalizeNetscapeCookieTimestamps
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.CommonRepository
 import com.maxrave.kotlinytmusicscraper.YouTube
@@ -96,7 +97,7 @@ internal class CommonRepositoryImpl(
                         youTube.pageId = pageId.ifEmpty { null }
                         Logger.d("YouTube", "New pageId")
                         localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
-                            writeTextToFile(it, cookiePath)
+                            writeTextToFile(normalizeNetscapeCookieTimestamps(it), cookiePath)
                             Logger.w("YouTube", "Wrote cookie to file")
                         }
                     }
@@ -121,13 +122,14 @@ internal class CommonRepositoryImpl(
                             cookieReady.complete(Unit)
                         }
                         if (cookie.isNotEmpty()) {
-                            youTube.visitorData()?.let {
-                                youTube.visitorData = it
+                            youTube.visitorData()?.takeIf { it.isNotBlank() }?.let { freshVisitorData ->
+                                youTube.visitorData = freshVisitorData
+                                dataStoreManager.setVisitorData(freshVisitorData)
                             }
                         }
                         Logger.d("YouTube", "New cookie")
                         localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
-                            writeTextToFile(it, cookiePath)
+                            writeTextToFile(normalizeNetscapeCookieTimestamps(it), cookiePath)
                             Logger.w("YouTube", "Wrote cookie to file")
                         }
                     }
@@ -184,8 +186,11 @@ internal class CommonRepositoryImpl(
                 }
             val visitorDataJob =
                 launch {
-                    dataStoreManager.visitorData.collectLatest { visitorData ->
-                        youTube.visitorData = visitorData
+                    dataStoreManager.visitorData.distinctUntilChanged().collectLatest { visitorData ->
+                        val normalized = visitorData.ifBlank { null }
+                        if (normalized != null || youTube.visitorData.isNullOrBlank()) {
+                            youTube.visitorData = normalized
+                        }
                     }
                 }
             // Observe job: push cached TIDAL credentials from DataStore into YouTube.

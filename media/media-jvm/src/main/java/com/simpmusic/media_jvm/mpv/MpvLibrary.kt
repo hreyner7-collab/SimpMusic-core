@@ -5,6 +5,7 @@ import com.sun.jna.Callback
 import com.sun.jna.Library
 import com.sun.jna.Memory
 import com.sun.jna.Native
+import com.sun.jna.NativeLong
 import com.sun.jna.Pointer
 import com.sun.jna.Structure
 import com.sun.jna.ptr.PointerByReference
@@ -207,7 +208,7 @@ interface MpvLibrary : Library {
     fun mpv_error_string(error: Int): String?
 
     /** `unsigned long mpv_client_api_version(void);` */
-    fun mpv_client_api_version(): Long
+    fun mpv_client_api_version(): NativeLong
 
     companion object {
         /** `MPV_MAKE_VERSION(2, 2)` — the client API this file is written against. */
@@ -262,24 +263,30 @@ interface MpvLibrary : Library {
          * the Windows CRT use 4.
          */
         private fun forceCNumericLocale() {
+            val isWin = com.sun.jna.Platform.isWindows()
             val category =
                 when {
-                    com.sun.jna.Platform.isWindows() || com.sun.jna.Platform.isMac() -> 4
+                    isWin || com.sun.jna.Platform.isMac() -> 4
                     else -> 1
                 }
-            runCatching {
-                val libc =
-                    Native.load(
-                        if (com.sun.jna.Platform.isWindows()) "msvcrt" else "c",
-                        LibC::class.java,
-                    )
-                val current = libc.setlocale(category, null)
-                if (current != null && current != "C" && current != "POSIX") {
-                    libc.setlocale(category, "C")
-                    Logger.d(TAG, "LC_NUMERIC was '$current', forced to 'C' so libmpv can start")
+            val crtNames = if (isWin) listOf("msvcrt", "ucrtbase") else listOf("c")
+            var succeeded = false
+            var lastError: Throwable? = null
+            for (crt in crtNames) {
+                runCatching {
+                    val libc = Native.load(crt, LibC::class.java)
+                    val current = libc.setlocale(category, null)
+                    if (current != null && current != "C" && current != "POSIX") {
+                        libc.setlocale(category, "C")
+                        Logger.d(TAG, "LC_NUMERIC ($crt) was '$current', forced to 'C' so libmpv can start")
+                    }
+                    succeeded = true
+                }.onFailure {
+                    lastError = it
                 }
-            }.onFailure {
-                Logger.e(TAG, "Could not force LC_NUMERIC=C; mpv_create() will likely fail: ${it.message}")
+            }
+            if (!succeeded) {
+                Logger.e(TAG, "Could not force LC_NUMERIC=C; mpv_create() will likely fail: ${lastError?.message}")
             }
         }
 
@@ -446,7 +453,7 @@ interface MpvLibrary : Library {
                                 mapOf<String, Any>(com.sun.jna.Library.OPTION_OPEN_FLAGS to 2)
                             },
                         )
-                    val version = lib.mpv_client_api_version()
+                    val version = lib.mpv_client_api_version().toLong() and 0xFFFFFFFFL
                     // Log the file that was ACTUALLY opened, not just the name we asked for.
                     // On a dev machine with libmpv installed system-wide both a working bundle
                     // and a broken one load fine — the only way to tell them apart is to see

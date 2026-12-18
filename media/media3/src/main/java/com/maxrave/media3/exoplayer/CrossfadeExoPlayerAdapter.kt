@@ -206,7 +206,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
     // ========== State Management ==========
 
-    private val listeners = mutableListOf<MediaPlayerListener>()
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<MediaPlayerListener>()
 
     @Volatile
     private var currentPlayer: ExoPlayer? = null
@@ -437,7 +437,10 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         }
     }
     private var precacheEnabled = true
-    private val maxPrecacheCount = 2
+    @Volatile
+    private var precacheCooldownUntilMs = 0L
+
+    private val maxPrecacheCount = 1
     private var precacheJob: Job? = null
 
     // ========== Crossfade System ==========
@@ -1050,10 +1053,12 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         positionMs: Long,
     ) {
         val seq = loadSeq.incrementAndGet()
+        currentLoadJob?.cancel()
+        currentLoadJob = null
         coroutineScope.launch {
             if (mediaItemIndex !in playlist.indices) return@launch
             if (loadSeq.get() != seq) return@launch
-            if (internalState == InternalState.ERROR) {
+            if (internalState == InternalState.ERROR || internalState == InternalState.ENDED) {
                 internalPlayWhenReady = true
             }
             val shouldPlay = internalPlayWhenReady
@@ -1068,6 +1073,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             // Load the new track
             localCurrentMediaItemIndex = mediaItemIndex
             unpinCurrent()
+            retryCount = 0
             loadAndPlayTrackInternal(mediaItemIndex, positionMs, shouldPlay)
         }
     }
@@ -1983,20 +1989,35 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         // Notify listeners
         when (newState) {
             InternalState.PAUSED -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_READY) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
             }
 
             InternalState.IDLE -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
             }
 
             InternalState.PREPARING -> {
+                if (oldState == InternalState.PLAYING) {
+                    listeners.forEach { it.onIsPlayingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_BUFFERING) }
             }
 
             InternalState.READY -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 if (internalPlayWhenReady) {
                     play()
                 } else {
@@ -2006,17 +2027,29 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             }
 
             InternalState.PLAYING -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_READY) }
                 listeners.forEach { it.onIsLoadingChanged(false) }
                 listeners.forEach { it.onIsPlayingChanged(true) }
             }
 
             InternalState.ENDED -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_ENDED) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
             }
 
             InternalState.ERROR -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
                 listeners.forEach {
@@ -2066,19 +2099,19 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         cancelPrecaching()
 
         try {
-            cachedPosition = startPositionMs
-            cachedDuration = 0L
-            cachedBufferedPosition = 0L
-            cachedIsLoading = false
-            transitionToState(InternalState.PREPARING)
-
-            // Notify media item transition
+            // Notify media item transition BEFORE PREPARING so listeners never see
+            // BUFFERING/READY for the new track under the old track's metadata.
             listeners.forEach {
                 it.onMediaItemTransition(
                     mediaItem,
                     PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO,
                 )
             }
+            cachedPosition = startPositionMs
+            cachedDuration = 0L
+            cachedBufferedPosition = 0L
+            cachedIsLoading = false
+            transitionToState(InternalState.PREPARING)
 
             // Use precached player if available — unless it already failed. A precache that
             // ran into a live broadcast holds nothing playable (its progressive source threw
@@ -3709,6 +3742,10 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                         stale
                     }
 
+                    // Do not precache when paused (startup restore) or while cooling down after failures.
+                    if (!internalPlayWhenReady || System.currentTimeMillis() < precacheCooldownUntilMs) {
+                        return@launch
+                    }
                     // Let the current song finish its initial buffering before precaching upcoming tracks.
                     var waitMs = 0L
                     while (isActive && waitMs < 4_000L && currentPlayer?.playbackState == Player.STATE_BUFFERING) {
@@ -3769,10 +3806,13 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             private var attempts = 0
 
             override fun onPlayerError(error: PlaybackException) {
-                if (!error.isRetryableSourceError() || attempts >= maxRetryCount) return
+                if (!error.isRetryableSourceError() || attempts >= 2) {
+                    precacheCooldownUntilMs = System.currentTimeMillis() + 3L * 60L * 1000L
+                    return
+                }
                 if (precachedPlayers[videoId]?.player !== player) return
                 attempts++
-                Logger.w(TAG, "Precache source error (attempt $attempts/$maxRetryCount) for $videoId: ${error.errorCodeName}")
+                Logger.w(TAG, "Precache source error (attempt $attempts/2) for $videoId: ${error.errorCodeName}")
                 coroutineScope.launch {
                     try {
                         streamRepository.invalidateFormat(videoId)

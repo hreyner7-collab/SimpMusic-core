@@ -27,13 +27,14 @@ import com.maxrave.domain.utils.toSyncedLyrics
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.logger.Logger
 import com.maxrave.spotify.Spotify
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -118,7 +119,7 @@ internal class LyricsCanvasRepositoryImpl(
         duration: Int,
     ): Flow<Resource<CanvasResult>> =
         flow {
-            runCatching {
+            try {
                 localDataSource.getSong(videoId).let { song ->
                     val q =
                         "${song?.title} ${song?.artistName?.firstOrNull() ?: ""}"
@@ -134,6 +135,7 @@ internal class LyricsCanvasRepositoryImpl(
                             .replace("  ", " ")
                     var spotifyPersonalToken = ""
                     var spotifyClientToken = ""
+                    var errorEmitted = false
                     if (dataStoreManager.spotifyPersonalToken
                             .first()
                             .isNotEmpty() &&
@@ -157,7 +159,9 @@ internal class LyricsCanvasRepositoryImpl(
                                 dataStoreManager.setSpotifyClientToken(it.grantedToken.token)
                                 spotifyClientToken = it.grantedToken.token
                             }.onFailure {
+                                if (it is CancellationException) throw it
                                 it.printStackTrace()
+                                errorEmitted = true
                                 emit(Resource.Error<CanvasResult>(it.message ?: "Not found"))
                             }
                         spotify
@@ -174,7 +178,9 @@ internal class LyricsCanvasRepositoryImpl(
                                     dataStoreManager.setSpotifyPersonalTokenExpires(0L)
                                 }
                             }.onFailure {
+                                if (it is CancellationException) throw it
                                 it.printStackTrace()
+                                errorEmitted = true
                                 emit(Resource.Error<CanvasResult>(it.message ?: "Not found"))
                             }
                     }
@@ -189,15 +195,8 @@ internal class LyricsCanvasRepositoryImpl(
                                         searchResponse.data?.searchV2?.tracksV2?.items?.find {
                                             abs(
                                                 (
-                                                    (
-                                                        (
-                                                            it.item
-                                                                ?.data
-                                                                ?.duration
-                                                                ?.totalMilliseconds ?: (0 / 1000)
-                                                        ) - duration
-                                                    )
-                                                ),
+                                                    (it.item?.data?.duration?.totalMilliseconds ?: 0) / 1000
+                                                ) - duration,
                                             ) < 1
                                         }
                                             ?: searchResponse.data
@@ -227,6 +226,7 @@ internal class LyricsCanvasRepositoryImpl(
                                                 emit(Resource.Error<CanvasResult>("Not found"))
                                             }
                                         }.onFailure {
+                                            if (it is CancellationException) throw it
                                             Logger.e("Canvas", "Error: ${it.message}")
                                             it.printStackTrace()
                                             emit(Resource.Error<CanvasResult>(it.message ?: "Not found"))
@@ -235,13 +235,18 @@ internal class LyricsCanvasRepositoryImpl(
                                     emit(Resource.Error<CanvasResult>("Not found"))
                                 }
                             }.onFailure { throwable ->
+                                if (throwable is CancellationException) throw throwable
                                 throwable.printStackTrace()
                                 emit(Resource.Error<CanvasResult>(throwable.message ?: "Not found"))
                             }
-                    } else {
+                    } else if (!errorEmitted) {
                         emit(Resource.Error<CanvasResult>("Not found"))
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                emit(Resource.Error<CanvasResult>(t.message ?: "Not found"))
             }
         }.flowOn(Dispatchers.IO)
 
@@ -302,8 +307,10 @@ internal class LyricsCanvasRepositoryImpl(
                     albumName?.let { name ->
                         simpMusicLyrics
                             .searchAMAlbum("$name $artist".cleanForSearch(), limit = AM_SEARCH_LIMIT)
-                            .onFailure { Logger.e(AM_ARTWORK_TAG, "album search failed: ${it.message}") }
-                            .getOrNull()
+                            .onFailure {
+                                if (it is CancellationException) throw it
+                                Logger.e(AM_ARTWORK_TAG, "album search failed: ${it.message}")
+                            }.getOrNull()
                             ?.pickAlbumMatch(name, artist)
                     }
 
@@ -314,8 +321,10 @@ internal class LyricsCanvasRepositoryImpl(
                 val album =
                     byAlbum ?: simpMusicLyrics
                         .searchAMSongsWithAlbums("${song.title} $artist".cleanForSearch(), limit = AM_SEARCH_LIMIT)
-                        .onFailure { Logger.e(AM_ARTWORK_TAG, "song search failed: ${it.message}") }
-                        .getOrNull()
+                        .onFailure {
+                            if (it is CancellationException) throw it
+                            Logger.e(AM_ARTWORK_TAG, "song search failed: ${it.message}")
+                        }.getOrNull()
                         ?.pickSongMatch(
                             title = song.title,
                             artist = artist,
@@ -343,6 +352,7 @@ internal class LyricsCanvasRepositoryImpl(
                 val url =
                     simpMusicLyrics
                         .selectAMRendition(master, AM_MIN_RENDITION_WIDTH)
+                        .onFailure { if (it is CancellationException) throw it }
                         .getOrNull()
                         ?: master
                 Logger.d(AM_ARTWORK_TAG, "Rendition for $videoId --> $url")
@@ -368,7 +378,9 @@ internal class LyricsCanvasRepositoryImpl(
                     ),
                 )
             } finally {
-                amArtworkLock.withLock { amArtworkInFlight -= videoId }
+                withContext(NonCancellable) {
+                    amArtworkLock.withLock { amArtworkInFlight -= videoId }
+                }
             }
         }.flowOn(Dispatchers.IO)
 
@@ -398,7 +410,7 @@ internal class LyricsCanvasRepositoryImpl(
         duration: Int?,
     ): Flow<Resource<Lyrics>> =
         flow {
-            runCatching {
+            try {
                 val q =
                     query
                         .replace(
@@ -414,9 +426,11 @@ internal class LyricsCanvasRepositoryImpl(
                 Logger.d("Lyrics", "query: $q")
                 var spotifyPersonalToken = ""
                 var spotifyClientToken = ""
+                var errorEmitted = false
                 if (dataStoreManager.spotifyPersonalToken
                         .first()
                         .isNotEmpty() &&
+                    dataStoreManager.spotifyClientToken.first().isNotEmpty() &&
                     dataStoreManager.spotifyPersonalTokenExpires.first() > Clock.System.now().toEpochMilliseconds() &&
                     dataStoreManager.spotifyPersonalTokenExpires.first() != 0L &&
                     dataStoreManager.spotifyClientTokenExpires.first() > Clock.System.now().toEpochMilliseconds() &&
@@ -426,40 +440,40 @@ internal class LyricsCanvasRepositoryImpl(
                     spotifyClientToken = dataStoreManager.spotifyClientToken.first()
                     Logger.d("Lyrics", "Spotify tokens reused")
                 } else if (dataStoreManager.spdc.first().isNotEmpty()) {
-                    runBlocking {
-                        spotify
-                            .getClientToken()
-                            .onSuccess {
-                                Logger.d("Lyrics", "Spotify client token refreshed")
-                                dataStoreManager.setSpotifyClientTokenExpires(
-                                    (it.grantedToken.expiresAfterSeconds * 1000L) + Clock.System.now().toEpochMilliseconds(),
+                    spotify
+                        .getClientToken()
+                        .onSuccess {
+                            Logger.d("Lyrics", "Spotify client token refreshed")
+                            dataStoreManager.setSpotifyClientTokenExpires(
+                                (it.grantedToken.expiresAfterSeconds * 1000L) + Clock.System.now().toEpochMilliseconds(),
+                            )
+                            dataStoreManager.setSpotifyClientToken(it.grantedToken.token)
+                            spotifyClientToken = it.grantedToken.token
+                        }.onFailure {
+                            if (it is CancellationException) throw it
+                            it.printStackTrace()
+                            errorEmitted = true
+                            emit(Resource.Error<Lyrics>("Not found"))
+                        }
+                    spotify
+                        .getPersonalTokenWithTotp(dataStoreManager.spdc.first())
+                        .onSuccess {
+                            if (!it.isAnonymous && it.accessToken.isNotBlank()) {
+                                spotifyPersonalToken = it.accessToken
+                                dataStoreManager.setSpotifyPersonalToken(spotifyPersonalToken)
+                                dataStoreManager.setSpotifyPersonalTokenExpires(
+                                    it.accessTokenExpirationTimestampMs,
                                 )
-                                dataStoreManager.setSpotifyClientToken(it.grantedToken.token)
-                                spotifyClientToken = it.grantedToken.token
-                            }.onFailure {
-                                it.printStackTrace()
-                                emit(Resource.Error<Lyrics>("Not found"))
+                            } else {
+                                dataStoreManager.setSpotifyPersonalToken("")
+                                dataStoreManager.setSpotifyPersonalTokenExpires(0L)
                             }
-                    }
-                    runBlocking {
-                        spotify
-                            .getPersonalTokenWithTotp(dataStoreManager.spdc.first())
-                            .onSuccess {
-                                if (!it.isAnonymous && it.accessToken.isNotBlank()) {
-                                    spotifyPersonalToken = it.accessToken
-                                    dataStoreManager.setSpotifyPersonalToken(spotifyPersonalToken)
-                                    dataStoreManager.setSpotifyPersonalTokenExpires(
-                                        it.accessTokenExpirationTimestampMs,
-                                    )
-                                } else {
-                                    dataStoreManager.setSpotifyPersonalToken("")
-                                    dataStoreManager.setSpotifyPersonalTokenExpires(0L)
-                                }
-                            }.onFailure {
-                                it.printStackTrace()
-                                emit(Resource.Error<Lyrics>("Not found"))
-                            }
-                    }
+                        }.onFailure {
+                            if (it is CancellationException) throw it
+                            it.printStackTrace()
+                            errorEmitted = true
+                            emit(Resource.Error<Lyrics>("Not found"))
+                        }
                 }
                 if (spotifyPersonalToken.isNotEmpty() && spotifyClientToken.isNotEmpty()) {
                     val authToken = spotifyPersonalToken
@@ -471,15 +485,8 @@ internal class LyricsCanvasRepositoryImpl(
                                     searchResponse.data?.searchV2?.tracksV2?.items?.find {
                                         abs(
                                             (
-                                                (
-                                                    (
-                                                        it.item
-                                                            ?.data
-                                                            ?.duration
-                                                            ?.totalMilliseconds ?: (0 / 1000)
-                                                    ) - duration
-                                                )
-                                            ),
+                                                (it.item?.data?.duration?.totalMilliseconds ?: 0) / 1000
+                                            ) - duration,
                                         ) < 1
                                     }
                                         ?: searchResponse.data
@@ -501,6 +508,7 @@ internal class LyricsCanvasRepositoryImpl(
                                     .onSuccess {
                                         emit(Resource.Success<Lyrics>(it.toLyrics()))
                                     }.onFailure {
+                                        if (it is CancellationException) throw it
                                         it.printStackTrace()
                                         emit(Resource.Error<Lyrics>("Not found"))
                                     }
@@ -508,12 +516,19 @@ internal class LyricsCanvasRepositoryImpl(
                                 emit(Resource.Error<Lyrics>("Not found"))
                             }
                         }.onFailure { throwable ->
+                            if (throwable is CancellationException) throw throwable
                             throwable.printStackTrace()
                             emit(Resource.Error<Lyrics>("Not found"))
                         }
+                } else if (!errorEmitted) {
+                    emit(Resource.Error<Lyrics>("Not found"))
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                emit(Resource.Error<Lyrics>(t.message ?: "Not found"))
             }
-        }
+        }.flowOn(Dispatchers.IO)
 
     override fun getLrclibLyricsData(
         sartist: String,

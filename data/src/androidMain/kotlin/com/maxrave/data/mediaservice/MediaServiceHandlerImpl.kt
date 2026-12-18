@@ -276,6 +276,11 @@ internal class MediaServiceHandlerImpl(
 
     private var getSkipSegmentsJob: Job? = null
 
+    private var initPlaybackJob: Job? = null
+
+    @Volatile
+    private var consecutiveErrorSkips = 0
+
     private var getFormatJob: Job? = null
 
     private var progressJob: Job? = null
@@ -593,7 +598,7 @@ internal class MediaServiceHandlerImpl(
                 launch {
                     format.collectLatest { formatTemp ->
                         if (dataStoreManager.sendBackToGoogle.first() == TRUE) {
-                            if (formatTemp != null) {
+                            if (formatTemp != null && !formatTemp.expiredTime.isBefore(now())) {
                                 println("format in viewModel: $formatTemp")
                                 Logger.d(TAG, "Collect format ${formatTemp.videoId}")
                                 Logger.w(TAG, "Format expire at ${formatTemp.expiredTime}")
@@ -832,21 +837,23 @@ internal class MediaServiceHandlerImpl(
     }
 
     private fun getSkipSegments(videoId: String) {
+        getSkipSegmentsJob?.cancel()
         _skipSegments.value = null
-        coroutineScope.launch {
-            streamRepository.getSkipSegments(videoId).collect { response ->
-                when (response) {
-                    is Resource.Success -> {
-                        _skipSegments.value = response.data
-                    }
+        getSkipSegmentsJob =
+            coroutineScope.launch {
+                streamRepository.getSkipSegments(videoId).collect { response ->
+                    when (response) {
+                        is Resource.Success -> {
+                            _skipSegments.value = response.data
+                        }
 
-                    is Resource.Error -> {
-                        Logger.e(TAG, "getSkipSegments: ${response.message}")
-                        _skipSegments.value = null
+                        is Resource.Error -> {
+                            Logger.e(TAG, "getSkipSegments: ${response.message}")
+                            _skipSegments.value = null
+                        }
                     }
                 }
             }
-        }
     }
 
     private fun getFormat(mediaId: String?) {
@@ -872,76 +879,76 @@ internal class MediaServiceHandlerImpl(
         watchTime: String?,
         cpn: String?,
     ) {
+        initPlaybackJob?.cancel()
         jobWatchtime?.cancel()
-        coroutineScope.launch {
-            if (playback != null && atr != null && watchTime != null && cpn != null) {
-                watchTimeList = arrayListOf()
-                streamRepository
-                    .initPlayback(playback, atr, watchTime, cpn, queueData.value.data.playlistId)
-                    .collect {
-                        if (it.first == 204) {
-                            Logger.d("Check initPlayback", "Success")
-                            watchTimeList.add(0f)
-                            watchTimeList.add(5.54f)
-                            watchTimeList.add(it.second)
-                            updateWatchTime()
+        initPlaybackJob =
+            coroutineScope.launch {
+                if (playback != null && atr != null && watchTime != null && cpn != null) {
+                    watchTimeList = arrayListOf()
+                    streamRepository
+                        .initPlayback(playback, atr, watchTime, cpn, queueData.value.data.playlistId)
+                        .collect {
+                            if (it.first == 204) {
+                                Logger.d("Check initPlayback", "Success")
+                                watchTimeList.add(0f)
+                                watchTimeList.add(5.54f)
+                                watchTimeList.add(it.second)
+                                updateWatchTime()
+                            }
                         }
-                    }
+                }
             }
-        }
     }
 
     private fun updateWatchTime() {
-        coroutineScope.launch {
-            jobWatchtime =
-                launch {
-                    simpleMediaState.collect { state ->
-                        if (state is SimpleMediaState.Progress) {
-                            val value = state.progress
-                            if (value > 0 && watchTimeList.isNotEmpty()) {
-                                val second = (value / 1000).toFloat()
-                                if (second in watchTimeList.last()..watchTimeList.last() + 1.2f) {
-                                    val watchTimeUrl =
-                                        _format.value?.playbackTrackingVideostatsWatchtimeUrl
-                                    val cpn = _format.value?.cpn
-                                    if (second + 20.23f < (player.duration / 1000).toFloat()) {
-                                        watchTimeList.add(second + 20.23f)
-                                        if (watchTimeUrl != null && cpn != null) {
-                                            streamRepository
-                                                .updateWatchTime(
-                                                    watchTimeUrl,
-                                                    watchTimeList,
-                                                    cpn,
-                                                    queueData.value.data.playlistId,
-                                                ).collect { response ->
-                                                    if (response == 204) {
-                                                        Logger.d("Check updateWatchTime", "Success")
-                                                    }
+        jobWatchtime?.cancel()
+        jobWatchtime =
+            coroutineScope.launch {
+                simpleMediaState.collect { state ->
+                    if (state is SimpleMediaState.Progress) {
+                        val value = state.progress
+                        if (value > 0 && watchTimeList.isNotEmpty()) {
+                            val second = (value / 1000).toFloat()
+                            if (second in watchTimeList.last()..watchTimeList.last() + 1.2f) {
+                                val watchTimeUrl =
+                                    _format.value?.playbackTrackingVideostatsWatchtimeUrl
+                                val cpn = _format.value?.cpn
+                                if (second + 20.23f < (player.duration / 1000).toFloat()) {
+                                    watchTimeList.add(second + 20.23f)
+                                    if (watchTimeUrl != null && cpn != null) {
+                                        streamRepository
+                                            .updateWatchTime(
+                                                watchTimeUrl,
+                                                watchTimeList,
+                                                cpn,
+                                                queueData.value.data.playlistId,
+                                            ).collect { response ->
+                                                if (response == 204) {
+                                                    Logger.d("Check updateWatchTime", "Success")
                                                 }
-                                        }
-                                    } else {
-                                        watchTimeList.clear()
-                                        if (watchTimeUrl != null && cpn != null) {
-                                            streamRepository
-                                                .updateWatchTimeFull(
-                                                    watchTimeUrl,
-                                                    cpn,
-                                                    queueData.value.data.playlistId,
-                                                ).collect { response ->
-                                                    if (response == 204) {
-                                                        Logger.d("Check updateWatchTimeFull", "Success")
-                                                    }
-                                                }
-                                        }
+                                            }
                                     }
-                                    Logger.w("Check updateWatchTime", watchTimeList.toString())
+                                } else {
+                                    watchTimeList.clear()
+                                    if (watchTimeUrl != null && cpn != null) {
+                                        streamRepository
+                                            .updateWatchTimeFull(
+                                                watchTimeUrl,
+                                                cpn,
+                                                queueData.value.data.playlistId,
+                                            ).collect { response ->
+                                                if (response == 204) {
+                                                    Logger.d("Check updateWatchTimeFull", "Success")
+                                                }
+                                            }
+                                    }
                                 }
+                                Logger.w("Check updateWatchTime", watchTimeList.toString())
                             }
                         }
                     }
                 }
-            jobWatchtime?.join()
-        }
+            }
     }
 
     private fun updateNextPreviousTrackAvailability() {
@@ -1035,7 +1042,7 @@ internal class MediaServiceHandlerImpl(
                         .singleOrNull()
                         ?.liked ?: false
                 Logger.w("Check liked", liked.toString())
-                _controlState.value = _controlState.value.copy(isLiked = liked)
+                _controlState.update { it.copy(isLiked = liked) }
                 onUpdateNotification.invoke(
                     listOf(
                         GenericCommandButton.Like(liked),
@@ -1140,17 +1147,23 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.Next -> {
+                consecutiveErrorSkips = 0
                 resetCrossfade()
+                player.playWhenReady = true
                 player.seekToNext()
             }
 
             PlayerEvent.Previous -> {
+                consecutiveErrorSkips = 0
                 resetCrossfade()
+                player.playWhenReady = true
                 player.seekToPrevious()
             }
 
             PlayerEvent.SkipToPrevious -> {
+                consecutiveErrorSkips = 0
                 resetCrossfade()
+                player.playWhenReady = true
                 player.seekToPreviousMediaItem()
             }
 
@@ -1179,36 +1192,41 @@ internal class MediaServiceHandlerImpl(
                 when (player.repeatMode) {
                     PlayerConstants.REPEAT_MODE_OFF -> {
                         player.repeatMode = PlayerConstants.REPEAT_MODE_ALL
-                        _controlState.value = _controlState.value.copy(repeatState = RepeatState.All)
+                        _controlState.update { it.copy(repeatState = RepeatState.All) }
                     }
 
                     PlayerConstants.REPEAT_MODE_ONE -> {
                         player.repeatMode = PlayerConstants.REPEAT_MODE_OFF
-                        _controlState.value = _controlState.value.copy(repeatState = RepeatState.None)
+                        _controlState.update { it.copy(repeatState = RepeatState.None) }
                     }
 
                     PlayerConstants.REPEAT_MODE_ALL -> {
                         player.repeatMode = PlayerConstants.REPEAT_MODE_ONE
-                        _controlState.value = _controlState.value.copy(repeatState = RepeatState.One)
+                        _controlState.update { it.copy(repeatState = RepeatState.One) }
                     }
 
                     else -> {
                         when (controlState.first().repeatState) {
                             RepeatState.None -> {
                                 player.repeatMode = PlayerConstants.REPEAT_MODE_ALL
-                                _controlState.value = _controlState.value.copy(repeatState = RepeatState.All)
+                                _controlState.update { it.copy(repeatState = RepeatState.All) }
                             }
 
                             RepeatState.One -> {
-                                player.repeatMode = PlayerConstants.REPEAT_MODE_ALL
-                                _controlState.value = _controlState.value.copy(repeatState = RepeatState.All)
+                                player.repeatMode = PlayerConstants.REPEAT_MODE_OFF
+                                _controlState.update { it.copy(repeatState = RepeatState.None) }
                             }
 
                             RepeatState.All -> {
                                 player.repeatMode = PlayerConstants.REPEAT_MODE_ONE
-                                _controlState.value = _controlState.value.copy(repeatState = RepeatState.One)
+                                _controlState.update { it.copy(repeatState = RepeatState.One) }
                             }
                         }
+                    }
+                }
+                backgroundScope.launch {
+                    if (dataStoreManager.saveStateOfPlayback.first() == TRUE) {
+                        dataStoreManager.recoverShuffleAndRepeatKey(player.shuffleModeEnabled, player.repeatMode)
                     }
                 }
             }
@@ -1224,7 +1242,7 @@ internal class MediaServiceHandlerImpl(
             player.shuffleModeEnabled = enabled
         }
         if (_controlState.value.isShuffle != enabled) {
-            _controlState.value = _controlState.value.copy(isShuffle = enabled)
+            _controlState.update { it.copy(isShuffle = enabled) }
         }
         backgroundScope.launch {
             if (dataStoreManager.saveStateOfPlayback.first() == TRUE) {
@@ -1294,7 +1312,7 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun like(liked: Boolean) {
-        _controlState.value = _controlState.value.copy(isLiked = liked)
+        _controlState.update { it.copy(isLiked = liked) }
     }
 
     override fun resetSongAndQueue() {
@@ -1472,9 +1490,10 @@ internal class MediaServiceHandlerImpl(
 
     override fun playMediaItemInMediaSource(index: Int) {
         val i = if (player.shuffleModeEnabled) player.getUnshuffledIndex(index) else index
-        player.seekTo(i, 0)
-        player.prepare()
+        if (i !in 0 until player.mediaItemCount) return
+        consecutiveErrorSkips = 0
         player.playWhenReady = true
+        player.seekTo(i, 0)
     }
 
     override fun currentSongIndex(): Int = player.currentMediaItemIndex
@@ -3036,6 +3055,7 @@ internal class MediaServiceHandlerImpl(
         _controlState.update { it.copy(isPlaying = isPlaying) }
         updateNextPreviousTrackAvailability()
         if (isPlaying) {
+            consecutiveErrorSkips = 0
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
@@ -3203,6 +3223,8 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun onPlayerError(error: PlayerError) {
+        stopBufferedUpdate()
+        stopProgressUpdate()
         when (error.errorCode) {
             PlayerConstants.ERROR_CODE_TIMEOUT -> {
                 Logger.w("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
@@ -3211,7 +3233,6 @@ internal class MediaServiceHandlerImpl(
                 } else {
                     Logger.w("Player Error", "App is not in foreground, skipping toast")
                 }
-                player.pause()
             }
 
             else -> {
@@ -3227,8 +3248,19 @@ internal class MediaServiceHandlerImpl(
                 } else {
                     Logger.w("Player Error", "App is not in foreground, skipping toast")
                 }
-                player.pause()
             }
+        }
+        // Do NOT call player.pause() here — that poisons playWhenReady=false and races user Next presses.
+        if (player.playWhenReady && player.hasNextMediaItem() && consecutiveErrorSkips < 3) {
+            consecutiveErrorSkips++
+            coroutineScope.launch {
+                delay(300L)
+                if (player.playWhenReady && player.hasNextMediaItem()) {
+                    player.seekToNext()
+                }
+            }
+        } else {
+            _controlState.update { it.copy(isPlaying = false) }
         }
     }
 
@@ -3244,11 +3276,11 @@ internal class MediaServiceHandlerImpl(
     ) {
         when (shuffleModeEnabled) {
             true -> {
-                _controlState.value = _controlState.value.copy(isShuffle = true)
+                _controlState.update { it.copy(isShuffle = true) }
             }
 
             false -> {
-                _controlState.value = _controlState.value.copy(isShuffle = false)
+                _controlState.update { it.copy(isShuffle = false) }
             }
         }
         reorderShuffledQueue(list)
@@ -3259,18 +3291,15 @@ internal class MediaServiceHandlerImpl(
         updateNextPreviousTrackAvailability()
         when (repeatMode) {
             PlayerConstants.REPEAT_MODE_OFF -> {
-                _controlState.value =
-                    _controlState.value.copy(repeatState = RepeatState.None)
+                _controlState.update { it.copy(repeatState = RepeatState.None) }
             }
 
             PlayerConstants.REPEAT_MODE_ONE -> {
-                _controlState.value =
-                    _controlState.value.copy(repeatState = RepeatState.One)
+                _controlState.update { it.copy(repeatState = RepeatState.One) }
             }
 
             PlayerConstants.REPEAT_MODE_ALL -> {
-                _controlState.value =
-                    _controlState.value.copy(repeatState = RepeatState.All)
+                _controlState.update { it.copy(repeatState = RepeatState.All) }
             }
         }
     }

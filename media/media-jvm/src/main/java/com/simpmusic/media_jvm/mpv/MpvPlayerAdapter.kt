@@ -55,12 +55,17 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
@@ -178,7 +183,7 @@ class MpvPlayerAdapter internal constructor(
     }
 
     // ========== State Management ==========
-    private val listeners = mutableListOf<MediaPlayerListener>()
+    private val listeners = CopyOnWriteArrayList<MediaPlayerListener>()
 
     @Volatile
     private var currentPlayer: MpvPlayerHandle? = null
@@ -268,17 +273,24 @@ class MpvPlayerAdapter internal constructor(
         val player: MpvPlayerHandle,
         val mediaItem: GenericMediaItem,
         val source: PlayableSource,
+        val expiresAtMs: Long = System.currentTimeMillis() + PRECACHE_MAX_AGE_MS,
     )
 
     private val precachedPlayers = ConcurrentHashMap<String, PrecachedPlayer>()
     private var precacheEnabled = true
-    private val maxPrecacheCount = 2
+    private val maxPrecacheCount = 1
 
     /** How many songs past the precached ones get their stream address looked up ahead of time. */
-    private val WARM_AHEAD_COUNT = 10
+    private val WARM_AHEAD_COUNT = 1
 
-    /** Song ids whose address was already warmed, so each trigger does not repeat the lookups. */
-    private val warmedStreamIds = LinkedHashSet<String>()
+    /** Song ids whose address was successfully warmed, mapped to timestamp for TTL expiry. */
+    private val warmedStreamIds = LinkedHashMap<String, Long>()
+
+    @Volatile
+    private var precacheConsecutiveFailures = 0
+
+    @Volatile
+    private var precacheCooldownUntilMs = 0L
 
     @Volatile
     private var precacheJob: Job? = null
@@ -312,6 +324,9 @@ class MpvPlayerAdapter internal constructor(
 
     @Volatile
     private var secondaryPlayer: MpvPlayerHandle? = null
+
+    @Volatile
+    private var secondaryPlayerUrl: String? = null
 
     @Volatile
     private var crossfadeJob: Job? = null
@@ -362,6 +377,13 @@ class MpvPlayerAdapter internal constructor(
     @Volatile
     private var lastPlaybackErrorDetail: String? = null
 
+    @Volatile
+    private var lastPlaybackErrorCode: Int = 403
+
+    /** Updated when seekTo(sameIndex, pos) arrives while loadAndPlayTrackInternal is still loading. */
+    @Volatile
+    private var pendingStartPositionMs: Long? = null
+
     // Playlist management
     private val playlistLock = Any()
     private val playlist = mutableListOf<GenericMediaItem>()
@@ -399,6 +421,7 @@ class MpvPlayerAdapter internal constructor(
         val audioSlaveUrl: String? = null, // For merging: audio URL, becomes a second edl:// stream
         // A live broadcast's HLS playlist; its handle is opened differently (MpvPlayer.create).
         val isLive: Boolean = false,
+        val fromCachedFormat: Boolean = false,
     )
 
     // ========== Playback Control ==========
@@ -412,22 +435,28 @@ class MpvPlayerAdapter internal constructor(
 
     private fun playInternal() {
         when (internalState) {
-            InternalState.READY, InternalState.ENDED, InternalState.PAUSED -> {
+            InternalState.READY, InternalState.PAUSED -> {
                 currentPlayer?.let { player ->
-                    // At the end of the queue the handle is parked at EOF, and telling mpv to
-                    // play there does nothing — the press would look ignored. Rewind first so
-                    // the last track replays, which is what the Play button is offering.
-                    if (internalState == InternalState.ENDED) {
-                        Logger.d(TAG, "Play: replaying from the start after end of queue")
-                        player.seekTo(0L)
-                        cachedPosition = 0L
-                    }
                     Logger.d(TAG, "Play: calling mpv play")
                     player.play()
-                    syncMirrorsPlay(fromStart = internalState == InternalState.ENDED)
+                    syncMirrorsPlay(fromStart = false)
                     transitionToState(InternalState.PLAYING)
                     internalPlayWhenReady = true
                 } ?: Logger.w(TAG, "Play called but currentPlayer is null")
+            }
+
+            InternalState.ENDED, InternalState.IDLE -> {
+                val idx = synchronized(playlistLock) { localCurrentMediaItemIndex }
+                val valid = synchronized(playlistLock) { idx in playlist.indices }
+                if (valid) {
+                    Logger.d(TAG, "Play: loading track from $internalState state at index $idx")
+                    internalPlayWhenReady = true
+                    retryCount = 0
+                    val seq = loadSeq.incrementAndGet()
+                    loadAndPlayTrackInternal(idx, 0L, true, seq)
+                } else {
+                    Logger.w(TAG, "Play: Called in $internalState state with invalid index $idx")
+                }
             }
 
             InternalState.PREPARING -> {
@@ -436,12 +465,16 @@ class MpvPlayerAdapter internal constructor(
                     notifyListeners { onIsLoadingChanged(true) }
                 }
                 internalPlayWhenReady = true
+                currentPlayer?.play()
                 Logger.d(TAG, "Play: During PREPARING - will auto-play when ready")
             }
 
             InternalState.PLAYING -> {
                 internalPlayWhenReady = true
-                cachedIsLoading = false
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    notifyListeners { onIsLoadingChanged(false) }
+                }
             }
 
             InternalState.ERROR -> {
@@ -451,26 +484,28 @@ class MpvPlayerAdapter internal constructor(
                     Logger.d(TAG, "Play: retrying from ERROR state at index $idx")
                     internalPlayWhenReady = true
                     retryCount = 0
-                    loadAndPlayTrackInternal(idx, 0L, true)
+                    val seq = loadSeq.incrementAndGet()
+                    loadAndPlayTrackInternal(idx, 0L, true, seq)
                 } else {
                     Logger.w(TAG, "Play: Called in ERROR state with invalid index $idx")
                 }
-            }
-
-            else -> {
-                Logger.w(TAG, "Play: Called in invalid state: $internalState")
             }
         }
     }
 
     override fun pause() {
         Logger.d(TAG, "pause() called (current state: $internalState)")
+        val pauseSeq = loadSeq.get()
         coroutineScope.launch {
-            pauseInternal()
+            pauseInternal(expectedSeq = pauseSeq)
         }
     }
 
-    private suspend fun pauseInternal() {
+    private suspend fun pauseInternal(expectedSeq: Long? = null) {
+        if (expectedSeq != null && loadSeq.get() != expectedSeq) {
+            Logger.d(TAG, "Pause: ignoring stale pause() from seq=$expectedSeq (current=${loadSeq.get()})")
+            return
+        }
         try {
             // Pausing mid-crossfade stays on A+1 — the track the UI already shows — and freezes
             // it in place via the when(internalState) block below. It does NOT jump back to A.
@@ -492,6 +527,8 @@ class MpvPlayerAdapter internal constructor(
 
                 InternalState.PREPARING -> {
                     internalPlayWhenReady = false
+                    currentPlayer?.pause()
+                    syncMirrorsPause()
                     Logger.d(TAG, "Pause: During PREPARING - will not auto-play")
                 }
 
@@ -513,6 +550,7 @@ class MpvPlayerAdapter internal constructor(
             if (internalSleepFadeFactor < 1f) {
                 internalSleepFadeFactor = 1f
                 forEachLiveHandle { it.setSleepFadeVolume(100) }
+                mirrorPlayers.values.forEach { if (!it.isReleased) it.setSleepFadeVolume(100) }
             }
         }
     }
@@ -580,32 +618,85 @@ class MpvPlayerAdapter internal constructor(
         mediaItemIndex: Int,
         positionMs: Long,
     ) {
-        val seq = loadSeq.incrementAndGet()
-        coroutineScope.launch {
-            val validIndex = synchronized(playlistLock) { mediaItemIndex in playlist.indices }
-            if (!validIndex || loadSeq.get() != seq) return@launch
-            if (internalState == InternalState.ERROR) {
-                internalPlayWhenReady = true
-            }
-            val shouldPlay = internalPlayWhenReady
-
-            // Cancel any ongoing crossfade and await completion
-            if (isCrossfading || secondaryPlayer != null) {
-                Logger.d(TAG, "seekTo: Cancelling crossfade")
-                cancelCrossfadeAndCleanup(revertIndex = false)
-            }
-
-            // Cancel any ongoing load
-            currentLoadJob?.cancel()
-            currentLoadJob = null
-
+        val sameTrackHint =
             synchronized(playlistLock) {
-                localCurrentMediaItemIndex = mediaItemIndex
-                unpinCurrent()
+                mediaItemIndex == localCurrentMediaItemIndex && mediaItemIndex in playlist.indices
             }
-            cleanupCurrentPlayerInternal()
-            loadAndPlayTrackInternal(mediaItemIndex, positionMs, shouldPlay)
+        if (sameTrackHint) {
+            coroutineScope.launch {
+                val stillSame =
+                    synchronized(playlistLock) {
+                        mediaItemIndex == localCurrentMediaItemIndex && mediaItemIndex in playlist.indices
+                    }
+                if (stillSame && !isCrossfading) {
+                    if (internalState.isInReadyState() && currentPlayer != null) {
+                        val player = currentPlayer
+                        if (player != null) {
+                            cachedPosition = positionMs
+                            if (positionMs > 0L || player.time > 0L) {
+                                runCatching {
+                                    player.seekTo(positionMs)
+                                    syncMirrorsSeek(positionMs)
+                                    notifyListeners { onSeeked(positionMs) }
+                                }
+                            }
+                            return@launch
+                        }
+                    } else if (currentLoadJob?.isActive == true && internalState == InternalState.PREPARING) {
+                        // Track is already loading (e.g., startup restoreSavedQueue calling
+                        // setMediaItem + loadPlaylistOrAlbum + seekTo(index, savedPosition)):
+                        // avoid cancelling & double-extracting the same track.
+                        pendingStartPositionMs = positionMs
+                        cachedPosition = positionMs
+                        return@launch
+                    }
+                }
+                val seq = loadSeq.incrementAndGet()
+                seekToInternal(mediaItemIndex, positionMs, seq)
+            }
+            return
         }
+
+        val seq = loadSeq.incrementAndGet()
+        currentLoadJob?.cancel()
+        currentLoadJob = null
+        coroutineScope.launch {
+            seekToInternal(mediaItemIndex, positionMs, seq)
+        }
+    }
+
+    private suspend fun seekToInternal(
+        mediaItemIndex: Int,
+        positionMs: Long,
+        seq: Long,
+        forcePlay: Boolean = false,
+    ) {
+        val validIndex = synchronized(playlistLock) { mediaItemIndex in playlist.indices }
+        if (!validIndex || loadSeq.get() != seq) return
+        if (forcePlay || internalState == InternalState.ERROR || internalState == InternalState.ENDED) {
+            internalPlayWhenReady = true
+        }
+        val shouldPlay = internalPlayWhenReady
+
+        // Cancel any ongoing crossfade and await completion
+        if (isCrossfading || secondaryPlayer != null) {
+            Logger.d(TAG, "seekTo: Cancelling crossfade")
+            cancelCrossfadeAndCleanup(revertIndex = false)
+            if (loadSeq.get() != seq) return
+        }
+
+        // Cancel any ongoing load
+        currentLoadJob?.cancel()
+        currentLoadJob = null
+
+        synchronized(playlistLock) {
+            if (mediaItemIndex !in playlist.indices) return
+            localCurrentMediaItemIndex = mediaItemIndex
+            unpinCurrent()
+        }
+        retryCount = 0
+        cleanupCurrentPlayerInternal()
+        loadAndPlayTrackInternal(mediaItemIndex, positionMs, shouldPlay, seq)
     }
 
     override fun seekBack() {
@@ -630,7 +721,9 @@ class MpvPlayerAdapter internal constructor(
                 commitIncomingAsCurrent()
             }
             if (hasNextMediaItem()) {
-                seekTo(getNextMediaItemIndex(), 0)
+                val nextIndex = getNextMediaItemIndex()
+                val seq = loadSeq.incrementAndGet()
+                seekToInternal(nextIndex, 0L, seq)
             } else if (wasCrossfading) {
                 // A+1 was the last track — stay on it; it is already promoted and announced.
                 Logger.d(TAG, "seekToNext: A+1 was the last track — staying on it")
@@ -655,14 +748,17 @@ class MpvPlayerAdapter internal constructor(
             if (cachedPosition > positionThresholdMs && !isCurrentTrackLive()) {
                 Logger.d(TAG, "seekToPrevious: pos=${cachedPosition}ms > ${positionThresholdMs}ms — seeking to start")
                 currentPlayer?.seekTo(0)
+                syncMirrorsSeek(0)
                 cachedPosition = 0
             } else if (hasPreviousMediaItem()) {
                 Logger.d(TAG, "seekToPrevious: pos=${cachedPosition}ms <= ${positionThresholdMs}ms — going to previous track")
                 val prevIndex = getPreviousMediaItemIndex()
-                seekTo(prevIndex, 0)
+                val seq = loadSeq.incrementAndGet()
+                seekToInternal(prevIndex, 0L, seq)
             } else if (!isCurrentTrackLive()) {
                 Logger.d(TAG, "seekToPrevious: No previous item, seeking to start")
                 currentPlayer?.seekTo(0)
+                syncMirrorsSeek(0)
                 cachedPosition = 0
             }
         }
@@ -682,7 +778,8 @@ class MpvPlayerAdapter internal constructor(
             if (hasPreviousMediaItem()) {
                 val prevIndex = getPreviousMediaItemIndex()
                 Logger.d(TAG, "seekToPreviousMediaItem: jumping to previous index=$prevIndex")
-                seekTo(prevIndex, 0)
+                val seq = loadSeq.incrementAndGet()
+                seekToInternal(prevIndex, 0L, seq)
             } else {
                 Logger.d(TAG, "seekToPreviousMediaItem: No previous item — no-op")
             }
@@ -715,7 +812,8 @@ class MpvPlayerAdapter internal constructor(
                     }
                 }
             if (indexToLoad >= 0) {
-                loadAndPlayTrackInternal(indexToLoad, 0, false)
+                val seq = loadSeq.incrementAndGet()
+                loadAndPlayTrackInternal(indexToLoad, 0L, internalPlayWhenReady, seq)
             }
         }
     }
@@ -771,7 +869,8 @@ class MpvPlayerAdapter internal constructor(
 
             notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
             if (loadSeq.get() != seq) return@launch
-            loadAndPlayTrackInternal(0, 0, targetPlayWhenReady)
+            retryCount = 0
+            loadAndPlayTrackInternal(0, 0L, targetPlayWhenReady, seq)
         }
     }
 
@@ -792,7 +891,7 @@ class MpvPlayerAdapter internal constructor(
                                 (shuffleIndices.getOrNull(localCurrentMediaItemIndex) ?: -1)
                         gap in 1..maxPrecacheCount
                     } else {
-                        playlist.size - 1 - localCurrentMediaItemIndex <= maxPrecacheCount
+                        (playlist.size - 1 - localCurrentMediaItemIndex) in 1..maxPrecacheCount
                     }
                 }
 
@@ -836,7 +935,7 @@ class MpvPlayerAdapter internal constructor(
                             }
                         }
                         shouldPrecache =
-                            internalShuffleModeEnabled || index - 1 - localCurrentMediaItemIndex <= maxPrecacheCount
+                            internalShuffleModeEnabled || (index - localCurrentMediaItemIndex) in 1..maxPrecacheCount
                         true
                     } else {
                         shouldPrecache = false
@@ -899,7 +998,10 @@ class MpvPlayerAdapter internal constructor(
             }
 
             when {
-                reloadIndex >= 0 -> loadAndPlayTrackInternal(reloadIndex, 0, internalPlayWhenReady)
+                reloadIndex >= 0 -> {
+                    val seq = loadSeq.incrementAndGet()
+                    loadAndPlayTrackInternal(reloadIndex, 0L, internalPlayWhenReady, seq)
+                }
                 becameEmpty -> {
                     cleanupCurrentPlayerInternal()
                     cachedPosition = 0L
@@ -1092,7 +1194,8 @@ class MpvPlayerAdapter internal constructor(
             notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
 
             if (replacedCurrent) {
-                loadAndPlayTrackInternal(index, 0, internalPlayWhenReady)
+                val seq = loadSeq.incrementAndGet()
+                loadAndPlayTrackInternal(index, 0L, internalPlayWhenReady, seq)
             } else {
                 triggerPrecachingInternal()
             }
@@ -1409,6 +1512,7 @@ class MpvPlayerAdapter internal constructor(
         currentPlayer?.let(action)
         secondaryPlayer?.let(action)
         precachedPlayers.values.forEach { action(it.player) }
+        mirrorPlayers.values.forEach(action)
     }
 
     /**
@@ -1422,37 +1526,39 @@ class MpvPlayerAdapter internal constructor(
      * full-volume master onto the shared `ao-volume` before the fade is applied, which every other
      * handle hears.
      */
-    private fun MpvPlayerHandle.applyPlaybackLevels() {
+    private fun MpvPlayerHandle.applyPlaybackLevels(isMirror: Boolean = false) {
         setVolumeLevels(
             master = (internalVolume * 100).toInt(),
             sleep = (internalSleepFadeFactor * 100).toInt(),
         )
         setRate(internalPlaybackSpeed)
-        applyPitch()
-        // A fresh handle starts with an empty filter chain, so the curve has to be re-applied or
-        // the equalizer silently stops working at the next track — including on secondaryPlayer,
-        // which belongs to neither collection while it is being promoted.
-        if (internalEqualizerBands.isNotEmpty() || internalEqualizerPreamp != 0f) {
-            setEqualizer(internalEqualizerBands, internalEqualizerPreamp)
+        if (!isMirror) {
+            applyPitch()
+            // A fresh handle starts with an empty filter chain, so the curve has to be re-applied or
+            // the equalizer silently stops working at the next track — including on secondaryPlayer,
+            // which belongs to neither collection while it is being promoted.
+            if (internalEqualizerBands.isNotEmpty() || internalEqualizerPreamp != 0f) {
+                setEqualizer(internalEqualizerBands, internalEqualizerPreamp)
+            }
+            setStudioMasteringEnabled(internalStudioMasteringEnabled)
+            setDynamicLoudnessEnabled(internalDynamicLoudnessEnabled)
+            // Same reasoning for the effects tier, and the same handle to miss: an empty chain means a
+            // track started mid-session would play dry while the switches still read "on".
+            val effects = internalAudioEffects
+            if (effects != AudioEffects.NONE) {
+                setAudioEffects(effects, ensureReverbIr(effects))
+            }
+            val karaoke = internalKaraokeEffect
+            if (karaoke.isActive) {
+                setKaraokeEffect(karaoke)
+            }
+            if (_eightDAvailable.value && eightDOrbit.snapshot().effect != null) {
+                if (!setEightD(eightDOrbit)) markEightDUnavailable()
+            }
+            // And the output: a fresh handle opens the system default, so without this the next track
+            // would quietly leave the device the user picked. Mirrors pin their own device id.
+            preferredAudioDevice?.let { setAudioDevice(it) }
         }
-        setStudioMasteringEnabled(internalStudioMasteringEnabled)
-        setDynamicLoudnessEnabled(internalDynamicLoudnessEnabled)
-        // Same reasoning for the effects tier, and the same handle to miss: an empty chain means a
-        // track started mid-session would play dry while the switches still read "on".
-        val effects = internalAudioEffects
-        if (effects != AudioEffects.NONE) {
-            setAudioEffects(effects, ensureReverbIr(effects))
-        }
-        val karaoke = internalKaraokeEffect
-        if (karaoke.isActive) {
-            setKaraokeEffect(karaoke)
-        }
-        if (_eightDAvailable.value && eightDOrbit.snapshot().effect != null) {
-            if (!setEightD(eightDOrbit)) markEightDUnavailable()
-        }
-        // And the output: a fresh handle opens the system default, so without this the next track
-        // would quietly leave the device the user picked.
-        preferredAudioDevice?.let { setAudioDevice(it) }
         // A track that starts while no window is on screen starts without video, like the others.
         if (!AppOnScreen.onScreen.value) setVideoSuspended(true)
     }
@@ -1823,7 +1929,7 @@ class MpvPlayerAdapter internal constructor(
             } ?: return null
         mirror.setAudioDevice(deviceId)
         mirror.setMute(false)
-        mirror.applyPlaybackLevels()
+        mirror.applyPlaybackLevels(isMirror = true)
         mirrorPlayers[deviceId] = mirror
         var url = lastLoadedPlaybackUrl
         if (url.isNullOrBlank()) {
@@ -1866,7 +1972,7 @@ class MpvPlayerAdapter internal constructor(
                 }
             handle.setAudioDevice(id)
             handle.setMute(false)
-            handle.applyPlaybackLevels()
+            handle.applyPlaybackLevels(isMirror = true)
             val targetMs = (startMs + (outputDelaysMs[id] ?: 0)).coerceAtLeast(0L)
             handle.loadFile(url, startPaused = !playNow, startMs = targetMs)
             if (playNow) {
@@ -2057,16 +2163,28 @@ class MpvPlayerAdapter internal constructor(
         crossfadeJob?.cancel()
         crossfadeJob = null
 
-        secondaryPlayer?.release()
-        secondaryPlayer = null
-        isCrossfading = false
-        crossfadeFromIndex = -1
-
+        val cleanupAction = {
+            secondaryPlayer?.release()
+            secondaryPlayer = null
+            secondaryPlayerUrl = null
+            isCrossfading = false
+            crossfadeFromIndex = -1
+            releaseMirrorsInternal()
+            cleanupCurrentPlayerInternal()
+            clearAllPrecacheInternal()
+            listeners.clear()
+        }
+        val interceptor = coroutineScope.coroutineContext[ContinuationInterceptor]
+        if (interceptor != null && coroutineScope.isActive) {
+            runCatching {
+                runBlocking(interceptor) {
+                    cleanupAction()
+                }
+            }.onFailure { cleanupAction() }
+        } else {
+            cleanupAction()
+        }
         coroutineScope.cancel()
-        releaseMirrorsInternal()
-        cleanupCurrentPlayerInternal()
-        clearAllPrecacheInternal()
-        listeners.clear()
 
         // No factory to release: libmpv has no factory concept, each handle is destroyed by its
         // own MpvPlayer.release() via mpv_terminate_destroy().
@@ -2104,12 +2222,20 @@ class MpvPlayerAdapter internal constructor(
         // uses thread-safe StateFlow/MutableStateFlow for all state updates.
         when (newState) {
             InternalState.PAUSED -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_READY) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
                 trimNativeMemory("paused")
             }
 
             InternalState.IDLE -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
                 trimNativeMemory("idle")
@@ -2117,6 +2243,9 @@ class MpvPlayerAdapter internal constructor(
 
             InternalState.PREPARING -> {
                 Logger.d(TAG, "transitionToState PREPARING -> isLoading=true")
+                if (oldState == InternalState.PLAYING) {
+                    listeners.forEach { it.onIsPlayingChanged(false) }
+                }
                 cachedIsLoading = true
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_BUFFERING) }
                 listeners.forEach { it.onIsLoadingChanged(true) }
@@ -2143,17 +2272,25 @@ class MpvPlayerAdapter internal constructor(
             }
 
             InternalState.ENDED -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_ENDED) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
             }
 
             InternalState.ERROR -> {
+                if (cachedIsLoading) {
+                    cachedIsLoading = false
+                    listeners.forEach { it.onIsLoadingChanged(false) }
+                }
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
                 listeners.forEach {
                     it.onPlayerError(
                         PlayerError(
-                            errorCode = 403,
+                            errorCode = lastPlaybackErrorCode,
                             errorCodeName = lastPlaybackErrorDetail ?: "ERROR_UNKNOWN",
                             message =
                                 "Can not extract playable URL or playback error" +
@@ -2189,49 +2326,70 @@ class MpvPlayerAdapter internal constructor(
         index: Int,
         startPositionMs: Long,
         shouldPlay: Boolean,
+        expectedSeq: Long = loadSeq.get(),
     ) {
         val mediaItem = synchronized(playlistLock) { playlist.getOrNull(index) } ?: return
         val videoId = mediaItem.mediaId
 
         currentLoadJob?.cancel()
         cancelPrecaching()
+        pendingStartPositionMs = null
 
         currentLoadJob =
             coroutineScope.launch {
                 var createdPlayer: MpvPlayerHandle? = null
                 try {
+                    if (loadSeq.get() != expectedSeq) return@launch
                     // Stop any old/crossfading players BEFORE suspending on URL extraction so old
                     // audio never overlaps during the network call, and clear stale track metrics.
                     cancelCrossfadeAndCleanup(revertIndex = false)
                     cleanupCurrentPlayerInternal()
+                    stopMirrorsInternal()
                     cachedPosition = startPositionMs
                     cachedDuration = 0L
                     cachedBufferedPosition = 0L
                     cachedIsLoading = false
-                    transitionToState(InternalState.PREPARING)
+                    lastPlaybackErrorDetail = null
+                    lastPlaybackErrorCode = 403
 
-                    // Notify media item transition (fire-and-forget to avoid
-                    // blocking the service thread with runBlocking inside handler)
-                    notifyListeners {
-                        onMediaItemTransition(
+                    // Emit media item transition synchronously BEFORE state transitions so
+                    // listeners never observe READY/isPlaying for a track before the transition.
+                    listeners.forEach {
+                        it.onMediaItemTransition(
                             mediaItem,
                             PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO,
                         )
                     }
+                    transitionToState(InternalState.PREPARING)
 
-                    // Extract URL on IO thread (network), mpv native calls stay on service thread
-                    val cachedPrecache = precachedPlayers.remove(videoId)
+                    // Validate precached handle before promoting it (never promote a released,
+                    // errored, or expired paused handle that sits silently at idle-active=yes).
+                    val rawPrecache = precachedPlayers.remove(videoId)
+                    val cachedPrecache =
+                        if (rawPrecache != null &&
+                            !rawPrecache.player.isReleased &&
+                            rawPrecache.player.lastEndFileError == 0 &&
+                            rawPrecache.expiresAtMs > System.currentTimeMillis()
+                        ) {
+                            rawPrecache
+                        } else {
+                            rawPrecache?.player?.let { cleanupPlayerInternal(it) }
+                            null
+                        }
+
                     var resolvedSource: PlayableSource? = null
                     val player =
-                        if (cachedPrecache?.player != null) {
+                        if (cachedPrecache != null) {
                             cachedPrecache.player
                         } else {
                             var source =
                                 withContext(Dispatchers.IO) {
-                                    kotlinx.coroutines.withTimeoutOrNull(22_000L) { extractPlayableUrl(mediaItem) }
+                                    withTimeoutOrNull(22_000L) { extractPlayableUrl(mediaItem) }
                                 }
-                            if (source == null || source.url.isEmpty()) {
-                                Logger.w(TAG, "First extract failed for $videoId, invalidating and retrying...")
+                            // Only retry immediately when attempt 1 served a cached format (avoid
+                            // doubling extraction storms when getStream() already ran and returned null).
+                            if ((source == null || source.url.isEmpty()) && source?.fromCachedFormat == true) {
+                                Logger.w(TAG, "Cached format failed for $videoId, invalidating and retrying...")
                                 withContext(Dispatchers.IO) {
                                     streamRepository.invalidateFormat(videoId)
                                     streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
@@ -2239,11 +2397,12 @@ class MpvPlayerAdapter internal constructor(
                                 delay(400L)
                                 source =
                                     withContext(Dispatchers.IO) {
-                                        kotlinx.coroutines.withTimeoutOrNull(22_000L) { extractPlayableUrl(mediaItem) }
+                                        withTimeoutOrNull(22_000L) { extractPlayableUrl(mediaItem) }
                                     }
                             }
                             if (source == null || source.url.isEmpty()) {
-                                Logger.e(TAG, "Failed to extract playable URL for $videoId after retry")
+                                Logger.e(TAG, "Failed to extract playable URL for $videoId")
+                                lastPlaybackErrorDetail = "EXTRACT_FAILED"
                                 transitionToState(InternalState.ERROR)
                                 return@launch
                             }
@@ -2253,12 +2412,13 @@ class MpvPlayerAdapter internal constructor(
 
                     if (player == null) {
                         Logger.e(TAG, "Failed to create mpv player for $videoId")
+                        lastPlaybackErrorDetail = "MPV_CREATE_FAILED"
                         transitionToState(InternalState.ERROR)
                         return@launch
                     }
                     createdPlayer = player
 
-                    if (!isActive) {
+                    if (!isActive || loadSeq.get() != expectedSeq) {
                         if (player !== currentPlayer) cleanupPlayerInternal(player)
                         return@launch
                     }
@@ -2271,21 +2431,21 @@ class MpvPlayerAdapter internal constructor(
                     setupPlayerEventsInternal(player)
                     player.applyPlaybackLevels()
 
+                    val effectiveStartMs = pendingStartPositionMs ?: startPositionMs
+                    pendingStartPositionMs = null
                     val playNow = shouldPlay && internalPlayWhenReady
                     if (cachedPrecache != null) {
-                        // The precached handle already has the file loaded and held paused;
-                        // unpausing is all that is needed (VLC needed an explicit play() here too).
                         if (playNow) {
                             player.play()
                         }
-                        reloadMirrorsInternal(buildPlaybackUrl(cachedPrecache.source), startPositionMs, playNow)
+                        reloadMirrorsInternal(buildPlaybackUrl(cachedPrecache.source), effectiveStartMs, playNow)
                         Logger.d(TAG, "Playing from precache for $videoId")
                     } else {
                         val source = resolvedSource
                         if (source != null) {
                             val playbackUrl = buildPlaybackUrl(source)
                             player.loadFile(playbackUrl, startPaused = !playNow)
-                            reloadMirrorsInternal(playbackUrl, startPositionMs, playNow)
+                            reloadMirrorsInternal(playbackUrl, effectiveStartMs, playNow)
                         } else {
                             Logger.e(TAG, "resolvedSource is null — should not happen")
                             transitionToState(InternalState.ERROR)
@@ -2293,11 +2453,14 @@ class MpvPlayerAdapter internal constructor(
                         }
                     }
 
-                    if (startPositionMs > 0) {
+                    if (effectiveStartMs > 0) {
                         delay(100)
-                        player.seekTo(startPositionMs)
-                        cachedPosition = startPositionMs
+                        player.seekTo(effectiveStartMs)
+                        cachedPosition = effectiveStartMs
                     }
+
+                    precacheConsecutiveFailures = 0
+                    precacheCooldownUntilMs = 0L
 
                     // Always transition to READY first so UI receives
                     // isLoading=false via STATE_READY. The READY handler
@@ -2325,6 +2488,7 @@ class MpvPlayerAdapter internal constructor(
                         if (p !== currentPlayer) cleanupPlayerInternal(p)
                     }
                     Logger.e(TAG, "Load track error: ${e.message}", e)
+                    lastPlaybackErrorDetail = e.message ?: "LOAD_EXCEPTION"
                     transitionToState(InternalState.ERROR)
                 }
             }
@@ -2365,10 +2529,14 @@ class MpvPlayerAdapter internal constructor(
             MpvPlayer.create(audioOnly = false, networkCacheSeconds = cacheSeconds, liveStream = source.isLive)
         } else {
             val prewarmed =
-                synchronized(warmPlayerLock) {
-                    warmAudioPlayer?.takeUnless { it.isReleased }?.also { warmAudioPlayer = null }
+                if (!source.isLive) {
+                    synchronized(warmPlayerLock) {
+                        warmAudioPlayer?.takeUnless { it.isReleased }?.also { warmAudioPlayer = null }
+                    }
+                } else {
+                    null
                 }
-            replenishWarmAudioPlayerAsync()
+            if (!source.isLive) replenishWarmAudioPlayerAsync()
             if (prewarmed != null) {
                 Logger.d(TAG, "Using pre-warmed audio-only player")
                 prewarmed
@@ -2405,6 +2573,44 @@ class MpvPlayerAdapter internal constructor(
                         if (isCrossfading) {
                             Logger.d(TAG, "Ignoring finished() during crossfade (old player ended)")
                             return@launch
+                        }
+                        // Premature EOF mid-song (e.g. dropped HTTP stream) retries from cachedPosition
+                        // instead of silently skipping the track.
+                        val dur = cachedDuration
+                        val pos = cachedPosition
+                        if (!isCurrentTrackLive() && dur > 15_000L && pos in 1L..(dur - 5_000L)) {
+                            val currentVideoId = synchronized(playlistLock) { playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId }
+                            if (currentVideoId != null) {
+                                if (retryVideoId != currentVideoId) {
+                                    retryVideoId = currentVideoId
+                                    retryCount = 0
+                                }
+                                if (retryCount < maxRetryCount) {
+                                    retryCount++
+                                    val attempt = retryCount
+                                    val retrySeq = loadSeq.get()
+                                    Logger.w(TAG, "Premature EOF at ${pos}ms/${dur}ms for $currentVideoId; retrying ($attempt/$maxRetryCount)")
+                                    delay(400L * attempt)
+                                    val targetIndex =
+                                        synchronized(playlistLock) {
+                                            if (loadSeq.get() == retrySeq &&
+                                                playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId == currentVideoId
+                                            ) {
+                                                localCurrentMediaItemIndex
+                                            } else {
+                                                -1
+                                            }
+                                        }
+                                    if (targetIndex >= 0) {
+                                        withContext(Dispatchers.IO) {
+                                            streamRepository.invalidateFormat(currentVideoId)
+                                            streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                        }
+                                        loadAndPlayTrackInternal(targetIndex, pos, shouldPlay = true, expectedSeq = retrySeq)
+                                        return@launch
+                                    }
+                                }
+                            }
                         }
                         transitionToState(InternalState.ENDED)
                         handleTrackEndInternal()
@@ -2462,12 +2668,14 @@ class MpvPlayerAdapter internal constructor(
                                         }
                                     if (targetIndex < 0) return@launch
                                     // Invalidate cached format so fresh URL is fetched
-                                    streamRepository.invalidateFormat(currentVideoId)
-                                    streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                    withContext(Dispatchers.IO) {
+                                        streamRepository.invalidateFormat(currentVideoId)
+                                        streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                    }
                                     // Evict stale precache
                                     precachedPlayers.remove(currentVideoId)?.player?.release()
                                     // Reload the track
-                                    loadAndPlayTrackInternal(targetIndex, resumePositionMs, shouldPlay = true)
+                                    loadAndPlayTrackInternal(targetIndex, resumePositionMs, shouldPlay = true, expectedSeq = retrySeq)
                                     return@launch
                                 } catch (e: Exception) {
                                     if (e is CancellationException) throw e
@@ -2476,13 +2684,8 @@ class MpvPlayerAdapter internal constructor(
                             }
                             Logger.e(TAG, "Max retries ($maxRetryCount) exhausted for $currentVideoId")
                         }
-                        val error =
-                            PlayerError(
-                                errorCode = PlayerConstants.ERROR_CODE_TIMEOUT,
-                                errorCodeName = player.lastEndFileErrorText ?: "MPV_ERROR",
-                                message = "Playback error" + (player.lastEndFileErrorText?.let { ": $it" } ?: ""),
-                            )
-                        listeners.forEach { it.onPlayerError(error) }
+                        lastPlaybackErrorCode = PlayerConstants.ERROR_CODE_TIMEOUT
+                        lastPlaybackErrorDetail = player.lastEndFileErrorText ?: "MPV_ERROR"
                         transitionToState(InternalState.ERROR)
                     }
                 }
@@ -2539,26 +2742,37 @@ class MpvPlayerAdapter internal constructor(
                     player: MpvPlayerHandle,
                     newCache: Float,
                 ) {
-                    if (currentPlayer !== player) return
-                    // During crossfade, ignore buffering events from old player
-                    if (isCrossfading) return
-
-                    // Update buffered position first
-                    if (cachedDuration > 0) {
-                        cachedBufferedPosition = (cachedDuration * newCache / 100f).toLong()
+                    coroutineScope.launch {
+                        if (currentPlayer !== player) return@launch
+                        // During crossfade, ignore buffering events from old player
+                        if (isCrossfading) return@launch
+                        // mpv's cache-buffering-state is 0..100% of its rebuffer target (NOT % of track duration).
+                        val isStalled =
+                            newCache < 100f &&
+                                internalPlayWhenReady &&
+                                (internalState == InternalState.PREPARING || internalState == InternalState.PLAYING)
+                        if (isStalled != cachedIsLoading) {
+                            Logger.w(TAG, "isLoading changed: $cachedIsLoading -> $isStalled (cache=$newCache%)")
+                            cachedIsLoading = isStalled
+                            // A stall stops the audio but not the PLAYING state; the orbit must stop
+                            // with the audio, or the next handle joins ahead of what was heard.
+                            eightDOrbit.setPlaying(internalState == InternalState.PLAYING && !isStalled)
+                            listeners.forEach { it.onIsLoadingChanged(isStalled) }
+                        }
                     }
+                }
 
-                    // Only report loading when buffer is actually behind the playhead
-                    // AND the player intends to play. Ignore buffering while paused
-                    // to avoid showing a loading spinner when user has explicitly paused.
-                    val isStalled = newCache < 100f && cachedBufferedPosition <= cachedPosition && internalPlayWhenReady
-                    if (isStalled != cachedIsLoading) {
-                        Logger.w(TAG, "isLoading changed: $cachedIsLoading -> $isStalled")
-                        cachedIsLoading = isStalled
-                        // A stall stops the audio but not the PLAYING state; the orbit must stop
-                        // with the audio, or the next handle joins ahead of what was heard.
-                        eightDOrbit.setPlaying(internalState == InternalState.PLAYING && !isStalled)
-                        notifyListeners { onIsLoadingChanged(isStalled) }
+                override fun onAudioDeviceFallback(
+                    player: MpvPlayerHandle,
+                    failedDevice: String,
+                ) {
+                    coroutineScope.launch {
+                        if (currentPlayer !== player) return@launch
+                        if (preferredAudioDevice == failedDevice) {
+                            preferredAudioDevice = null
+                        }
+                        player.setAudioDevice(MPV_AUTO_DEVICE)
+                        readAudioOutputs()
                     }
                 }
 
@@ -2606,6 +2820,8 @@ class MpvPlayerAdapter internal constructor(
         // and its event pump thread.
         secondaryPlayer?.let { cleanupPlayerInternal(it) }
         secondaryPlayer = null
+        secondaryPlayerUrl = null
+        stopMirrorsInternal()
 
         currentPlayer?.let { cleanupPlayerInternal(it) }
         currentPlayer = null
@@ -2730,11 +2946,16 @@ class MpvPlayerAdapter internal constructor(
      * Trigger crossfade to next track
      */
     private fun triggerCrossfadeTransition(nextIndex: Int) {
-        if (nextIndex !in playlist.indices || isCrossfading) {
-            // Says which of the two blocked it — an index the playlist no longer holds, or a
-            // crossfading flag left set. Reported once per blocked index rather than on every poll:
-            // the position loop reaches here every 200 ms for as long as the track stays inside the
-            // trigger window, and a line repeating five times a second buries everything else.
+        val nextMediaItem =
+            synchronized(playlistLock) {
+                if (nextIndex !in playlist.indices || isCrossfading) {
+                    null
+                } else {
+                    if (internalShuffleModeEnabled) pinnedNextItems.add(playlist[nextIndex])
+                    playlist[nextIndex]
+                }
+            }
+        if (nextMediaItem == null) {
             if (lastBlockedCrossfadeIndex != nextIndex) {
                 lastBlockedCrossfadeIndex = nextIndex
                 Logger.w(
@@ -2747,15 +2968,11 @@ class MpvPlayerAdapter internal constructor(
         }
         lastBlockedCrossfadeIndex = -1
 
-        // Pinned now, not inside the launch: the target is already chosen, and an append that runs
-        // before the fade makes it current must not take its slot.
-        if (internalShuffleModeEnabled) pinnedNextItems.add(playlist[nextIndex])
-
+        val startSeq = loadSeq.get()
         crossfadeJob =
             coroutineScope.launch {
+                var preparedPlayer: MpvPlayerHandle? = null
                 try {
-                    setCrossfading(true)
-                    val nextMediaItem = playlist[nextIndex]
                     val nextVideoId = nextMediaItem.mediaId
 
                     Logger.d(TAG, "Starting crossfade to track $nextIndex ($nextVideoId)")
@@ -2765,78 +2982,123 @@ class MpvPlayerAdapter internal constructor(
                     val isAutoMode = crossfadeDurationMs == DataStoreManager.CROSSFADE_DURATION_AUTO
                     val plan =
                         if (isAutoMode) {
-                            val outgoingVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
+                            val outgoingVideoId =
+                                synchronized(playlistLock) { playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: "" }
                             transitionPlan(outgoingVideoId, nextVideoId)?.startingAt(currentPlayer?.time ?: 0L)
                         } else {
                             null
                         }
                     val incomingStartMs = plan?.incomingStartMs ?: 0L
 
-                    // Extract URL on IO thread (network), mpv native calls stay on service thread
-                    val cachedPrecache = precachedPlayers.remove(nextVideoId)
-                    val nextPlayer: MpvPlayerHandle? =
-                        if (cachedPrecache?.player != null) {
-                            Logger.d(TAG, "Using precached player for crossfade")
-                            cachedPrecache.player
+                    // Extract/prepare incoming handle BEFORE flipping isCrossfading = true so EOF on
+                    // the outgoing track is not ignored while waiting on the network.
+                    val rawPrecache = precachedPlayers.remove(nextVideoId)
+                    val cachedPrecache =
+                        if (rawPrecache != null &&
+                            !rawPrecache.player.isReleased &&
+                            rawPrecache.player.lastEndFileError == 0 &&
+                            rawPrecache.expiresAtMs > System.currentTimeMillis()
+                        ) {
+                            rawPrecache
                         } else {
-                            val nextSource = withContext(Dispatchers.IO) { extractPlayableUrl(nextMediaItem) }
+                            rawPrecache?.player?.let { cleanupPlayerInternal(it) }
+                            null
+                        }
+                    var preparedUrl: String? = null
+                    val nextPlayer: MpvPlayerHandle? =
+                        if (cachedPrecache != null) {
+                            Logger.d(TAG, "Using precached player for crossfade")
+                            preparedUrl = buildPlaybackUrl(cachedPrecache.source)
+                            cachedPrecache.player.also { preparedPlayer = it }
+                        } else {
+                            val nextSource =
+                                withContext(Dispatchers.IO) {
+                                    withTimeoutOrNull(10_000L) { extractPlayableUrl(nextMediaItem) }
+                                }
                             if (nextSource == null || nextSource.url.isEmpty()) {
                                 Logger.e(TAG, "Failed to extract URL for crossfade")
                                 null
                             } else {
                                 val playbackUrl = buildPlaybackUrl(nextSource)
-                                lastLoadedPlaybackUrl = playbackUrl
+                                preparedUrl = playbackUrl
                                 createMediaPlayerInternal(nextSource)?.also { newPlayer ->
+                                    preparedPlayer = newPlayer
                                     newPlayer.loadFile(playbackUrl, startPaused = true, startMs = incomingStartMs)
                                 }
                             }
                         }
-                    if (cachedPrecache != null) {
-                        lastLoadedPlaybackUrl = buildPlaybackUrl(cachedPrecache.source)
-                    }
-                    // A precached handle sits paused at 0; its cache already holds the intro.
-                    if (cachedPrecache?.player != null && incomingStartMs > 0) nextPlayer?.seekTo(incomingStartMs)
 
-                    if (nextPlayer != null) {
-                        // Setup secondary player with its OWN listener.
-                        // DO NOT call setupPlayerEventsInternal() here - that would remove
-                        // the event listener from the current player (which is still playing).
-                        secondaryPlayer = nextPlayer
-                        nextPlayer.setHandleEventListener(
-                            object : EightDSyncListener() {
-                                override fun error(player: MpvPlayerHandle) {
-                                    Logger.e(
-                                        TAG,
-                                        "Secondary player error during crossfade: ${player.lastEndFileErrorText ?: "unknown"}; " +
-                                            "mpv said: ${player.recentMpvMessages().joinToString(" | ").ifEmpty { "nothing" }}",
-                                    )
-                                    coroutineScope.launch {
-                                        crossfadeJob?.cancel()
-                                        secondaryPlayer?.release()
-                                        secondaryPlayer = null
-                                        setCrossfading(false)
-                                        seekTo(nextIndex, 0)
-                                    }
-                                }
-                            },
-                        )
-                        nextPlayer.setMute(true)
-                        nextPlayer.applyPlaybackLevels()
-                        nextPlayer.setFadeVolume(0)
-                        nextPlayer.play()
-                        delay(50)
-                        nextPlayer.setMute(false)
-                    }
-
-                    if (nextPlayer == null) {
-                        setCrossfading(false)
-                        seekTo(nextIndex, 0)
+                    val stillValid =
+                        synchronized(playlistLock) {
+                            loadSeq.get() == startSeq &&
+                                nextIndex in playlist.indices &&
+                                playlist[nextIndex].mediaId == nextVideoId
+                        }
+                    if (!isActive || !stillValid) {
+                        preparedPlayer?.let { if (it !== currentPlayer && it !== secondaryPlayer) cleanupPlayerInternal(it) }
                         return@launch
                     }
 
-                    // Capture current index BEFORE advancing localCurrentMediaItemIndex
-                    val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
-                    crossfadeFromIndex = localCurrentMediaItemIndex
+                    if (cachedPrecache != null && incomingStartMs > 0) nextPlayer?.seekTo(incomingStartMs)
+
+                    if (nextPlayer == null) {
+                        val seq = loadSeq.incrementAndGet()
+                        seekToInternal(nextIndex, 0L, seq)
+                        return@launch
+                    }
+
+                    val currentVideoId =
+                        synchronized(playlistLock) {
+                            crossfadeFromIndex = localCurrentMediaItemIndex
+                            localCurrentMediaItemIndex = nextIndex
+                            unpinCurrent()
+                            playlist.getOrNull(crossfadeFromIndex)?.mediaId ?: ""
+                        }
+                    setCrossfading(true)
+                    secondaryPlayer = nextPlayer
+                    secondaryPlayerUrl = preparedUrl
+                    lastLoadedPlaybackUrl = preparedUrl ?: lastLoadedPlaybackUrl
+                    nextPlayer.setHandleEventListener(
+                        object : EightDSyncListener() {
+                            override fun error(player: MpvPlayerHandle) {
+                                Logger.e(
+                                    TAG,
+                                    "Secondary player error during crossfade: ${player.lastEndFileErrorText ?: "unknown"}; " +
+                                        "mpv said: ${player.recentMpvMessages().joinToString(" | ").ifEmpty { "nothing" }}",
+                                )
+                                coroutineScope.launch {
+                                    if (secondaryPlayer !== player) return@launch
+                                    crossfadeJob?.cancel()
+                                    secondaryPlayer?.release()
+                                    secondaryPlayer = null
+                                    secondaryPlayerUrl = null
+                                    setCrossfading(false)
+                                    val seq = loadSeq.incrementAndGet()
+                                    seekToInternal(nextIndex, 0L, seq)
+                                }
+                            }
+
+                            override fun finished(player: MpvPlayerHandle) {
+                                coroutineScope.launch {
+                                    if (secondaryPlayer !== player) return@launch
+                                    Logger.w(TAG, "Secondary player hit EOF prematurely during crossfade")
+                                    crossfadeJob?.cancel()
+                                    secondaryPlayer?.release()
+                                    secondaryPlayer = null
+                                    secondaryPlayerUrl = null
+                                    setCrossfading(false)
+                                    val seq = loadSeq.incrementAndGet()
+                                    seekToInternal(nextIndex, 0L, seq)
+                                }
+                            }
+                        },
+                    )
+                    nextPlayer.setMute(true)
+                    nextPlayer.applyPlaybackLevels()
+                    nextPlayer.setFadeVolume(0)
+                    nextPlayer.play()
+                    delay(50)
+                    nextPlayer.setMute(false)
 
                     // AutoMix: load metadata and calculate parameters
                     if (isAutoMode || djCrossfadeEnabled) {
@@ -2848,11 +3110,9 @@ class MpvPlayerAdapter internal constructor(
                     // old null-guard kept the OUTGOING player's frames on screen when the incoming
                     // track has no video, leaving a dead surface from a soon-released player on
                     // screen (the "black video until next/prev" bug).
-                    localCurrentMediaItemIndex = nextIndex
-                    unpinCurrent()
                     _currentVideoFrames.value = nextPlayer.videoFrames
-                    notifyListeners {
-                        onMediaItemTransition(
+                    listeners.forEach {
+                        it.onMediaItemTransition(
                             nextMediaItem,
                             PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO,
                         )
@@ -2906,10 +3166,16 @@ class MpvPlayerAdapter internal constructor(
                         keyPitchRatio,
                     )
                 } catch (e: Exception) {
+                    preparedPlayer?.let { p ->
+                        if (p !== currentPlayer && p !== secondaryPlayer) cleanupPlayerInternal(p)
+                    }
                     if (e !is CancellationException) {
                         Logger.e(TAG, "Crossfade error: ${e.message}", e)
                         setCrossfading(false)
-                        seekTo(nextIndex, 0)
+                        val seq = loadSeq.incrementAndGet()
+                        seekToInternal(nextIndex, 0L, seq)
+                    } else {
+                        throw e
                     }
                 }
             }
@@ -2996,10 +3262,12 @@ class MpvPlayerAdapter internal constructor(
         }
 
         // Promote the incoming track (A+1).
+        val committedUrl = secondaryPlayerUrl
         currentPlayer = incoming
         currentPlayerIsVideo = incoming.videoFrames != null
         _currentVideoFrames.value = incoming.videoFrames
         secondaryPlayer = null
+        secondaryPlayerUrl = null
 
         // Until now it only carried the minimal crossfade error listener (see
         // triggerCrossfadeTransition); give it the full one now that it is the current player.
@@ -3009,6 +3277,9 @@ class MpvPlayerAdapter internal constructor(
         // volume is untouched by the crossfade and already holds whatever the user set.
         incoming.applyPlaybackLevels()
         incoming.setFadeVolume(100)
+        if (!committedUrl.isNullOrBlank() && secondaryOutputIds.isNotEmpty()) {
+            reloadMirrorsInternal(committedUrl, incoming.time.coerceAtLeast(0L), internalPlayWhenReady)
+        }
 
         crossfadeFromIndex = -1
         setCrossfading(false)
@@ -3191,10 +3462,12 @@ class MpvPlayerAdapter internal constructor(
         }
 
         // Promote secondary to current
+        val committedUrl = secondaryPlayerUrl
         currentPlayer = nextPlayer
         currentPlayerIsVideo = nextPlayer.videoFrames != null
         _currentVideoFrames.value = nextPlayer.videoFrames
         secondaryPlayer = null
+        secondaryPlayerUrl = null
 
         // Now set up the full event listener on the new current player
         // (replaces the minimal crossfade error listener)
@@ -3206,6 +3479,11 @@ class MpvPlayerAdapter internal constructor(
         currentPlayer?.applyPlaybackLevels()
         currentPlayer?.setFadeVolume(100)
         currentPlayer?.endCrossfadeAudio()
+        if (!committedUrl.isNullOrBlank() && secondaryOutputIds.isNotEmpty()) {
+            coroutineScope.launch {
+                reloadMirrorsInternal(committedUrl, nextPlayer.time.coerceAtLeast(0L), internalPlayWhenReady)
+            }
+        }
 
         // Reset state
         setCrossfading(false)
@@ -3906,8 +4184,12 @@ class MpvPlayerAdapter internal constructor(
                         stale
                     }
 
-                    // Do not run 12 YouTube extractions on paused startup queue restore or while Song #0 is buffering.
+                    // Do not run YouTube extractions on paused startup queue restore, while cooling down,
+                    // or while Song #0 is buffering.
                     if (!internalPlayWhenReady) {
+                        return@launch
+                    }
+                    if (System.currentTimeMillis() < precacheCooldownUntilMs) {
                         return@launch
                     }
                     var waitMs = 0L
@@ -3922,6 +4204,7 @@ class MpvPlayerAdapter internal constructor(
 
                     for (mediaItem in targets) {
                         if (!isActive) break
+                        if (System.currentTimeMillis() < precacheCooldownUntilMs) break
 
                         // Checked here, not when the targets were picked: one track can be both targets
                         // (a radio repeats songs), and a second insert would overwrite the first player
@@ -3935,10 +4218,8 @@ class MpvPlayerAdapter internal constructor(
                         val source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem) }
 
                         if (source != null && source.url.isNotEmpty()) {
+                            precacheConsecutiveFailures = 0
                             try {
-                                // mpv has no separate "parse without playing" call like vlcj's
-                                // media().prepare(); loading held at pause=yes is the equivalent,
-                                // and additionally warms the demuxer cache.
                                 val player = createMediaPlayerInternal(source)
                                 if (player == null) {
                                     Logger.w(TAG, "Precaching skipped for ${mediaItem.mediaId}: could not create mpv player")
@@ -3952,10 +4233,19 @@ class MpvPlayerAdapter internal constructor(
                             } catch (e: Exception) {
                                 Logger.e(TAG, "Precaching error for ${mediaItem.mediaId}: ${e.message}")
                             }
+                        } else {
+                            precacheConsecutiveFailures++
+                            if (precacheConsecutiveFailures >= 2) {
+                                precacheCooldownUntilMs = System.currentTimeMillis() + 3L * 60L * 1000L
+                                Logger.w(TAG, "Precache circuit-breaker tripped after $precacheConsecutiveFailures failures; pausing 3 min")
+                                break
+                            }
                         }
 
                         delay(100)
                     }
+
+                    if (System.currentTimeMillis() < precacheCooldownUntilMs) return@launch
 
                     // Warm the stream address of the songs just beyond the precached ones. No player
                     // is built: resolving the address stores it in the stream cache, so a song that
@@ -3972,17 +4262,37 @@ class MpvPlayerAdapter internal constructor(
                             }
                             list
                         }
+                    val nowMs = System.currentTimeMillis()
                     for (mediaItem in warmTargets) {
                         if (!isActive) break
                         if (LiveStreamRegistry.isLive(mediaItem.mediaId)) continue
-                        val firstTime =
+                        val alreadyWarmed =
                             synchronized(warmedStreamIds) {
-                                val added = warmedStreamIds.add(mediaItem.mediaId)
-                                if (warmedStreamIds.size > 200) warmedStreamIds.remove(warmedStreamIds.first())
-                                added
+                                val exp = warmedStreamIds[mediaItem.mediaId]
+                                if (exp != null && exp > nowMs) true else {
+                                    if (exp != null) warmedStreamIds.remove(mediaItem.mediaId)
+                                    false
+                                }
                             }
-                        if (!firstTime) continue
-                        withContext(Dispatchers.IO) { runCatching { extractPlayableUrl(mediaItem) } }
+                        if (alreadyWarmed) continue
+                        val warmed = withContext(Dispatchers.IO) { runCatching { extractPlayableUrl(mediaItem) }.getOrNull() }
+                        if (warmed != null && warmed.url.isNotEmpty()) {
+                            precacheConsecutiveFailures = 0
+                            synchronized(warmedStreamIds) {
+                                warmedStreamIds[mediaItem.mediaId] = System.currentTimeMillis() + PRECACHE_MAX_AGE_MS
+                                while (warmedStreamIds.size > 200) {
+                                    val first = warmedStreamIds.entries.firstOrNull()?.key ?: break
+                                    warmedStreamIds.remove(first)
+                                }
+                            }
+                        } else {
+                            precacheConsecutiveFailures++
+                            if (precacheConsecutiveFailures >= 2) {
+                                precacheCooldownUntilMs = System.currentTimeMillis() + 3L * 60L * 1000L
+                                Logger.w(TAG, "Warm-ahead circuit-breaker tripped; pausing 3 min")
+                                break
+                            }
+                        }
                         delay(250)
                     }
                 } catch (e: Exception) {
@@ -4244,51 +4554,35 @@ class MpvPlayerAdapter internal constructor(
             val videoUrl = format.videoUrl
             val formatFresh = !format.expiredTime.isBefore(now().plusSeconds(120))
             val audioItagMatches = format.matchesAudioItag(targetAudioItag)
-
-            if (shouldFindVideo && !videoUrl.isNullOrEmpty()) {
-                val is403Video = if (formatFresh) false else streamRepository.is403Url(videoUrl).firstOrNull() != false
-                if (!is403Video) {
-                    // Return video URL with audio as a second EDL stream for merging
-                    val audioSlave =
-                        if (audioItagMatches && !audioUrl.isNullOrEmpty()) {
-                            val is403Audio = if (formatFresh) false else streamRepository.is403Url(audioUrl).firstOrNull() != false
-                            if (!is403Audio) {
-                                audioUrl
-                            } else {
-                                streamRepository
-                                    .getStream(
-                                        dataStoreManager,
-                                        videoId,
-                                        isDownloading = false,
-                                        isVideo = false,
-                                    ).lastOrNull()
-                            }
-                        } else {
-                            streamRepository
-                                .getStream(
-                                    dataStoreManager,
-                                    videoId,
-                                    isDownloading = false,
-                                    isVideo = false,
-                                ).lastOrNull()
-                        }
-
-                    Logger.w("Stream", "Video from format (with audio stream: ${audioSlave != null})")
-                    return PlayableSource(
-                        isVideo = true,
-                        url = videoUrl,
-                        audioSlaveUrl = audioSlave,
-                    )
-                }
-            } else if (!shouldFindVideo && audioItagMatches && !audioUrl.isNullOrEmpty()) {
-                val is403Url = if (formatFresh) false else streamRepository.is403Url(audioUrl).firstOrNull() != false
-                if (!is403Url) {
-                    Logger.w("Stream", "Audio from format")
-                    if (!LiveStreamRegistry.isLive(videoId)) {
-                        rollingAudioCache?.cacheUrlInBackground(videoId, audioUrl)
+            // Skip probing arbitrarily old expired Room rows — treat them as expired immediately.
+            if (!formatFresh) {
+                Logger.d(TAG, "Skipping expired Room format for $videoId (expired=${format.expiredTime})")
+            } else if (shouldFindVideo && !videoUrl.isNullOrEmpty()) {
+                val audioSlave =
+                    if (audioItagMatches && !audioUrl.isNullOrEmpty()) {
+                        audioUrl
+                    } else {
+                        streamRepository
+                            .getStream(
+                                dataStoreManager,
+                                videoId,
+                                isDownloading = false,
+                                isVideo = false,
+                            ).lastOrNull()
                     }
-                    return PlayableSource(isVideo = false, url = audioUrl)
+                Logger.w("Stream", "Video from fresh format (with audio stream: ${audioSlave != null})")
+                return PlayableSource(
+                    isVideo = true,
+                    url = videoUrl,
+                    audioSlaveUrl = audioSlave,
+                    fromCachedFormat = true,
+                )
+            } else if (!shouldFindVideo && audioItagMatches && !audioUrl.isNullOrEmpty()) {
+                Logger.w("Stream", "Audio from fresh format")
+                if (!LiveStreamRegistry.isLive(videoId)) {
+                    rollingAudioCache?.cacheUrlInBackground(videoId, audioUrl)
                 }
+                return PlayableSource(isVideo = false, url = audioUrl, fromCachedFormat = true)
             }
         }
 
@@ -4379,6 +4673,7 @@ class MpvPlayerAdapter internal constructor(
             }
 }
 
+private const val PRECACHE_MAX_AGE_MS = 10L * 60L * 1000L
 private const val MPV_AUTO_DEVICE = "auto"
 
 /**

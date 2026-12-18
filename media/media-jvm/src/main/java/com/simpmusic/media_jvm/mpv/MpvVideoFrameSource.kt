@@ -265,7 +265,9 @@ class MpvVideoFrameSource {
         val thread = renderThread
         renderThread = null
         try {
-            thread?.join(1000)
+            // Join without a timeout so mpv_render_context_free() cannot race a running
+            // mpv_render_context_render() call on Mpv-Render-Thread.
+            thread?.join()
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }

@@ -59,13 +59,21 @@ actual fun getCookies(url: String, packageName: String): CookieItem {
                     null,
                 ).run {
                     while (moveToNext()) {
-                        val expiry = getLong(getColumnIndexOrThrow(CookieItem.EXPIRY))
+                        val rawExpiry = getLong(getColumnIndexOrThrow(CookieItem.EXPIRY))
+                        // Chrome WebView stores 17-digit WebKit microseconds (since 1601-01-01); convert to Unix seconds.
+                        val expiry =
+                            if (rawExpiry > 100_000_000_000_000L) {
+                                (rawExpiry / 1_000_000L - 11_644_473_600L).coerceAtLeast(0L)
+                            } else {
+                                rawExpiry
+                            }
                         val name = getString(getColumnIndexOrThrow(CookieItem.NAME))
                         val value = getString(getColumnIndexOrThrow(CookieItem.VALUE))
                         val path = getString(getColumnIndexOrThrow(CookieItem.PATH))
                         val secure = getLong(getColumnIndexOrThrow(CookieItem.SECURE)) == 1L
                         val hostKey = getString(getColumnIndexOrThrow(CookieItem.HOST))
 
+                        if (hostKey.isEmpty()) continue
                         val host = if (hostKey[0] != '.') ".$hostKey" else hostKey
                         cookieList.add(
                             CookieItem.Content(

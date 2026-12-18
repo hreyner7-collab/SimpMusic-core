@@ -260,18 +260,6 @@ class YouTube {
         }
     }
 
-    private val listPipedInstances =
-        listOf(
-            "https://pipedapi.nosebs.ru",
-            "https://pipedapi.kavin.rocks",
-            "https://pipedapi.tokhmi.xyz",
-            "https://pipedapi.syncpundit.io",
-            "https://pipedapi.leptons.xyz",
-            "https://pipedapi.r4fo.com",
-            "https://yapi.vyper.me",
-            "https://pipedapi-libre.kavin.rocks",
-        )
-
     /**
      * Search for a song, album, artist, playlist, etc.
      * @param query the search query
@@ -1430,6 +1418,11 @@ class YouTube {
     @kotlin.concurrent.Volatile
     private var cachedAnonVisitorAtMs: Long = 0L
 
+    private val anonVisitorMutex = Mutex()
+    private val pipedMirrorFailures = mutableMapOf<String, Int>()
+    private val pipedMirrorCooldownUntilMs = mutableMapOf<String, Long>()
+    private val pipedMirrorLock = Mutex()
+
     fun invalidateExtractor() {
         cachedAnonVisitorData = null
         cachedAnonVisitorAtMs = 0L
@@ -1437,17 +1430,58 @@ class YouTube {
     }
 
     @OptIn(ExperimentalTime::class)
-    private suspend fun getCachedAnonymousVisitorData(): String? {
+    private suspend fun getCachedAnonymousVisitorData(forceRefresh: Boolean = false): String? {
         val nowMs = Clock.System.now().toEpochMilliseconds()
-        val existing = cachedAnonVisitorData
-        if (!existing.isNullOrBlank() && nowMs - cachedAnonVisitorAtMs < 30 * 60 * 1000L) {
-            return existing
+        if (!forceRefresh) {
+            val existing = cachedAnonVisitorData
+            if (!existing.isNullOrBlank() && nowMs - cachedAnonVisitorAtMs < 30 * 60 * 1000L) {
+                return existing
+            }
         }
-        return visitorData()?.also { fresh ->
-            cachedAnonVisitorData = fresh
-            cachedAnonVisitorAtMs = nowMs
+        return anonVisitorMutex.withLock {
+            val nowInside = Clock.System.now().toEpochMilliseconds()
+            if (!forceRefresh) {
+                val existing = cachedAnonVisitorData
+                if (!existing.isNullOrBlank() && nowInside - cachedAnonVisitorAtMs < 30 * 60 * 1000L) {
+                    return@withLock existing
+                }
+            }
+            visitorData()?.takeIf { it.isNotBlank() }?.also { fresh ->
+                cachedAnonVisitorData = fresh
+                cachedAnonVisitorAtMs = nowInside
+            }
         }
     }
+
+    private fun invalidateAnonymousVisitorData(failedVisitor: String?) {
+        if (failedVisitor != null && cachedAnonVisitorData == failedVisitor) {
+            cachedAnonVisitorData = null
+            cachedAnonVisitorAtMs = 0L
+        }
+    }
+
+    @OptIn(ExperimentalTime::class)
+    private suspend fun isPipedMirrorCoolingDown(baseUrl: String): Boolean =
+        pipedMirrorLock.withLock {
+            val nowMs = Clock.System.now().toEpochMilliseconds()
+            (pipedMirrorCooldownUntilMs[baseUrl] ?: 0L) > nowMs
+        }
+
+    @OptIn(ExperimentalTime::class)
+    private suspend fun recordPipedMirrorOutcome(baseUrl: String, succeeded: Boolean) =
+        pipedMirrorLock.withLock {
+            if (succeeded) {
+                pipedMirrorFailures.remove(baseUrl)
+                pipedMirrorCooldownUntilMs.remove(baseUrl)
+            } else {
+                val count = (pipedMirrorFailures[baseUrl] ?: 0) + 1
+                pipedMirrorFailures[baseUrl] = count
+                if (count >= 3) {
+                    pipedMirrorCooldownUntilMs[baseUrl] = Clock.System.now().toEpochMilliseconds() + 5 * 60 * 1000L
+                    pipedMirrorFailures[baseUrl] = 0
+                }
+            }
+        }
 
     private data class RacedStreamResult(
         val sourceLabel: String,
@@ -1460,20 +1494,25 @@ class YouTube {
         label: String,
         videoId: String,
         anonVisitorData: String?,
+        failureReasons: MutableList<String>? = null,
     ): RacedStreamResult? =
-        runCatching {
+        try {
             val response = ytMusic.anonymousClientPlayer(client, videoId, anonVisitorData).body<JsonObject>()
-            val status =
-                response["playabilityStatus"]
-                    ?.jsonObject
-                    ?.get("status")
-                    ?.jsonPrimitive
-                    ?.contentOrNull
+            val statusObj = response["playabilityStatus"]?.jsonObject
+            val status = statusObj?.get("status")?.jsonPrimitive?.contentOrNull
             if (status != "OK") {
+                val reason = statusObj?.get("reason")?.jsonPrimitive?.contentOrNull
+                if (status == "LOGIN_REQUIRED") {
+                    invalidateAnonymousVisitorData(anonVisitorData)
+                }
+                failureReasons?.add("$label=$status${reason?.let { "($it)" }.orEmpty()}")
                 Logger.d(TAG, "$label for $videoId answered $status")
-                return@runCatching null
+                return null
             }
-            val streamingDataObj = response["streamingData"]?.jsonObject ?: return@runCatching null
+            val streamingDataObj = response["streamingData"]?.jsonObject ?: run {
+                failureReasons?.add("$label=NO_STREAMING_DATA")
+                return null
+            }
             val pairs = mutableListOf<Pair<Int, String>>()
             for (arrKey in listOf("adaptiveFormats", "formats")) {
                 val arr = streamingDataObj[arrKey] as? kotlinx.serialization.json.JsonArray ?: continue
@@ -1489,10 +1528,14 @@ class YouTube {
             val audioCandidate =
                 pairs.firstOrNull { it.first in ITAG.AUDIO }?.second
                     ?: pairs.firstOrNull { it.first in ITAG.VIDEO }?.second
-                    ?: return@runCatching null
-            if (!ytMusic.test403Error(audioCandidate)) {
+                    ?: run {
+                        failureReasons?.add("$label=NO_DIRECT_URLS")
+                        return null
+                    }
+            if (!ytMusic.test403Error(audioCandidate, client.userAgent)) {
+                failureReasons?.add("$label=PROBE_FAIL")
                 Logger.d(TAG, "$label stream probe returned non-2xx for $videoId")
-                return@runCatching null
+                return null
             }
             val vdObj = response["videoDetails"]?.jsonObject
             val details =
@@ -1513,14 +1556,24 @@ class YouTube {
                     )
                 }
             RacedStreamResult(sourceLabel = "FastRace · $label", streams = pairs.toList(), videoDetails = details)
-        }.getOrNull()
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (e: Throwable) {
+            failureReasons?.add("$label=ERR(${e.message ?: e::class.simpleName})")
+            null
+        }
 
     private suspend fun pipedMirrorStreams(
         baseUrl: String,
         label: String,
         videoId: String,
-    ): RacedStreamResult? =
-        runCatching {
+        failureReasons: MutableList<String>? = null,
+    ): RacedStreamResult? {
+        if (isPipedMirrorCoolingDown(baseUrl)) {
+            failureReasons?.add("$label=COOLDOWN")
+            return null
+        }
+        return try {
             val response = ytMusic.pipedStreams(videoId, baseUrl).body<JsonObject>()
             val pairs = mutableListOf<Pair<Int, String>>()
             for (arrKey in listOf("audioStreams", "videoStreams")) {
@@ -1547,10 +1600,17 @@ class YouTube {
             val audioCandidate =
                 pairs.firstOrNull { it.first in ITAG.AUDIO }?.second
                     ?: pairs.firstOrNull { it.first in ITAG.VIDEO }?.second
-                    ?: return@runCatching null
+                    ?: run {
+                        recordPipedMirrorOutcome(baseUrl, succeeded = false)
+                        failureReasons?.add("$label=NO_STREAMS")
+                        return null
+                    }
             if (!ytMusic.test403Error(audioCandidate)) {
-                return@runCatching null
+                recordPipedMirrorOutcome(baseUrl, succeeded = false)
+                failureReasons?.add("$label=PROBE_FAIL")
+                return null
             }
+            recordPipedMirrorOutcome(baseUrl, succeeded = true)
             val durationSec = response["duration"]?.jsonPrimitive?.contentOrNull ?: "0"
             val details =
                 PlayerResponse.VideoDetails(
@@ -1568,51 +1628,65 @@ class YouTube {
                     description = null,
                 )
             RacedStreamResult(sourceLabel = "FastRace · $label", streams = pairs.toList(), videoDetails = details)
-        }.getOrNull()
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (e: Throwable) {
+            recordPipedMirrorOutcome(baseUrl, succeeded = false)
+            failureReasons?.add("$label=ERR(${e.message ?: e::class.simpleName})")
+            null
+        }
+    }
 
-    private suspend fun raceFastestYouTubeStreams(videoId: String): RacedStreamResult? {
-        val immediateAnonVisitor = cachedAnonVisitorData
+    private suspend fun raceFastestYouTubeStreams(
+        videoId: String,
+        noLogIn: Boolean = false,
+    ): RacedStreamResult? {
+        val failureReasons = java.util.Collections.synchronizedList(mutableListOf<String>())
+        // Always obtain a fresh visitorData before hitting VISIONOS/IOS: cold-start calls without it
+        // are reliably rejected with LOGIN_REQUIRED ("Sign in to confirm you're not a bot").
+        val anonVisitor =
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(3_500L) { getCachedAnonymousVisitorData() }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                null
+            }
         val winner =
             raceFirstNonNull(
                 listOf(
                     {
-                        innerTubeClientStreams(YouTubeClient.VISIONOS, "VISIONOS", videoId, immediateAnonVisitor)
+                        innerTubeClientStreams(YouTubeClient.VISIONOS, "VISIONOS", videoId, anonVisitor, failureReasons)
                     },
                     {
-                        val visitor =
-                            immediateAnonVisitor
-                                ?: runCatching { kotlinx.coroutines.withTimeoutOrNull(1800L) { getCachedAnonymousVisitorData() } }.getOrNull()
-                        innerTubeClientStreams(YouTubeClient.VISIONOS, "VISIONOS-VD", videoId, visitor)
+                        innerTubeClientStreams(YouTubeClient.IOS, "IOS", videoId, anonVisitor, failureReasons)
                     },
                     {
                         val pipeStreams =
                             kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                runCatching { ytMusic.getNewPipePlayer(videoId) }.getOrNull()
+                                runCatching { ytMusic.getNewPipePlayer(videoId, noLogIn = noLogIn) }.getOrNull()
                             }
                         if (!pipeStreams.isNullOrEmpty()) {
                             val src = getExtractSource(videoId) ?: "PipePipe"
                             RacedStreamResult(sourceLabel = src, streams = pipeStreams, videoDetails = null)
                         } else {
+                            failureReasons.add("PipePipe=EMPTY")
                             null
                         }
                     },
                     {
-                        val visitor =
-                            immediateAnonVisitor
-                                ?: runCatching { kotlinx.coroutines.withTimeoutOrNull(1800L) { getCachedAnonymousVisitorData() } }.getOrNull()
-                        innerTubeClientStreams(YouTubeClient.ANDROID, "ANDROID", videoId, visitor)
+                        pipedMirrorStreams("https://pipedapi.kavin.rocks", "Piped", videoId, failureReasons)
                     },
                     {
-                        pipedMirrorStreams("https://pipedapi.kavin.rocks", "Piped", videoId)
-                    },
-                    {
-                        pipedMirrorStreams("https://api.piped.private.coffee", "Piped-Mirror", videoId)
+                        pipedMirrorStreams("https://api.piped.private.coffee", "Piped-Mirror", videoId, failureReasons)
                     },
                 ),
             )
         if (winner != null) {
             com.maxrave.kotlinytmusicscraper.extractor.ExtractSource.record(videoId, winner.sourceLabel)
             Logger.i(TAG, "Stream race winner for $videoId: ${winner.sourceLabel} (${winner.streams.size} streams)")
+        } else {
+            Logger.w(TAG, "All stream racers failed for $videoId: ${failureReasons.joinToString("; ")}")
         }
         return winner
     }
@@ -1700,7 +1774,7 @@ class YouTube {
                 coroutineScope {
                     val racedDeferred =
                         async(Dispatchers.Default) {
-                            runCatching { raceFastestYouTubeStreams(videoId) }.getOrNull()
+                            runCatching { raceFastestYouTubeStreams(videoId, noLogIn = noLogIn) }.getOrNull()
                         }
                     val webRemixDeferred =
                         async(Dispatchers.Default) {
@@ -1722,6 +1796,7 @@ class YouTube {
                                                             .date
                                                     epoch.daysUntil(today)
                                                 },
+                                            setLogin = !noLogIn,
                                         ).body<PlayerResponse>()
                                         .let {
                                             val fexp =
@@ -1785,7 +1860,7 @@ class YouTube {
                     val webWaitMs =
                         when {
                             raced == null || raced.videoDetails == null -> 1800L
-                            !cookie.isNullOrBlank() -> 900L
+                            !noLogIn && !cookie.isNullOrBlank() -> 900L
                             else -> 120L
                         }
                     val webRemixRes =
@@ -1803,7 +1878,7 @@ class YouTube {
                                     playbackTracking = null,
                                     captions = null,
                                 )
-                        liveBase to null
+                        Pair<PlayerResponse, List<Pair<Int, String>>?>(liveBase, null)
                     } else {
                         val baseRes =
                             webRemixRes
@@ -1822,7 +1897,9 @@ class YouTube {
                             } else {
                                 baseRes
                             }
-                        hydratedRes to raced?.streams
+                        // Pass emptyList() (not null) when the race already ran and failed so
+                        // newPipePlayer() does not re-run the entire race a second time.
+                        hydratedRes to (raced?.streams ?: emptyList())
                     }
                 }
 

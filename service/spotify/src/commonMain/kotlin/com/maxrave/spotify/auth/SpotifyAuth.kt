@@ -8,6 +8,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlin.concurrent.Volatile
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Clock
 
 /**
@@ -17,6 +19,12 @@ class SpotifyAuth(
     private val spotifyClient: SpotifyClient,
 ) {
     var totpSecret: Pair<Int, List<Int>>? = null
+
+    @Volatile
+    private var invalidSpdc: String? = null
+
+    @Volatile
+    private var invalidSpdcUntilMs: Long = 0L
 
     suspend fun getTotpSecret(): Result<Boolean> =
         runCatching {
@@ -30,6 +38,8 @@ class SpotifyAuth(
                 )
                 return@runCatching true
             } else false
+        }.onFailure {
+            if (it is CancellationException) throw it
         }
 
     /**
@@ -39,11 +49,20 @@ class SpotifyAuth(
     suspend fun refreshToken(spDc: String): Result<PersonalTokenResponse> =
         runCatching {
             val cleanSpdc = spDc.substringAfter("sp_dc=", spDc).substringBefore(";").trim()
+            val nowMs = Clock.System.now().toEpochMilliseconds()
+            if (cleanSpdc.isNotEmpty() && invalidSpdc == cleanSpdc && nowMs < invalidSpdcUntilMs) {
+                return@runCatching PersonalTokenResponse(
+                    accessToken = "",
+                    accessTokenExpirationTimestampMs = 0L,
+                    isAnonymous = true,
+                )
+            }
             if (totpSecret == null) {
                 // Fetch the latest TOTP secret if not already fetched
                 getTotpSecret().onSuccess {
                     println("Fetched TOTP secret successfully: $totpSecret")
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     println("Failed to fetch TOTP secret: ${it.message}")
                 }
             }
@@ -83,6 +102,8 @@ class SpotifyAuth(
                         Logger.w("Auth", "Spotify /api/token ($reason/$productType) returned HTTP ${response.status.value}")
                         null
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Logger.w("Auth", "Spotify /api/token ($reason/$productType) failed: ${e.message}")
                     null
@@ -103,12 +124,27 @@ class SpotifyAuth(
             }
 
             if (tokenData.isAnonymous) {
+                if (cleanSpdc.isNotEmpty()) {
+                    invalidSpdc = cleanSpdc
+                    invalidSpdcUntilMs = Clock.System.now().toEpochMilliseconds() + INVALID_SPDC_COOLDOWN_MS
+                }
                 // An expired or revoked sp_dc is still answered, with a guest token that lyrics refuse.
                 Logger.e("Auth", "Spotify: sp_dc is no longer valid (anonymous token) — the user must log in to Spotify again")
             } else {
+                if (invalidSpdc == cleanSpdc) {
+                    invalidSpdc = null
+                    invalidSpdcUntilMs = 0L
+                }
                 val minutesLeft = (tokenData.accessTokenExpirationTimestampMs - Clock.System.now().toEpochMilliseconds()) / 60_000
                 Logger.i("Auth", "Spotify: token refreshed, valid for $minutesLeft min")
             }
             tokenData
-        }.onFailure { Logger.e("Auth", "Spotify: token refresh failed: ${it.message}") }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            Logger.e("Auth", "Spotify: token refresh failed: ${it.message}")
+        }
+
+    private companion object {
+        const val INVALID_SPDC_COOLDOWN_MS = 30L * 60_000L
+    }
 }

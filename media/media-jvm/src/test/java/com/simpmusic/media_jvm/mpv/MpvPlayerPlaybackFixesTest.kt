@@ -1,0 +1,296 @@
+package com.simpmusic.media_jvm.mpv
+
+import com.maxrave.domain.data.player.AudioEffects
+import com.maxrave.domain.data.player.EightDOrbit
+import com.maxrave.domain.data.player.GenericMediaItem
+import com.maxrave.domain.data.player.GenericMediaMetadata
+import com.maxrave.domain.data.player.KaraokeEffect
+import com.maxrave.domain.data.player.PlayerError
+import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.mediaservice.player.MediaPlayerListener
+import com.maxrave.domain.repository.StreamRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.lang.reflect.ParameterizedType
+import java.lang.reflect.Proxy
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+class MpvPlayerPlaybackFixesTest {
+    private class FakeHandle : MpvPlayerHandle {
+        var listener: MpvPlayerHandleEventListener? = null
+        val loadedCalls = CopyOnWriteArrayList<Triple<String, Boolean, Long>>()
+        val audioDevicesSet = CopyOnWriteArrayList<String>()
+        var availableDevicesJson = "[]"
+        override val videoFrames: MpvVideoFrameSource? = null
+        override var isReleased: Boolean = false
+        override var time: Long = 0L
+        override var length: Long = 180_000L
+
+        override fun setHandleEventListener(listener: MpvPlayerHandleEventListener?) {
+            this.listener = listener
+        }
+
+        override fun loadFile(
+            url: String,
+            startPaused: Boolean,
+            startMs: Long,
+        ) {
+            loadedCalls += Triple(url, startPaused, startMs)
+            time = startMs
+        }
+
+        override fun play() {}
+
+        override fun pause() {}
+
+        override fun stop() {}
+
+        override fun seekTo(timeMs: Long) {
+            time = timeMs
+        }
+
+        override fun setMasterVolume(volume: Int) {}
+
+        override fun setFadeVolume(volume: Int) {}
+
+        override fun setSleepFadeVolume(volume: Int) {}
+
+        override fun setVolumeLevels(
+            master: Int,
+            sleep: Int,
+        ) {}
+
+        override fun setMute(mute: Boolean) {}
+
+        override fun setRate(rate: Float) {}
+
+        override fun setVideoSuspended(suspended: Boolean) {}
+
+        override fun setAudioDevice(name: String) {
+            audioDevicesSet += name
+        }
+
+        override fun audioDeviceListJson(): String? = availableDevicesJson
+
+        override fun audioDevice(): String? = audioDevicesSet.lastOrNull() ?: "auto"
+
+        override fun currentAudioOutputDriver(): String? = "wasapi"
+
+        override fun installCrossfadeChain(
+            sweep: MpvCrossfadeFilter?,
+            sweepStartHz: Float,
+            pitchShift: Boolean,
+        ): MpvPlayer.CrossfadeChain = MpvPlayer.CrossfadeChain.NONE
+
+        override fun setCrossfadeCutoffHz(
+            sweep: MpvCrossfadeFilter,
+            hz: Float,
+        ) {}
+
+        override fun setPitchScale(scale: Float) {}
+
+        override fun setEqualizer(
+            bandsDb: List<Float>,
+            preampDb: Float,
+        ): Boolean = true
+
+        override fun setAudioEffects(
+            effects: AudioEffects,
+            reverbIrPath: String?,
+        ): Boolean = true
+
+        override fun setReverbMix(mix: Float): Boolean = true
+
+        override fun setKaraokeEffect(effect: KaraokeEffect): Boolean = true
+
+        override fun setEightD(
+            orbit: EightDOrbit?,
+            fadeOutEffect: com.maxrave.domain.data.player.EightDEffect?,
+            fadeIn: Boolean,
+        ): Boolean = true
+
+        override fun syncEightD(): Boolean = true
+
+        override fun setLooping(loop: Boolean) {}
+
+        override fun clearAudioFilters() {}
+
+        override fun release() {
+            isReleased = true
+        }
+    }
+
+    private fun fakeDataStore(): DataStoreManager =
+        Proxy.newProxyInstance(
+            DataStoreManager::class.java.classLoader,
+            arrayOf(DataStoreManager::class.java),
+        ) { _, method, _ ->
+            if (method.returnType == Flow::class.java) {
+                val arg = (method.genericReturnType as? ParameterizedType)?.actualTypeArguments?.firstOrNull()
+                val value: Any? =
+                    when {
+                        method.name == "getWatchVideoInsteadOfPlayingAudio" -> DataStoreManager.FALSE
+                        method.name == "getQuality" -> "HIGH"
+                        arg == Boolean::class.javaObjectType || arg == Boolean::class.java -> false
+                        arg == Int::class.javaObjectType || arg == Int::class.java -> 0
+                        arg == Long::class.javaObjectType || arg == Long::class.java -> 0L
+                        arg == Float::class.javaObjectType || arg == Float::class.java -> 1f
+                        arg == String::class.java -> ""
+                        else -> null
+                    }
+                flowOf(value)
+            } else {
+                when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    Float::class.javaPrimitiveType -> 0f
+                    Unit::class.java -> Unit
+                    else -> null
+                }
+            }
+        } as DataStoreManager
+
+    private fun fakeStreamRepo(resolve: (String) -> String?): StreamRepository =
+        Proxy.newProxyInstance(
+            StreamRepository::class.java.classLoader,
+            arrayOf(StreamRepository::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getNewFormat" -> flowOf(null)
+                "getStream" -> {
+                    val videoId = args?.getOrNull(1) as? String ?: ""
+                    flowOf(resolve(videoId))
+                }
+                "invalidateFormat" -> Unit
+                "is403Url" -> flowOf(false)
+                else -> if (method.returnType == Flow::class.java) flowOf(null) else Unit
+            }
+        } as StreamRepository
+
+    private fun track(id: String) =
+        GenericMediaItem(
+            mediaId = id,
+            uri = "https://music.youtube.com/watch?v=$id",
+            metadata = GenericMediaMetadata(title = "Track $id", artist = "Artist"),
+        )
+
+    @Test
+    fun buildMpvCreateOptionsPreservesGoldenBaselineAndReconnectFlags() {
+        val vod = buildMpvCreateOptions(mirrorMode = false, liveStream = false, networkCacheSeconds = 4)
+        assertEquals("0.50", vod["audio-buffer"])
+        assertEquals("240", vod["cache-secs"])
+        assertEquals((48 * 1024 * 1024).toString(), vod["demuxer-max-bytes"])
+        assertEquals((12 * 1024 * 1024).toString(), vod["demuxer-max-back-bytes"])
+        assertTrue(vod["stream-lavf-o"]!!.contains("reconnect_streamed=1"))
+
+        val live = buildMpvCreateOptions(mirrorMode = false, liveStream = true, networkCacheSeconds = 4)
+        assertFalse(live["stream-lavf-o"]!!.contains("reconnect_streamed=1"))
+
+        val mirror = buildMpvCreateOptions(mirrorMode = true, liveStream = false, networkCacheSeconds = 30)
+        assertEquals("0.75", mirror["audio-buffer"])
+        assertEquals("30", mirror["cache-secs"])
+        assertEquals((8 * 1024 * 1024).toString(), mirror["demuxer-max-bytes"])
+        assertEquals((2 * 1024 * 1024).toString(), mirror["demuxer-max-back-bytes"])
+    }
+
+    @Test
+    fun isAudioDeviceAvailableInJsonDetectsDeadGuid() {
+        val json = """[{"name":"auto","description":"Autoselect"},{"name":"wasapi/{1111}","description":"Speakers"}]"""
+        assertTrue(isAudioDeviceAvailableInJson(json, "wasapi/{1111}"))
+        assertFalse(isAudioDeviceAvailableInJson(json, "wasapi/{2890a3b1-dead}"))
+    }
+
+    @Test
+    fun seekToNextAfterErrorLoadsUnpausedAndClearsLoading() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val createdHandles = CopyOnWriteArrayList<FakeHandle>()
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository =
+                        fakeStreamRepo { id ->
+                            if (id == "failA") null else "https://example.com/$id.m4a"
+                        },
+                    playerFactory = { _, _, _ -> FakeHandle().also { createdHandles += it } },
+                )
+            val loadingEvents = CopyOnWriteArrayList<Boolean>()
+            val errorEvents = CopyOnWriteArrayList<PlayerError>()
+            adapter.addListener(
+                object : MediaPlayerListener {
+                    override fun onIsLoadingChanged(isLoading: Boolean) {
+                        loadingEvents += isLoading
+                    }
+
+                    override fun onPlayerError(error: PlayerError) {
+                        errorEvents += error
+                    }
+                },
+            )
+            try {
+                adapter.setMediaItem(track("failA"), playWhenReady = true)
+                adapter.addMediaItem(track("okB"))
+                delay(500L)
+                assertTrue("Expected error for failA", errorEvents.isNotEmpty())
+                assertEquals("ERROR must emit isLoading=false", false, loadingEvents.lastOrNull())
+
+                adapter.seekToNext()
+                delay(500L)
+                val secondHandle = createdHandles.lastOrNull()
+                assertTrue("Expected okB handle to be created", secondHandle != null)
+                assertTrue("Expected okB to load unpaused", secondHandle!!.loadedCalls.any { it.first.contains("okB") && !it.second })
+                assertTrue("playWhenReady should remain true after Next", adapter.playWhenReady)
+            } finally {
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
+
+    @Test
+    fun precacheCircuitBreakerTripsAfterConsecutiveFailures() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val streamCalls = AtomicInteger(0)
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository =
+                        fakeStreamRepo { id ->
+                            streamCalls.incrementAndGet()
+                            if (id == "ok0") "https://example.com/ok0.m4a" else null
+                        },
+                    playerFactory = { _, _, _ -> FakeHandle() },
+                )
+            try {
+                adapter.setMediaItem(track("ok0"), playWhenReady = true)
+                for (i in 1..10) {
+                    adapter.addMediaItem(track("fail$i"))
+                }
+                delay(1_200L)
+                // ok0 (1 call) + at most 2 failed precache/warm-ahead attempts before circuit-breaker trips.
+                assertTrue("Expected <= 4 stream calls, got ${streamCalls.get()}", streamCalls.get() <= 4)
+            } finally {
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
+}

@@ -7,6 +7,7 @@ import io.ktor.client.request.head
 import io.ktor.client.request.parameter
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -20,7 +21,10 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.concurrent.Volatile
 import kotlin.math.abs
+import kotlin.time.Clock
+import kotlin.time.ExperimentalTime
 
 data class VerifiedHighQualityStream(
     val url: String,
@@ -48,6 +52,46 @@ internal object HighQualityAudioResolver {
         "https://jiosaavn-api-privatecvc2.vercel.app/search/songs",
         "https://saavn.sumit.co/api/search/songs",
     )
+
+    private const val NEGATIVE_CACHE_TTL_MS = 15L * 60L * 1000L
+    private const val MIRROR_BACKOFF_MS = 5L * 60L * 1000L
+    private val negativeCache = linkedMapOf<String, Long>()
+    private val mirrorCooldownUntilMs = linkedMapOf<String, Long>()
+
+    @OptIn(ExperimentalTime::class)
+    private fun nowMs(): Long = Clock.System.now().toEpochMilliseconds()
+
+    private fun isNegativeCached(key: String, now: Long): Boolean =
+        synchronized(negativeCache) {
+            val exp = negativeCache[key] ?: return@synchronized false
+            if (exp <= now) {
+                negativeCache.remove(key)
+                false
+            } else {
+                true
+            }
+        }
+
+    private fun recordNegativeCache(key: String, now: Long) {
+        synchronized(negativeCache) {
+            negativeCache[key] = now + NEGATIVE_CACHE_TTL_MS
+            while (negativeCache.size > 300) {
+                val firstKey = negativeCache.entries.firstOrNull()?.key ?: break
+                negativeCache.remove(firstKey)
+            }
+        }
+    }
+
+    private fun isMirrorCoolingDown(endpoint: String, now: Long): Boolean =
+        synchronized(mirrorCooldownUntilMs) {
+            (mirrorCooldownUntilMs[endpoint] ?: 0L) > now
+        }
+
+    private fun cooldownMirror(endpoint: String, now: Long) {
+        synchronized(mirrorCooldownUntilMs) {
+            mirrorCooldownUntilMs[endpoint] = now + MIRROR_BACKOFF_MS
+        }
+    }
 
     private val variantKeywords = listOf(
         "slowed",
@@ -90,9 +134,17 @@ internal object HighQualityAudioResolver {
 
         // Split "Artist - Track Title" YouTube uploads into real artist + title.
         val (effectiveTitle, effectiveAuthor) = extractTitleAndAuthor(title, author)
+        // Short-circuit titles that normalize to empty (e.g. non-Latin-only titles) before firing HTTP requests.
+        if (normalizeTitle(effectiveTitle).isBlank()) return null
         val cleanTitle = cleanQueryPiece(effectiveTitle)
         val cleanAuthor = cleanQueryPiece(effectiveAuthor.replace(channelNoiseRegex, ""))
         if (cleanTitle.isBlank()) return null
+
+        val now = nowMs()
+        val cacheKey = "${normalizeTitle(effectiveTitle)}|${normalizeText(effectiveAuthor)}|$durationSeconds"
+        if (isNegativeCached(cacheKey, now)) return null
+        val activeMirrors = mirrors.filterNot { isMirrorCoolingDown(it, now) }
+        if (activeMirrors.isEmpty()) return null
 
         val primaryQuery =
             if (cleanAuthor.isNotBlank() && !cleanTitle.contains(cleanAuthor, ignoreCase = true)) {
@@ -109,45 +161,50 @@ internal object HighQualityAudioResolver {
             }
 
         // Race mirrors x queries in parallel so the fastest verified 320 kbps match wins immediately.
-        return withTimeoutOrNull(2600L) {
-            coroutineScope {
-                val jobs =
-                    mirrors.flatMap { mirror ->
-                        queries.map { q ->
-                            async {
-                                val candidates = fetchCandidates(httpClient, mirror, q)
-                                val best =
-                                    selectBestCandidate(
-                                        ytTitle = effectiveTitle,
-                                        ytAuthor = effectiveAuthor,
-                                        rawYtTitle = title,
-                                        rawYtAuthor = author,
-                                        ytDurationSec = durationSeconds,
-                                        candidates = candidates,
-                                    ) ?: return@async null
-                                verifyStream(httpClient, best)
+        val resolved =
+            withTimeoutOrNull(2600L) {
+                coroutineScope {
+                    val jobs =
+                        activeMirrors.flatMap { mirror ->
+                            queries.map { q ->
+                                async {
+                                    val candidates = fetchCandidates(httpClient, mirror, q)
+                                    val best =
+                                        selectBestCandidate(
+                                            ytTitle = effectiveTitle,
+                                            ytAuthor = effectiveAuthor,
+                                            rawYtTitle = title,
+                                            rawYtAuthor = author,
+                                            ytDurationSec = durationSeconds,
+                                            candidates = candidates,
+                                        ) ?: return@async null
+                                    verifyStream(httpClient, best)
+                                }
                             }
                         }
-                    }
-                val pending = jobs.toMutableList()
-                while (pending.isNotEmpty()) {
-                    val (done, result) =
-                        select<Pair<Deferred<VerifiedHighQualityStream?>, VerifiedHighQualityStream?>> {
-                            pending.forEach { d -> d.onAwait { d to it } }
+                    val pending = jobs.toMutableList()
+                    while (pending.isNotEmpty()) {
+                        val (done, result) =
+                            select<Pair<Deferred<VerifiedHighQualityStream?>, VerifiedHighQualityStream?>> {
+                                pending.forEach { d -> d.onAwait { d to it } }
+                            }
+                        pending.remove(done)
+                        if (result != null) {
+                            jobs.forEach { it.cancel() }
+                            Logger.i(
+                                TAG,
+                                "Verified 320k match for '$title' ($author): ${result.bitrateBps / 1000} kbps, ${result.contentLength} bytes",
+                            )
+                            return@coroutineScope result
                         }
-                    pending.remove(done)
-                    if (result != null) {
-                        jobs.forEach { it.cancel() }
-                        Logger.i(
-                            TAG,
-                            "Verified 320k match for '$title' ($author): ${result.bitrateBps / 1000} kbps, ${result.contentLength} bytes",
-                        )
-                        return@coroutineScope result
                     }
+                    null
                 }
-                null
             }
+        if (resolved == null) {
+            recordNegativeCache(cacheKey, nowMs())
         }
+        return resolved
     }
 
     internal fun extractTitleAndAuthor(
@@ -173,17 +230,26 @@ internal object HighQualityAudioResolver {
         endpoint: String,
         query: String,
     ): List<ExternalTrackCandidate> =
-        runCatching {
-            val response =
-                withTimeoutOrNull(1700L) {
+        try {
+            withTimeoutOrNull(1700L) {
+                val response =
                     httpClient.get(endpoint) {
                         parameter("query", query)
                         parameter("limit", "12")
                     }
-                } ?: return emptyList()
-            if (response.status.value !in 200..299) return emptyList()
-            parseCandidates(response.bodyAsText())
-        }.getOrElse { emptyList() }
+                val code = response.status.value
+                if (code == 429 || code in 500..599) {
+                    cooldownMirror(endpoint, nowMs())
+                    return@withTimeoutOrNull emptyList()
+                }
+                if (code !in 200..299) return@withTimeoutOrNull emptyList()
+                parseCandidates(response.bodyAsText())
+            } ?: emptyList()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            emptyList()
+        }
 
     internal fun parseCandidates(body: String): List<ExternalTrackCandidate> {
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
@@ -296,7 +362,7 @@ internal object HighQualityAudioResolver {
         httpClient: HttpClient,
         candidate: ExternalTrackCandidate,
     ): VerifiedHighQualityStream? =
-        runCatching {
+        try {
             val head =
                 withTimeoutOrNull(1300L) {
                     httpClient.head(candidate.url320)
@@ -325,7 +391,11 @@ internal object HighQualityAudioResolver {
                 codecs = "mp4a.40.2",
                 sourceName = "JioSaavn 320k AAC",
             )
-        }.getOrNull()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        }
 
     internal fun hasVariantConflict(ytTitle: String, candidateTitle: String): Boolean {
         val ytLower = decodeHtmlEntities(ytTitle).lowercase()

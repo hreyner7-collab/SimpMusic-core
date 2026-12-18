@@ -498,13 +498,15 @@ private fun provideLiveStreamMediaSourceFactory(
     HlsMediaSource.Factory(
         liveStreamDataSourceFactory(provideHttpDataSourceFactory(context, provideProxy(dataStoreManager))) { videoId ->
             runBlocking(Dispatchers.IO) {
-                streamRepository
-                    .getStream(
-                        dataStoreManager,
-                        videoId,
-                        isDownloading = false,
-                        isVideo = false,
-                    ).lastOrNull()
+                kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                    streamRepository
+                        .getStream(
+                            dataStoreManager,
+                            videoId,
+                            isDownloading = false,
+                            isVideo = false,
+                        ).lastOrNull()
+                }
             }
         },
     )

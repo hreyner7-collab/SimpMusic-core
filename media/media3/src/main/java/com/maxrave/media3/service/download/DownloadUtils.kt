@@ -97,6 +97,7 @@ internal class DownloadUtils(
             var dataSpecReturn: DataSpec = dataSpec
             var resolved = false
             runBlocking(Dispatchers.IO) {
+                kotlinx.coroutines.withTimeoutOrNull(20_000L) {
                 if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
                     val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
                     streamRepository.getNewFormat(id).lastOrNull()?.let {
@@ -104,11 +105,12 @@ internal class DownloadUtils(
                         if (videoUrl != null && it.expiredTime > now()) {
                             Logger.d("Stream", videoUrl)
                             Logger.d("Stream", "Video from format")
-                            val is403Url = streamRepository.is403Url(videoUrl).firstOrNull() != false
+                            val formatFresh = it.expiredTime > now().plusSeconds(120)
+                            val is403Url = if (formatFresh) false else (streamRepository.is403Url(videoUrl).firstOrNull() != false)
                             if (!is403Url) {
                                 dataSpecReturn = dataSpec.withUri(videoUrl.toUri())
                                 resolved = true
-                                return@runBlocking
+                                return@withTimeoutOrNull
                             }
                         }
                     }
@@ -129,11 +131,12 @@ internal class DownloadUtils(
                         if (audioUrl != null && it.expiredTime > now()) {
                             Logger.d("Stream", audioUrl)
                             Logger.d("Stream", "Audio from format")
-                            val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
+                            val formatFresh = it.expiredTime > now().plusSeconds(120)
+                            val is403Url = if (formatFresh) false else (streamRepository.is403Url(audioUrl).firstOrNull() != false)
                             if (!is403Url) {
                                 dataSpecReturn = dataSpec.withUri(audioUrl.toUri())
                                 resolved = true
-                                return@runBlocking
+                                return@withTimeoutOrNull
                             }
                         }
                     }
@@ -154,6 +157,7 @@ internal class DownloadUtils(
                             dataSpecReturn = dataSpec.withUri(it.toUri())
                             resolved = true
                         }
+                }
                 }
             }
             if (!resolved) {

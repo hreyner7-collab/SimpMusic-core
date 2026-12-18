@@ -116,6 +116,16 @@ fun Track.toGenericMediaItem(): GenericMediaItem {
     )
 }
 
+private const val CHROME_WEBKIT_EPOCH_OFFSET_SECONDS = 11_644_473_600L
+private const val CHROME_WEBKIT_MICROSECONDS_THRESHOLD = 100_000_000_000_000L
+
+private fun normalizeNetscapeExpirySeconds(rawExpiry: Long): Long =
+    if (rawExpiry > CHROME_WEBKIT_MICROSECONDS_THRESHOLD) {
+        (rawExpiry / 1_000_000L - CHROME_WEBKIT_EPOCH_OFFSET_SECONDS).coerceAtLeast(0L)
+    } else {
+        rawExpiry.coerceAtLeast(0L)
+    }
+
 fun CookieItem.Content.toNetscapeFormat(includeSubdomains: Boolean = true): String {
     with(this) {
         val stringList =
@@ -124,7 +134,7 @@ fun CookieItem.Content.toNetscapeFormat(includeSubdomains: Boolean = true): Stri
                 includeSubdomains.toString().uppercase(),
                 path,
                 isSecure.toString().uppercase(),
-                expiresUtc.toString(),
+                normalizeNetscapeExpirySeconds(expiresUtc).toString(),
                 name,
                 value,
             )
@@ -141,6 +151,36 @@ fun CookieItem.Content.toNetscapeFormat(includeSubdomains: Boolean = true): Stri
         }
         return builder.toString()
     }
+}
+
+fun normalizeNetscapeCookieTimestamps(netscapeCookie: String): String {
+    if (netscapeCookie.isEmpty()) return netscapeCookie
+    return netscapeCookie
+        .split('\n')
+        .joinToString("\n") { rawLine ->
+            val hasCr = rawLine.endsWith('\r')
+            val line = if (hasCr) rawLine.dropLast(1) else rawLine
+            val trimmed = line.trimStart()
+            val isComment = trimmed.isEmpty() || (trimmed.startsWith('#') && !trimmed.startsWith("#HttpOnly_"))
+            if (isComment) {
+                rawLine
+            } else {
+                val cols = line.split('\t')
+                if (cols.size >= 7) {
+                    val expiry = cols[4].toLongOrNull()
+                    if (expiry != null && expiry > CHROME_WEBKIT_MICROSECONDS_THRESHOLD) {
+                        val normalized = cols.toMutableList()
+                        normalized[4] = normalizeNetscapeExpirySeconds(expiry).toString()
+                        val rebuilt = normalized.joinToString("\t")
+                        if (hasCr) "$rebuilt\r" else rebuilt
+                    } else {
+                        rawLine
+                    }
+                } else {
+                    rawLine
+                }
+            }
+        }
 }
 
 fun CookieItem.toNetScapeString(): String =

@@ -60,12 +60,17 @@ fun sha1(str: String): String {
 
 fun parseCookieString(cookie: String): Map<String, String> =
     cookie
-        .split("; ")
-        .filter { it.isNotEmpty() }
-        .associate {
-            val (key, value) = it.split("=")
-            key to value
-        }
+        .split(";")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && '=' in it }
+        .mapNotNull { entry ->
+            val key = entry.substringBefore('=').trim()
+            val value = entry.substringAfter('=').trim()
+            if (key.isEmpty()) null else key to value
+        }.toMap()
+
+fun normalizeCookieString(cookie: String): String =
+    parseCookieString(cookie).entries.joinToString("; ") { (k, v) -> "$k=$v" }
 
 fun String.parseTime(): Int? {
     try {

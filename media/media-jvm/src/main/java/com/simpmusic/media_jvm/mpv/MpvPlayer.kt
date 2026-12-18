@@ -8,6 +8,7 @@ import com.maxrave.logger.Logger
 import com.sun.jna.Memory
 import com.sun.jna.Pointer
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "MpvPlayer"
 
@@ -84,6 +85,15 @@ open class MpvPlayerEventAdapter {
 
     /** `MPV_EVENT_START_FILE`. */
     open fun opening(player: MpvPlayer) {}
+
+    /**
+     * The requested `--audio-device` was missing or invalidated (e.g. dead WASAPI GUID or
+     * `AUDCLNT_E_DEVICE_INVALIDATED`) and the primary handle fell back to `"auto"`.
+     */
+    open fun onAudioDeviceFallback(
+        player: MpvPlayer,
+        failedDevice: String,
+    ) {}
 }
 
 interface MpvPlayerHandleEventListener {
@@ -117,6 +127,11 @@ interface MpvPlayerHandleEventListener {
     ) {}
 
     fun opening(player: MpvPlayerHandle) {}
+
+    fun onAudioDeviceFallback(
+        player: MpvPlayerHandle,
+        failedDevice: String,
+    ) {}
 }
 
 interface MpvPlayerHandle {
@@ -436,39 +451,25 @@ class MpvPlayer private constructor(
             // Secondary multi-speaker mirror handles use a lean single-threaded pipeline without
             // heavy scaletempo2 WSOLA pitch-shifting + 0.75s WASAPI buffer so 3, 4, or 5+ speakers
             // play simultaneously without saturating the 2-core affinity cap or starving YouTube CDN.
-            val aheadBufferSecs =
-                when {
-                    mirrorMode -> maxOf(networkCacheSeconds, 30)
-                    liveStream -> maxOf(networkCacheSeconds, 20)
-                    else -> maxOf(networkCacheSeconds, 240)
+            val coreRequiredOptions =
+                setOf(
+                    "cache",
+                    "cache-secs",
+                    "demuxer-max-bytes",
+                    "demuxer-max-back-bytes",
+                    "stream-lavf-o",
+                )
+            buildMpvCreateOptions(
+                mirrorMode = mirrorMode,
+                liveStream = liveStream,
+                networkCacheSeconds = networkCacheSeconds,
+            ).forEach { (name, value) ->
+                if (name in coreRequiredOptions) {
+                    option(name, value)
+                } else {
+                    optionalOption(name, value)
                 }
-            option("cache", "yes")
-            option("cache-secs", aheadBufferSecs.toString())
-            optionalOption("cache-pause", "no")
-            optionalOption("cache-pause-initial", "no")
-            optionalOption("demuxer-readahead-secs", aheadBufferSecs.toString())
-            optionalOption("demuxer-lavf-probesize", "32768")
-            optionalOption("demuxer-lavf-analyzeduration", "0.05")
-            optionalOption("audio-buffer", if (mirrorMode) "0.75" else "0.50")
-            optionalOption("audio-exclusive", "no")
-            // Studio-grade 32-bit float internal audio pipeline + clean stereo downmix headroom.
-            // On the primary player (!mirrorMode), also enable SoXR linear-phase resampling to
-            // eliminate aliasing when converting 48 kHz Opus to 44.1 / 96 kHz Windows DACs.
-            optionalOption("audio-format", "float")
-            optionalOption("audio-normalize-downmix", "yes")
-            if (mirrorMode) {
-                optionalOption("audio-pitch-correction", "no")
-                optionalOption("ad-lavc-threads", "1")
-            } else {
-                optionalOption("audio-resample-linear", "no")
-                optionalOption("audio-swresample-o", "resampler=soxr,precision=33,cheby=1,cutoff=1.0")
-                optionalOption("dither-depth", "auto")
-                optionalOption("gapless-audio", "yes")
-                optionalOption("replaygain", "track")
-                optionalOption("replaygain-clip", "no")
-                optionalOption("volume-max", "100")
             }
-            optionalOption("network-timeout", "15")
             if (System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) {
                 val driverFile = java.io.File(System.getProperty("user.home"), ".simpmusic/audio-driver.conf")
                 val driver =
@@ -476,31 +477,10 @@ class MpvPlayer private constructor(
                         if (driverFile.isFile) driverFile.readText().trim().lowercase() else ""
                     }.getOrDefault("")
                 if (driver in setOf("wasapi", "winmm", "sdl")) {
-                    optionalOption("ao", driver)
+                    // Trailing comma keeps mpv's auto-probe fallback if the configured driver fails.
+                    optionalOption("ao", "$driver,")
                 }
             }
-
-            // Primary: 48 MB forward + 12 MB back-buffer; mirrors: 8 MB forward + 2 MB back-buffer.
-            val maxBytes = if (mirrorMode) 8 * 1024 * 1024 else 48 * 1024 * 1024
-            val maxBackBytes = if (mirrorMode) 2 * 1024 * 1024 else 12 * 1024 * 1024
-            option("demuxer-max-bytes", maxBytes.toString())
-            option("demuxer-max-back-bytes", maxBackBytes.toString())
-
-            // VLC ":http-reconnect".
-            //
-            // reconnect_streamed reopens a connection that ended early — right for one long
-            // googlevideo download, wrong for a live broadcast. A live HLS playlist is fetched
-            // again every few seconds, FFmpeg takes each of those for a stream that ended early,
-            // and playback stalls a few seconds in: 4 s of a live stream played in 20 s with it,
-            // 17 s without (measured 2026-10-01, libmpv 0.37). The rest of the option stays.
-            option(
-                "stream-lavf-o",
-                if (liveStream) {
-                    "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=30"
-                } else {
-                    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=30"
-                },
-            )
 
             // ALWAYS pin the video output explicitly, on every branch.
             //
@@ -591,9 +571,16 @@ class MpvPlayer private constructor(
         }
     }
 
+    private val released = AtomicBoolean(false)
+
+    override val isReleased: Boolean
+        get() = released.get()
+
     @Volatile
-    override var isReleased = false
-        private set
+    private var requestedAudioDevice: String = "auto"
+
+    @Volatile
+    private var lastAudioFallbackAtMs: Long = 0L
 
     @Volatile
     private var eventListener: MpvPlayerEventAdapter? = null
@@ -652,7 +639,7 @@ class MpvPlayer private constructor(
         pumpThread =
             Thread({ pumpLoop() }, "Mpv-Event-Pump").apply {
                 isDaemon = true
-                priority = Thread.MAX_PRIORITY
+                priority = Thread.NORM_PRIORITY
                 start()
             }
     }
@@ -707,6 +694,11 @@ class MpvPlayer private constructor(
                     ) = listener.buffering(player, newCache)
 
                     override fun opening(player: MpvPlayer) = listener.opening(player)
+
+                    override fun onAudioDeviceFallback(
+                        player: MpvPlayer,
+                        failedDevice: String,
+                    ) = listener.onAudioDeviceFallback(player, failedDevice)
                 }
             },
         )
@@ -787,6 +779,9 @@ class MpvPlayer private constructor(
                         } else {
                             Logger.d(TAG, "mpv: $line")
                         }
+                        if (!mirrorMode && (level == "error" || level == "fatal" || level == "warn")) {
+                            maybeRecoverAudioDeviceFromLog(text, line, listener)
+                        }
                     }
                 }
             }
@@ -797,14 +792,15 @@ class MpvPlayer private constructor(
                 val dataPtr = event.data
                 val endFile = dataPtr?.let { MpvEventEndFile(it).apply { read() } }
                 val reason = endFile?.reason ?: MpvEndFileReason.QUIT
-                if (endFile != null && reason == MpvEndFileReason.ERROR) {
+                if (endFile != null && (reason == MpvEndFileReason.ERROR || endFile.error < 0)) {
                     lastEndFileError = endFile.error
                     lastEndFileErrorText = lib.mpv_error_string(endFile.error)
                 }
-                when (reason) {
-                    MpvEndFileReason.EOF -> listener?.finished(this)
-                    MpvEndFileReason.ERROR -> listener?.error(this)
-                    MpvEndFileReason.STOP -> listener?.stopped(this)
+                when {
+                    reason == MpvEndFileReason.EOF && endFile != null && endFile.error < 0 -> listener?.error(this)
+                    reason == MpvEndFileReason.EOF -> listener?.finished(this)
+                    reason == MpvEndFileReason.ERROR -> listener?.error(this)
+                    reason == MpvEndFileReason.STOP -> listener?.stopped(this)
                     // QUIT / REDIRECT carry no meaning for this backend.
                     else -> Unit
                 }
@@ -824,7 +820,9 @@ class MpvPlayer private constructor(
                 // Also fires after every seek, so it can't stand in for vlcj's playing() on its
                 // own — it only marks "output has (re)started"; the pause flag decides the rest.
                 playbackRestarted = true
-                if (!mirrorMode && !studioMasteringInstalled && !studioMasteringRejected) {
+                val needsStudioOrLoudness =
+                    studioMasteringEnabled || (dynamicLoudnessEnabled && masterPercent < 70)
+                if (!mirrorMode && needsStudioOrLoudness && !studioMasteringInstalled && !studioMasteringRejected) {
                     applyAudioFilters()
                 }
                 listener?.restarted(this)
@@ -839,6 +837,11 @@ class MpvPlayer private constructor(
                     // Unlike the properties below, "unavailable" carries meaning here: it arrives when
                     // the next file starts or has no video, and must clear the previous video's shape.
                     videoFrames?.setAspectRatio(prop.data?.takeIf { prop.format == MpvFormat.DOUBLE }?.getDouble(0))
+                    return
+                }
+                if (name == "cache-buffering-state" && prop.data == null) {
+                    // MPV_FORMAT_NONE means mpv is no longer buffering; report 100% so UI never sticks in Loading.
+                    listener?.buffering(this, 100f)
                     return
                 }
                 // format == MPV_FORMAT_NONE (and data == null) means the value was unavailable.
@@ -884,6 +887,36 @@ class MpvPlayer private constructor(
         if (playing) eventListener?.playing(this) else eventListener?.paused(this)
     }
 
+    private fun maybeRecoverAudioDeviceFromLog(
+        text: String,
+        line: String,
+        listener: MpvPlayerEventAdapter?,
+    ) {
+        val isDeadDevice =
+            text.contains("Failed to find device", ignoreCase = true) ||
+                text.contains("forced with --audio-device", ignoreCase = true) ||
+                text.contains("Could not open/initialize audio device", ignoreCase = true)
+        val isDeviceInvalidated =
+            text.contains("AUDCLNT_E_DEVICE_INVALIDATED", ignoreCase = true) ||
+                text.contains("0x88890004", ignoreCase = true) ||
+                text.contains("Device lost", ignoreCase = true)
+        if (!isDeadDevice && !isDeviceInvalidated) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastAudioFallbackAtMs < 5_000L) return
+        lastAudioFallbackAtMs = now
+
+        val failedDevice = requestedAudioDevice
+        Logger.w(
+            TAG,
+            "Recovering primary audio output after device error ($line); switching '$failedDevice' -> auto + ao-reload",
+        )
+        requestedAudioDevice = "auto"
+        setPropertyString("audio-device", "auto")
+        command("ao-reload")
+        listener?.onAudioDeviceFallback(this, failedDevice)
+    }
+
     // ================= transport =================
 
     /**
@@ -908,14 +941,23 @@ class MpvPlayer private constructor(
         startMs: Long,
     ) {
         if (isReleased) return
-        activeSweepFilter = null
-        activePitchShift = false
+        synchronized(afLock) {
+            activeSweepFilter = null
+            activePitchShift = false
+            crossfadeEntries = emptyList()
+        }
+        playbackRestarted = false
+        lastEmittedPlaying = null
         playedSinceLoad = !startPaused
         setPropertyString("pause", if (startPaused) "yes" else "no")
         // `start` is read by the next loadfile, so it rides on the handle like the options in [create]:
         // reset to "none" when startMs == 0 so a prior mid-track start doesn't leak to the next track.
         setPropertyString("start", if (startMs > 0) (startMs / 1000.0).toString() else "none")
-        command("loadfile", url, "replace")
+        if (!command("loadfile", url, "replace")) {
+            lastEndFileError = -1
+            lastEndFileErrorText = "loadfile failed"
+            eventListener?.error(this)
+        }
     }
 
     override fun play() {
@@ -973,6 +1015,9 @@ class MpvPlayer private constructor(
         synchronized(volumeLock) {
             masterPercent = volume.coerceIn(0, 100)
             applyVolume()
+        }
+        if (dynamicLoudnessEnabled && !mirrorMode && playbackRestarted) {
+            applyAudioFilters()
         }
     }
 
@@ -1090,6 +1135,17 @@ class MpvPlayer private constructor(
      */
     override fun setAudioDevice(name: String) {
         if (isReleased) return
+        if (!mirrorMode && name != "auto") {
+            val listJson = audioDeviceListJson()
+            if (!listJson.isNullOrBlank() && !isAudioDeviceAvailableInJson(listJson, name)) {
+                Logger.w(TAG, "Audio device '$name' not found in audio-device-list; falling back to auto")
+                requestedAudioDevice = "auto"
+                setPropertyString("audio-device", "auto")
+                eventListener?.onAudioDeviceFallback(this, name)
+                return
+            }
+        }
+        requestedAudioDevice = name
         setPropertyString("audio-device", name)
     }
 
@@ -1152,24 +1208,26 @@ class MpvPlayer private constructor(
             clearAudioFilters()
             return CrossfadeChain.NONE
         }
-        if (applyCrossfadeChain(sweep, sweepStartHz, pitchShift)) {
-            activeSweepFilter = sweep
-            activePitchShift = pitchShift
-            return CrossfadeChain(sweep = sweep != null, pitchShift = pitchShift)
+        synchronized(afLock) {
+            if (applyCrossfadeChain(sweep, sweepStartHz, pitchShift)) {
+                activeSweepFilter = sweep
+                activePitchShift = pitchShift
+                return CrossfadeChain(sweep = sweep != null, pitchShift = pitchShift)
+            }
+            // librubberband is an OPTIONAL build-time dependency of libmpv — this build reports
+            // "rubberband rubberband-3" among its features, but a bundled build for another platform
+            // may not have it, in which case mpv rejects the whole chain string. The lavfi biquads
+            // ship with every FFmpeg, so drop the pitch stage rather than lose the sweep as well.
+            if (pitchShift && sweep != null && applyCrossfadeChain(sweep, sweepStartHz, false)) {
+                Logger.w(TAG, "rubberband unavailable; crossfade keeps the filter sweep without pitch match")
+                activeSweepFilter = sweep
+                activePitchShift = false
+                return CrossfadeChain(sweep = true, pitchShift = false)
+            }
+            Logger.w(TAG, "Could not install the crossfade filter chain; falling back to a volume-only fade")
+            clearAudioFilters()
+            return CrossfadeChain.NONE
         }
-        // librubberband is an OPTIONAL build-time dependency of libmpv — this build reports
-        // "rubberband rubberband-3" among its features, but a bundled build for another platform
-        // may not have it, in which case mpv rejects the whole chain string. The lavfi biquads
-        // ship with every FFmpeg, so drop the pitch stage rather than lose the sweep as well.
-        if (pitchShift && sweep != null && applyCrossfadeChain(sweep, sweepStartHz, false)) {
-            Logger.w(TAG, "rubberband unavailable; crossfade keeps the filter sweep without pitch match")
-            activeSweepFilter = sweep
-            activePitchShift = false
-            return CrossfadeChain(sweep = true, pitchShift = false)
-        }
-        Logger.w(TAG, "Could not install the crossfade filter chain; falling back to a volume-only fade")
-        clearAudioFilters()
-        return CrossfadeChain.NONE
     }
 
     /** Tracks which crossfade filter stages are actually live on this handle's `af` graph. */
@@ -1208,14 +1266,37 @@ class MpvPlayer private constructor(
     @Volatile
     private var crossfadeEntries: List<String> = emptyList()
 
+    /** Serializes all `af` tier state mutations and `writeAf` calls across event-pump and player threads. */
+    private val afLock = Any()
+
+    /** Last `af` chain string successfully applied to mpv; skips redundant `af set` rebuilds. */
+    private var lastAppliedAfChain: String? = null
+
+    @Volatile
     private var eightDOrbit: EightDOrbit? = null
+
+    @Volatile
     private var eightDFadeOutEffect: EightDEffect? = null
+
+    @Volatile
     private var eightDFadeIn = false
+
+    @Volatile
     private var eightDInstalled = false
+
+    @Volatile
     private var eightDInstalledAtNanos = 0L
+
+    @Volatile
     private var eightDRejected = false
+
+    @Volatile
     private var studioMasteringInstalled = false
+
+    @Volatile
     private var studioMasteringRejected = false
+
+    @Volatile
     private var playedSinceLoad = false
 
     /**
@@ -1232,15 +1313,16 @@ class MpvPlayer private constructor(
      *
      * @return false only when 8D has been refused here.
      */
-    override fun syncEightD(): Boolean {
-        val orbit = eightDOrbit
-        if (eightDRejected || orbit == null || eightDFadeOutEffect != null) return !eightDRejected
-        // Rewriting `af` while audio plays can itself issue a refresh seek (audio.c
-        // reinit_audio_filters, when ≥0.2 s of buffered audio is dropped), whose SEEK and restart
-        // land here again; the graph written moments ago is already on the live phase.
-        if (eightDInstalled && System.nanoTime() - eightDInstalledAtNanos < SYNC_GUARD_NANOS) return true
-        return setEightD(orbit)
-    }
+    override fun syncEightD(): Boolean =
+        synchronized(afLock) {
+            val orbit = eightDOrbit
+            if (eightDRejected || orbit == null || eightDFadeOutEffect != null) return !eightDRejected
+            // Rewriting `af` while audio plays can itself issue a refresh seek (audio.c
+            // reinit_audio_filters, when ≥0.2 s of buffered audio is dropped), whose SEEK and restart
+            // land here again; the graph written moments ago is already on the live phase.
+            if (eightDInstalled && System.nanoTime() - eightDInstalledAtNanos < SYNC_GUARD_NANOS) return true
+            setEightD(orbit)
+        }
 
     /**
      * @param fadeIn fade in from dry even if a graph is installed: the audio heard just before is dry.
@@ -1252,16 +1334,18 @@ class MpvPlayer private constructor(
         fadeIn: Boolean,
     ): Boolean {
         if (isReleased) return true
-        if (eightDRejected) return orbit == null
-        if (orbit == null && eightDOrbit == null) return true
-        eightDFadeIn = orbit != null && fadeOutEffect == null && (fadeIn || !eightDInstalled)
-        eightDOrbit = orbit
-        eightDFadeOutEffect = fadeOutEffect
-        // Before PLAYBACK_RESTART an af option can be accepted without constructing its graph.
-        // Installing there could turn a missing optional filter into a first-track load failure.
-        if (orbit != null && !playbackRestarted) return true
-        applyAudioFilters()
-        return !eightDRejected
+        return synchronized(afLock) {
+            if (eightDRejected) return orbit == null
+            if (orbit == null && eightDOrbit == null) return true
+            eightDFadeIn = orbit != null && fadeOutEffect == null && (fadeIn || !eightDInstalled)
+            eightDOrbit = orbit
+            eightDFadeOutEffect = fadeOutEffect
+            // Before PLAYBACK_RESTART an af option can be accepted without constructing its graph.
+            // Installing there could turn a missing optional filter into a first-track load failure.
+            if (orbit != null && !playbackRestarted) return true
+            applyAudioFilters()
+            !eightDRejected
+        }
     }
 
     /** The 8D tier: a speed filter so 8D sits after the speed change, then the rotation itself. */
@@ -1303,21 +1387,26 @@ class MpvPlayer private constructor(
     private var dynamicLoudnessEnabled: Boolean = false
 
     override fun setStudioMasteringEnabled(enabled: Boolean) {
-        if (studioMasteringEnabled == enabled) return
-        studioMasteringEnabled = enabled
-        if (!mirrorMode && playbackRestarted) applyAudioFilters()
+        synchronized(afLock) {
+            if (studioMasteringEnabled == enabled) return
+            studioMasteringEnabled = enabled
+            if (!mirrorMode && playbackRestarted) applyAudioFilters()
+        }
     }
 
     override fun setDynamicLoudnessEnabled(enabled: Boolean) {
-        if (dynamicLoudnessEnabled == enabled) return
-        dynamicLoudnessEnabled = enabled
-        if (!mirrorMode && playbackRestarted) applyAudioFilters()
+        synchronized(afLock) {
+            if (dynamicLoudnessEnabled == enabled) return
+            dynamicLoudnessEnabled = enabled
+            if (!mirrorMode && playbackRestarted) applyAudioFilters()
+        }
     }
 
     private fun studioMasteringEntry(): String? {
         if (mirrorMode || !studioMasteringEnabled || studioMasteringRejected || !playbackRestarted) return null
+        // Zero-lookahead Apple Digital Masters EQ + stereo polish + ceiling limiter;
+        // high-latency dynaudnorm is excluded so track start and multi-speaker mirrors stay glitch-free.
         return "@studio:lavfi=[" +
-            "dynaudnorm=f=200:g=7:m=1.5:p=0.891:s=8," +
             "highpass=f=28:poles=2," +
             "lowshelf=f=58:g=2.0:width_type=q:w=0.71," +
             "equalizer=f=240:g=-1.2:width_type=q:w=1.05," +
@@ -1337,41 +1426,56 @@ class MpvPlayer private constructor(
         return "@loudness:lavfi=[lowshelf=f=55:g=$bassDb:width_type=q:w=0.71,highshelf=f=10500:g=$trebleDb:width_type=q:w=0.71]"
     }
 
-    private fun applyAudioFilters(): Boolean {
-        val base = listOfNotNull(eqEntry, karaokeEntry) + fxEntries
-        val studio = listOfNotNull(studioMasteringEntry(), dynamicLoudnessEntry())
-        val others = base + studio + crossfadeEntries
-        val eightD = eightDEntries()
-        if (writeAf((others + eightD).joinToString(","))) {
-            studioMasteringInstalled = studio.isNotEmpty()
-            eightDInstalled = eightD.isNotEmpty()
-            if (eightDInstalled) eightDInstalledAtNanos = System.nanoTime()
-            eightDFadeIn = false
-            return true
-        }
-        // If studio mastering was rejected on this libmpv build, retry without it so playback & EQ stay intact.
-        if (studio.isNotEmpty()) {
-            val withoutStudio = base + crossfadeEntries
-            if (writeAf((withoutStudio + eightD).joinToString(","))) {
-                studioMasteringRejected = true
+    private fun applyAudioFilters(): Boolean =
+        synchronized(afLock) {
+            if (isReleased) return false
+            val base = listOfNotNull(eqEntry, karaokeEntry) + fxEntries
+            val studio = listOfNotNull(studioMasteringEntry(), dynamicLoudnessEntry())
+            val others = base + studio + crossfadeEntries
+            val eightD = eightDEntries()
+            val desiredChain = (others + eightD).joinToString(",")
+            if (desiredChain == lastAppliedAfChain) {
+                studioMasteringInstalled = studio.isNotEmpty()
+                eightDInstalled = eightD.isNotEmpty()
+                eightDFadeIn = false
+                return true
+            }
+            if (writeAf(desiredChain)) {
+                lastAppliedAfChain = desiredChain
+                studioMasteringInstalled = studio.isNotEmpty()
                 eightDInstalled = eightD.isNotEmpty()
                 if (eightDInstalled) eightDInstalledAtNanos = System.nanoTime()
                 eightDFadeIn = false
-                Logger.w(TAG, "Studio mastering filter rejected by libmpv; continuing cleanly without it")
                 return true
             }
+            // If studio mastering was rejected on this libmpv build, retry without it so playback & EQ stay intact.
+            if (studio.isNotEmpty()) {
+                val withoutStudioChain = (base + crossfadeEntries + eightD).joinToString(",")
+                if (writeAf(withoutStudioChain)) {
+                    lastAppliedAfChain = withoutStudioChain
+                    studioMasteringRejected = true
+                    studioMasteringInstalled = false
+                    eightDInstalled = eightD.isNotEmpty()
+                    if (eightDInstalled) eightDInstalledAtNanos = System.nanoTime()
+                    eightDFadeIn = false
+                    Logger.w(TAG, "Studio mastering filter rejected by libmpv; continuing cleanly without it")
+                    return true
+                }
+            }
+            // Every writer comes through here, and the af property also owns EQ/reverb/crossfade: a
+            // refused 8D entry must not take them down. Blame 8D only if the chain works without it.
+            val othersChain = others.joinToString(",")
+            if (eightD.isEmpty() || !writeAf(othersChain)) return false
+            lastAppliedAfChain = othersChain
+            studioMasteringInstalled = studio.isNotEmpty()
+            eightDOrbit = null
+            eightDFadeOutEffect = null
+            eightDFadeIn = false
+            eightDInstalled = false
+            eightDRejected = true
+            Logger.w(TAG, "8D unavailable: the audio engine rejected its aeval/tempo filter; other effects retained")
+            true
         }
-        // Every writer comes through here, and the af property also owns EQ/reverb/crossfade: a
-        // refused 8D entry must not take them down. Blame 8D only if the chain works without it.
-        if (eightD.isEmpty() || !writeAf(others.joinToString(","))) return false
-        eightDOrbit = null
-        eightDFadeOutEffect = null
-        eightDFadeIn = false
-        eightDInstalled = false
-        eightDRejected = true
-        Logger.w(TAG, "8D unavailable: the audio engine rejected its aeval/tempo filter; other effects retained")
-        return true
-    }
 
     /**
      * Replace the whole `af` chain, and say truthfully whether mpv built it.
@@ -1399,7 +1503,7 @@ class MpvPlayer private constructor(
     ): Boolean {
         if (isReleased) return false
         val flat = preampDb == 0f && bandsDb.all { it == 0f }
-        eqEntry =
+        val entry =
             if (flat) {
                 null
             } else {
@@ -1412,7 +1516,10 @@ class MpvPlayer private constructor(
                 // `,` and `=`, which mpv's own filter-list parser would otherwise consume.
                 "@$EQ_LABEL:lavfi=[volume=${mpvNumber(preampDb)}dB,${stages.joinToString(",")}]"
             }
-        return applyAudioFilters()
+        return synchronized(afLock) {
+            eqEntry = entry
+            applyAudioFilters()
+        }
     }
 
     /**
@@ -1473,57 +1580,62 @@ class MpvPlayer private constructor(
                 "@$FX_WIDE_LABEL:lavfi=[extrastereo=m=${mpvNumber(it.coerceIn(1f, 3f))}:c=1]"
             }
 
-        if (applyFxEntries(listOfNotNull(echoEntry, reverbEntry, wideEntry))) return !dropped
+        synchronized(afLock) {
+            if (applyFxEntries(listOfNotNull(echoEntry, reverbEntry, wideEntry))) return !dropped
 
-        if (reverbEntry != null && applyFxEntries(listOfNotNull(echoEntry, wideEntry))) {
-            reverbFiltersUnavailable = true
-            Logger.w(TAG, "reverb unavailable: this libmpv build lacks afir/amovie/asplit/amix")
+            if (reverbEntry != null && applyFxEntries(listOfNotNull(echoEntry, wideEntry))) {
+                reverbFiltersUnavailable = true
+                Logger.w(TAG, "reverb unavailable: this libmpv build lacks afir/amovie/asplit/amix")
+                return false
+            }
+            // aecho ships with every FFmpeg, so reaching here means something else is wrong with the
+            // chain. Blank the tier anyway: leaving a rejected entry behind would keep every later
+            // equalizer write failing along with it.
+            Logger.w(TAG, "mpv rejected the audio effect chain; continuing with neither echo nor reverb")
+            applyFxEntries(emptyList())
             return false
         }
-        // aecho ships with every FFmpeg, so reaching here means something else is wrong with the
-        // chain. Blank the tier anyway: leaving a rejected entry behind would keep every later
-        // equalizer write failing along with it.
-        Logger.w(TAG, "mpv rejected the audio effect chain; continuing with neither echo nor reverb")
-        applyFxEntries(emptyList())
-        return false
     }
 
     /** Swap in a new effects tier and rewrite `af` around the other two. */
-    private fun applyFxEntries(entries: List<String>): Boolean {
-        fxEntries = entries
-        return applyAudioFilters()
-    }
+    private fun applyFxEntries(entries: List<String>): Boolean =
+        synchronized(afLock) {
+            fxEntries = entries
+            applyAudioFilters()
+        }
 
     override fun setKaraokeEffect(effect: KaraokeEffect): Boolean {
         if (isReleased) return false
         val clamped = effect.clamped()
         val graph = karaokeGraph(clamped)
-        if (graph == null) {
-            karaokeEntry = null
-            return applyAudioFilters()
-        }
-        if (karaokeFiltersUnavailable) return false
+        return synchronized(afLock) {
+            if (graph == null) {
+                karaokeEntry = null
+                return applyAudioFilters()
+            }
+            if (karaokeFiltersUnavailable) return false
 
-        karaokeEntry = "@$FX_KARAOKE_LABEL:lavfi=[$graph]"
-        if (applyAudioFilters()) return true
+            karaokeEntry = "@$FX_KARAOKE_LABEL:lavfi=[$graph]"
+            if (applyAudioFilters()) return true
 
-        // Fallback for minimal libmpv builds without asplit/amix: retry with plain stereotools.
-        if (clamped.preserveBass) {
-            val fallbackGraph = karaokeGraph(clamped.copy(preserveBass = false))
-            if (fallbackGraph != null) {
-                karaokeEntry = "@$FX_KARAOKE_LABEL:lavfi=[$fallbackGraph]"
-                if (applyAudioFilters()) {
-                    Logger.w(TAG, "karaoke split graph unavailable; using full-band stereotools fallback")
-                    return true
+            // Fallback for minimal libmpv builds without asplit/amix: retry with plain stereotools.
+            if (clamped.preserveBass) {
+                val fallbackGraph = karaokeGraph(clamped.copy(preserveBass = false))
+                if (fallbackGraph != null) {
+                    karaokeEntry = "@$FX_KARAOKE_LABEL:lavfi=[$fallbackGraph]"
+                    if (applyAudioFilters()) {
+                        Logger.w(TAG, "karaoke split graph unavailable; using full-band stereotools fallback")
+                        return true
+                    }
                 }
             }
-        }
 
-        karaokeEntry = null
-        karaokeFiltersUnavailable = true
-        applyAudioFilters()
-        Logger.w(TAG, "karaoke unavailable: this libmpv build rejected the karaoke filter graph")
-        return false
+            karaokeEntry = null
+            karaokeFiltersUnavailable = true
+            applyAudioFilters()
+            Logger.w(TAG, "karaoke unavailable: this libmpv build rejected the karaoke filter graph")
+            false
+        }
     }
 
     /**
@@ -1615,12 +1727,14 @@ class MpvPlayer private constructor(
      */
     override fun clearAudioFilters() {
         if (isReleased) return
-        activeSweepFilter = null
-        activePitchShift = false
-        // Drops the crossfade tier only. This used to blank the whole property, which took the
-        // equalizer down with it at the end of every transition.
-        crossfadeEntries = emptyList()
-        applyAudioFilters()
+        synchronized(afLock) {
+            activeSweepFilter = null
+            activePitchShift = false
+            // Drops the crossfade tier only. This used to blank the whole property, which took the
+            // equalizer down with it at the end of every transition.
+            crossfadeEntries = emptyList()
+            applyAudioFilters()
+        }
     }
 
     /**
@@ -1670,8 +1784,7 @@ class MpvPlayer private constructor(
      * single service thread that drives playback.
      */
     override fun release() {
-        if (isReleased) return
-        isReleased = true
+        if (!released.compareAndSet(false, true)) return
         eventListener = null
         pumpRunning = false
         // Kick a concurrent mpv_wait_event awake so the pump sees pumpRunning=false now
@@ -1811,3 +1924,75 @@ internal fun mpvNumber(value: Float): String = String.format(Locale.ROOT, "%.4f"
 /** mpv reports times in seconds; the whole player stack above speaks milliseconds. */
 private fun secondsToMs(seconds: Double): Long =
     if (seconds.isNaN() || seconds.isInfinite() || seconds <= 0.0) 0L else (seconds * 1000.0).toLong()
+
+/**
+ * Pure option builder for [MpvPlayer.create] so unit tests can lock in the `v2.6.68` Golden
+ * Performance Baseline (`0.50s` `audio-buffer`, 4-min ahead / 12 MB back-buffer) and reconnect
+ * options without loading native `libmpv`.
+ */
+internal fun buildMpvCreateOptions(
+    mirrorMode: Boolean,
+    liveStream: Boolean,
+    networkCacheSeconds: Int,
+): Map<String, String> {
+    val aheadBufferSecs =
+        when {
+            mirrorMode -> maxOf(networkCacheSeconds, 30)
+            liveStream -> maxOf(networkCacheSeconds, 20)
+            else -> maxOf(networkCacheSeconds, 240)
+        }
+    val maxBytes = if (mirrorMode) 8 * 1024 * 1024 else 48 * 1024 * 1024
+    val maxBackBytes = if (mirrorMode) 2 * 1024 * 1024 else 12 * 1024 * 1024
+    // reconnect_streamed reopens a connection that ended early — right for VOD streams, wrong for
+    // live HLS playlists where each short playlist poll looks like an early EOF to FFmpeg.
+    val lavfReconnect =
+        if (liveStream) {
+            "reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=10"
+        } else {
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=10"
+        }
+    val opts = LinkedHashMap<String, String>()
+    opts["cache"] = "yes"
+    opts["cache-secs"] = aheadBufferSecs.toString()
+    opts["cache-pause"] = "no"
+    opts["cache-pause-initial"] = "no"
+    opts["demuxer-readahead-secs"] = aheadBufferSecs.toString()
+    opts["demuxer-lavf-probesize"] = "32768"
+    opts["demuxer-lavf-analyzeduration"] = "0.05"
+    opts["audio-buffer"] = if (mirrorMode) "0.75" else "0.50"
+    opts["audio-exclusive"] = "no"
+    opts["audio-format"] = "float"
+    opts["audio-normalize-downmix"] = "yes"
+    if (mirrorMode) {
+        opts["audio-pitch-correction"] = "no"
+        opts["ad-lavc-threads"] = "1"
+    } else {
+        opts["audio-resample-linear"] = "no"
+        opts["audio-swresample-o"] = "resampler=soxr,precision=24"
+        opts["dither-depth"] = "auto"
+        opts["gapless-audio"] = "yes"
+        opts["replaygain"] = "track"
+        opts["replaygain-clip"] = "no"
+        opts["volume-max"] = "100"
+    }
+    opts["network-timeout"] = "15"
+    opts["demuxer-max-bytes"] = maxBytes.toString()
+    opts["demuxer-max-back-bytes"] = maxBackBytes.toString()
+    opts["stream-lavf-o"] = lavfReconnect
+    opts["demuxer-lavf-o"] = lavfReconnect
+    return opts
+}
+
+private val MPV_AUDIO_DEVICE_NAME_REGEX = Regex(""""name"\s*:\s*"((?:\\.|[^"\\])*)"""")
+
+/** True when [deviceName] appears as a `"name"` entry inside mpv's `audio-device-list` JSON. */
+internal fun isAudioDeviceAvailableInJson(
+    json: String,
+    deviceName: String,
+): Boolean {
+    if (deviceName == "auto") return true
+    return MPV_AUDIO_DEVICE_NAME_REGEX.findAll(json).any { match ->
+        val raw = match.groupValues[1].replace("""\\""", """\""").replace("""\/""", "/")
+        raw.equals(deviceName, ignoreCase = true)
+    }
+}

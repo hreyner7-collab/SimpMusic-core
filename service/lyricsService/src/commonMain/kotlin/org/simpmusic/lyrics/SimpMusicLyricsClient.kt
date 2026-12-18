@@ -66,8 +66,17 @@ class SimpMusicLyricsClient {
         }
     }
 
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+
     suspend fun getLyrics(videoId: String): Result<List<LyricsResponse>> =
-        runCatching {
+        runCatchingCancellable {
             checkRateLimit()
             lyricsService.findLyricsByVideoId(videoId).bodyOrThrow<List<LyricsResponse>>()
         }
@@ -76,7 +85,7 @@ class SimpMusicLyricsClient {
         videoId: String,
         language: String,
     ): Result<TranslatedLyricsResponse> =
-        runCatching {
+        runCatchingCancellable {
             checkRateLimit()
             if (language.length != 2) {
                 throw IllegalArgumentException("Language code must be a 2-letter code")
@@ -85,7 +94,7 @@ class SimpMusicLyricsClient {
         }
 
     suspend fun insertLyrics(lyricsBody: LyricsBody): Result<LyricsResponse> =
-        runCatching {
+        runCatchingCancellable {
             checkRateLimit()
             if (isInsertingLyrics && insertingLyrics.first == lyricsBody.videoId) {
                 throw IllegalStateException("Already inserting lyrics, please wait until the current operation is complete.")
@@ -103,7 +112,7 @@ class SimpMusicLyricsClient {
         }
 
     suspend fun insertTranslatedLyrics(translatedLyricsBody: TranslatedLyricsBody): Result<TranslatedLyricsResponse> =
-        runCatching {
+        runCatchingCancellable {
             checkRateLimit()
             if (translatedLyricsBody.language.length != 2) {
                 throw IllegalArgumentException("Language code must be a 2-letter code")
@@ -127,7 +136,7 @@ class SimpMusicLyricsClient {
         lyricsId: String,
         upvote: Boolean,
     ): Result<LyricsResponse> =
-        runCatching {
+        runCatchingCancellable {
             checkRateLimit()
             val hmacTimestamp =
                 hmacService.getMacTimestampPair(
@@ -140,7 +149,7 @@ class SimpMusicLyricsClient {
         translatedLyricsId: String,
         upvote: Boolean,
     ): Result<TranslatedLyricsResponse> =
-        runCatching {
+        runCatchingCancellable {
             checkRateLimit()
             val hmacTimestamp =
                 hmacService.getMacTimestampPair(
@@ -153,7 +162,7 @@ class SimpMusicLyricsClient {
         q_track: String,
         q_artist: String,
         duration: Int?,
-    ) = runCatching {
+    ) = runCatchingCancellable {
         val rs =
             lyricsService
                 .searchLrclibLyrics(
@@ -168,7 +177,7 @@ class SimpMusicLyricsClient {
         q_track: String,
         q_artist: String,
         durationSeconds: Int?,
-    ) = runCatching {
+    ) = runCatchingCancellable {
         val rs =
             lyricsService
                 .searchBetterLyrics(
@@ -183,7 +192,7 @@ class SimpMusicLyricsClient {
         name: String,
         limit: Int = 5,
     ): Result<List<AMArtistResource>> =
-        runCatching {
+        runCatchingCancellable {
             val response = lyricsService.searchAMArtist(name, limit)
             if (response.status.value !in 200..299) {
                 throw Exception("AM search failed: ${response.status.value}")
@@ -203,7 +212,7 @@ class SimpMusicLyricsClient {
      * Returns null when the id is not present in the response.
      */
     suspend fun getAMArtist(id: String): Result<AMArtistResource?> =
-        runCatching {
+        runCatchingCancellable {
             val response = lyricsService.getAMArtist(id)
             if (response.status.value !in 200..299) {
                 throw Exception("AM artist fetch failed: ${response.status.value}")
@@ -223,7 +232,7 @@ class SimpMusicLyricsClient {
         query: String,
         limit: Int = 5,
     ): Result<List<AMAlbumResource>> =
-        runCatching {
+        runCatchingCancellable {
             val response = lyricsService.searchAMAlbum(query, limit)
             if (response.status.value !in 200..299) {
                 throw Exception("AM album search failed: ${response.status.value}")
@@ -250,7 +259,7 @@ class SimpMusicLyricsClient {
         query: String,
         limit: Int = 5,
     ): Result<List<AMSongWithAlbum>> =
-        runCatching {
+        runCatchingCancellable {
             val response = lyricsService.searchAMSongs(query, limit)
             if (response.status.value !in 200..299) {
                 throw Exception("AM song search failed: ${response.status.value}")
@@ -295,7 +304,7 @@ class SimpMusicLyricsClient {
         masterUrl: String,
         minWidth: Int,
     ): Result<String?> =
-        runCatching {
+        runCatchingCancellable {
             val response = lyricsService.fetchAMHlsPlaylist(masterUrl)
             if (response.status.value !in 200..299) {
                 throw Exception("AM playlist fetch failed: ${response.status.value}")

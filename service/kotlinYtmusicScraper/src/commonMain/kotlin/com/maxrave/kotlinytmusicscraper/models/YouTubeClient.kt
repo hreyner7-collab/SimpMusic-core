@@ -83,6 +83,8 @@ data class YouTubeClient(
                 clientVersion = "2.20250312.04.00",
                 api_key = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX3",
                 userAgent = USER_AGENT_WEB,
+                referer = "https://www.youtube.com/",
+                xClientName = 1,
             )
 
         val WEB_REMIX =
@@ -92,6 +94,7 @@ data class YouTubeClient(
                 api_key = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30",
                 userAgent = USER_AGENT_WEB,
                 referer = REFERER_YOUTUBE_MUSIC,
+                xClientName = 67,
             )
 
         val WEB_EMBEDDED =
@@ -100,7 +103,8 @@ data class YouTubeClient(
                 clientVersion = "1.20250310.01.00",
                 api_key = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30",
                 userAgent = USER_AGENT_WEB,
-                referer = REFERER_YOUTUBE_MUSIC,
+                referer = "https://www.youtube.com/",
+                xClientName = 56,
             )
 
         val TVHTML5_SIMPLY =
@@ -109,6 +113,7 @@ data class YouTubeClient(
                 clientVersion = "2.0",
                 api_key = "AIzaSyDCU8hByM-4DrUqRUYnGn-3llEO78bcxq8",
                 userAgent = "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15",
+                xClientName = 85,
             )
 
         val TVHTML5 =
@@ -117,6 +122,7 @@ data class YouTubeClient(
                 clientVersion = "7.20250312.16.00",
                 api_key = "AIzaSyDCU8hByM-4DrUqRUYnGn-3llEO78bcxq8",
                 userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                xClientName = 7,
             )
 
         val ANDROID_VR =

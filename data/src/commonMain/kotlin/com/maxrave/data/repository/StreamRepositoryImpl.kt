@@ -26,9 +26,8 @@ import com.maxrave.logger.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.SupervisorJob
@@ -61,11 +60,13 @@ internal class StreamRepositoryImpl(
         private var tidal429Streak: Int = 0
     }
 
-    /** A stream lookup slower than this gets a second, racing attempt. */
-    private val HEDGE_AFTER_MS = 2500L
+    private class InFlightEntry(
+        val deferred: Deferred<Result<Triple<String?, PlayerResponse, MediaType>>>,
+        var waiters: Int = 0,
+    )
 
     private val inFlightMutex = Mutex()
-    private val inFlightPlayers = HashMap<String, Deferred<Result<Triple<String?, PlayerResponse, MediaType>>>>()
+    private val inFlightPlayers = HashMap<String, InFlightEntry>()
 
     private suspend fun playerSingleFlight(
         videoId: String,
@@ -73,76 +74,58 @@ internal class StreamRepositoryImpl(
         preferredAudioLanguage: String?,
     ): Result<Triple<String?, PlayerResponse, MediaType>> {
         val flightKey = "$videoId|$noLogIn|$preferredAudioLanguage"
-        val (deferred, isOwner) =
+        val entry =
             inFlightMutex.withLock {
                 val existing = inFlightPlayers[flightKey]
-                if (existing != null && existing.isActive) {
-                    existing to false
+                if (existing != null && existing.deferred.isActive) {
+                    existing.waiters++
+                    existing
                 } else {
                     val created =
                         backgroundScope.async {
-                            hedged(HEDGE_AFTER_MS) {
-                                val primary =
-                                    youTube.player(
-                                        videoId,
-                                        noLogIn = noLogIn,
-                                        preferredAudioLanguage = preferredAudioLanguage,
-                                    )
-                                if (primary.isSuccess || noLogIn) {
-                                    primary
-                                } else {
-                                    youTube.player(
-                                        videoId,
-                                        noLogIn = true,
-                                        preferredAudioLanguage = preferredAudioLanguage,
-                                    )
-                                }
+                            val primary =
+                                youTube.player(
+                                    videoId,
+                                    noLogIn = noLogIn,
+                                    preferredAudioLanguage = preferredAudioLanguage,
+                                )
+                            if (primary.isSuccess || noLogIn) {
+                                primary
+                            } else {
+                                youTube.player(
+                                    videoId,
+                                    noLogIn = true,
+                                    preferredAudioLanguage = preferredAudioLanguage,
+                                )
                             }
                         }
-                    inFlightPlayers[flightKey] = created
-                    created to true
+                    InFlightEntry(deferred = created, waiters = 1).also {
+                        inFlightPlayers[flightKey] = it
+                    }
                 }
             }
         return try {
             kotlinx.coroutines.withTimeout(22_000L) {
-                deferred.await()
+                entry.deferred.await()
             }
-        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            if (isOwner) deferred.cancel()
+        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
             Result.failure(Exception("Stream resolution timed out for $videoId"))
         } finally {
-            if (isOwner) {
+            withContext(NonCancellable) {
                 inFlightMutex.withLock {
-                    if (inFlightPlayers[flightKey] === deferred) {
-                        inFlightPlayers.remove(flightKey)
+                    entry.waiters--
+                    if (entry.waiters <= 0) {
+                        if (inFlightPlayers[flightKey] === entry) {
+                            inFlightPlayers.remove(flightKey)
+                        }
+                        if (entry.deferred.isActive) {
+                            entry.deferred.cancel()
+                        }
                     }
                 }
             }
         }
     }
-
-    private suspend fun <T> hedged(
-        afterMs: Long,
-        block: suspend () -> Result<T>,
-    ): Result<T> =
-        coroutineScope {
-            val all = listOf(async { block() }, async { delay(afterMs); block() })
-            val pending = all.toMutableList()
-            var last: Result<T>? = null
-            while (pending.isNotEmpty()) {
-                val (done, result) =
-                    select<Pair<Deferred<Result<T>>, Result<T>>> {
-                        pending.forEach { d -> d.onAwait { d to it } }
-                    }
-                pending.remove(done)
-                if (result.isSuccess) {
-                    all.forEach { it.cancel() }
-                    return@coroutineScope result
-                }
-                last = result
-            }
-            last!!
-        }
 
     private val streamCacheMutex = Mutex()
     private val streamUrlCache = LinkedHashMap<String, CachedStreamUrl>(64)
@@ -215,36 +198,65 @@ internal class StreamRepositoryImpl(
             Logger.d("Stream", "now: ${now()}")
             Logger.d("Stream", "isExpired: ${oldFormat.expiredTime.isBefore(now())}")
             if (oldFormat.expiredTime.isBefore(now())) {
-                youTube
-                    .player(videoId)
-                    .onSuccess { triple ->
-                        val response = triple.second
-                        localDataSource.updateNewFormat(
-                            oldFormat.copy(
-                                expiredTime = now().plusSeconds(response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
-                                playbackTrackingVideostatsPlaybackUrl =
-                                    response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
-                                        "https://s.youtube.com",
-                                        "https://music.youtube.com",
-                                    ),
-                                playbackTrackingAtrUrl =
-                                    response.playbackTracking?.atrUrl?.baseUrl?.replace(
-                                        "https://s.youtube.com",
-                                        "https://music.youtube.com",
-                                    ),
-                                playbackTrackingVideostatsWatchtimeUrl =
-                                    response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
-                                        "https://s.youtube.com",
-                                        "https://music.youtube.com",
-                                    ),
-                                cpn = triple.first,
-                            ),
-                        )
-                        Logger.w("UpdateFormat", "Updated format for $videoId")
-                    }.onFailure { throwable ->
-                        if (throwable is kotlinx.coroutines.CancellationException) throw throwable
-                        Logger.w("UpdateFormat", "Skipped format refresh for $videoId: ${throwable.message ?: throwable::class.simpleName}")
+                playerSingleFlight(
+                    videoId = videoId,
+                    noLogIn = false,
+                    preferredAudioLanguage = null,
+                ).onSuccess { triple ->
+                    val response = triple.second
+                    val formats =
+                        buildList {
+                            response.streamingData?.formats?.filter { !it.url.isNullOrEmpty() }?.let(::addAll)
+                            response.streamingData?.adaptiveFormats?.filter { !it.url.isNullOrEmpty() }?.let(::addAll)
+                        }
+                    val freshAudioFormat =
+                        formats.find { it.itag == oldFormat.itag && !youTube.isManifestUrl(it.url.orEmpty()) }
+                            ?: formats.find { it.isAudio && !youTube.isManifestUrl(it.url.orEmpty()) }
+                    val freshAudioUrl = freshAudioFormat?.url
+                    val freshVideoUrl =
+                        if (oldFormat.videoUrl != null) {
+                            formats.find { !it.isAudio && !youTube.isManifestUrl(it.url.orEmpty()) }?.url
+                        } else {
+                            null
+                        }
+                    if (freshAudioUrl.isNullOrBlank()) {
+                        Logger.w("UpdateFormat", "Skipped format refresh for $videoId: no fresh stream URL")
+                        return@onSuccess
                     }
+                    val expiresSec = response.streamingData?.expiresInSeconds?.toLong() ?: 0L
+                    if (expiresSec <= 0L) {
+                        Logger.w("UpdateFormat", "Skipped format refresh for $videoId: invalid expiresInSeconds")
+                        return@onSuccess
+                    }
+                    localDataSource.updateNewFormat(
+                        oldFormat.copy(
+                            itag = freshAudioFormat.itag,
+                            audioUrl = freshAudioUrl,
+                            videoUrl = freshVideoUrl,
+                            expiredTime = now().plusSeconds(expiresSec),
+                            playbackTrackingVideostatsPlaybackUrl =
+                                response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
+                                    "https://s.youtube.com",
+                                    "https://music.youtube.com",
+                                ),
+                            playbackTrackingAtrUrl =
+                                response.playbackTracking?.atrUrl?.baseUrl?.replace(
+                                    "https://s.youtube.com",
+                                    "https://music.youtube.com",
+                                ),
+                            playbackTrackingVideostatsWatchtimeUrl =
+                                response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
+                                    "https://s.youtube.com",
+                                    "https://music.youtube.com",
+                                ),
+                            cpn = triple.first,
+                        ),
+                    )
+                    Logger.w("UpdateFormat", "Updated format for $videoId")
+                }.onFailure { throwable ->
+                    if (throwable is kotlinx.coroutines.CancellationException) throw throwable
+                    Logger.w("UpdateFormat", "Skipped format refresh for $videoId: ${throwable.message ?: throwable::class.simpleName}")
+                }
             }
         }
     }
@@ -317,73 +329,79 @@ internal class StreamRepositoryImpl(
                 }
 
             // Fast race: if the verified 320 kbps stream finishes BEFORE YouTube, emit it immediately!
-            if (parallelHqDeferred != null && !isDownloading) {
-                val ytDeferred =
-                    backgroundScope.async {
+            // Always cancel any unused parallelHqDeferred (or ytDeferred) on exit so no background
+            // extraction leaks when the caller cancels or the other source wins.
+            try {
+                val ytResult =
+                    if (parallelHqDeferred != null && !isDownloading) {
+                        val ytDeferred =
+                            backgroundScope.async {
+                                playerSingleFlight(
+                                    videoId = videoId,
+                                    noLogIn = muxed,
+                                    preferredAudioLanguage = preferredAudioLanguage,
+                                )
+                            }
+                        try {
+                            val hqWinner =
+                                select<com.maxrave.kotlinytmusicscraper.VerifiedHighQualityStream?> {
+                                    parallelHqDeferred.onAwait { it }
+                                    ytDeferred.onAwait { null }
+                                }
+                            if (hqWinner != null) {
+                                ytDeferred.cancel()
+                                markHqCheckedInSession(videoId)
+                                Logger.i(
+                                    "Stream",
+                                    "$videoId: instant parallel 320k win (${hqWinner.sourceName}, ${hqWinner.bitrateBps / 1000} kbps verified, ${hqWinner.contentLength} bytes)",
+                                )
+                                putCachedStreamUrl(streamCacheKey, hqWinner.url, 21_600L)
+                                emit(hqWinner.url)
+                                val dur = localSong?.durationSeconds
+                                backgroundScope.launch {
+                                    runCatching {
+                                        insertNewFormat(
+                                            NewFormatEntity(
+                                                videoId = videoId,
+                                                itag = itag,
+                                                mimeType = hqWinner.mimeType,
+                                                codecs = hqWinner.codecs,
+                                                bitrate = hqWinner.bitrateBps,
+                                                sampleRate = hqWinner.sampleRateHz,
+                                                contentLength = hqWinner.contentLength,
+                                                loudnessDb = null,
+                                                lengthSeconds = dur,
+                                                playbackTrackingVideostatsPlaybackUrl = null,
+                                                playbackTrackingAtrUrl = null,
+                                                playbackTrackingVideostatsWatchtimeUrl = null,
+                                                cpn = null,
+                                                expiredTime = now().plusSeconds(21_600L),
+                                                audioUrl = hqWinner.url,
+                                                videoUrl = null,
+                                                bpm = null,
+                                                musicKey = null,
+                                                keyScale = null,
+                                            ),
+                                        )
+                                    }
+                                }
+                                return@flow
+                            }
+                            // YouTube finished first (or parallelHq returned null); await YouTube result.
+                            ytDeferred.await()
+                        } finally {
+                            if (ytDeferred.isActive) ytDeferred.cancel()
+                        }
+                    } else {
+                        // Deduplicated across concurrent callers per (videoId, noLogIn, preferredAudioLanguage).
                         playerSingleFlight(
                             videoId = videoId,
                             noLogIn = muxed,
                             preferredAudioLanguage = preferredAudioLanguage,
                         )
                     }
-                val hqWinner =
-                    select<com.maxrave.kotlinytmusicscraper.VerifiedHighQualityStream?> {
-                        parallelHqDeferred.onAwait { it }
-                        ytDeferred.onAwait { null }
-                    }
-                if (hqWinner != null) {
-                    markHqCheckedInSession(videoId)
-                    Logger.i(
-                        "Stream",
-                        "$videoId: instant parallel 320k win (${hqWinner.sourceName}, ${hqWinner.bitrateBps / 1000} kbps verified, ${hqWinner.contentLength} bytes)",
-                    )
-                    putCachedStreamUrl(streamCacheKey, hqWinner.url, 21_600L)
-                    emit(hqWinner.url)
-                    val dur = localSong?.durationSeconds
-                    backgroundScope.launch {
-                        runCatching {
-                            insertNewFormat(
-                                NewFormatEntity(
-                                    videoId = videoId,
-                                    itag = itag,
-                                    mimeType = hqWinner.mimeType,
-                                    codecs = hqWinner.codecs,
-                                    bitrate = hqWinner.bitrateBps,
-                                    sampleRate = hqWinner.sampleRateHz,
-                                    contentLength = hqWinner.contentLength,
-                                    loudnessDb = null,
-                                    lengthSeconds = dur,
-                                    playbackTrackingVideostatsPlaybackUrl = null,
-                                    playbackTrackingAtrUrl = null,
-                                    playbackTrackingVideostatsWatchtimeUrl = null,
-                                    cpn = null,
-                                    expiredTime = now().plusSeconds(21_600L),
-                                    audioUrl = hqWinner.url,
-                                    videoUrl = null,
-                                    bpm = null,
-                                    musicKey = null,
-                                    keyScale = null,
-                                ),
-                            )
-                        }
-                        ytDeferred.cancel()
-                    }
-                    return@flow
-                }
-                // YouTube finished first (or parallelHq returned null); continue with ytDeferred result below.
-                val ytResult = ytDeferred.await()
                 ytResult
-            } else {
-                // A lookup that is still running after HEDGE_AFTER_MS is usually stuck on one slow
-                // server or a fallback step, so a second identical request races it; the first success wins.
-                // Deduplicated across concurrent callers per (videoId, noLogIn, preferredAudioLanguage).
-                playerSingleFlight(
-                    videoId = videoId,
-                    noLogIn = muxed,
-                    preferredAudioLanguage = preferredAudioLanguage,
-                )
-            }
-                .onSuccess { data ->
+                    .onSuccess { data ->
                     val response = data.second
                     val isLive = response.videoDetails?.isLive == true
                     LiveStreamRegistry.recordLiveStatus(videoId, isLive)
@@ -533,7 +551,7 @@ internal class StreamRepositoryImpl(
                                 ", expires in ${response.streamingData?.expiresInSeconds}s",
                         )
                     }
-                    val rangeEnd = format?.contentLength?.takeIf { it > 0 && !preferMp4AudioContainer }
+                    val rangeEnd = format?.contentLength?.takeIf { it > 0L && !preferMp4AudioContainer }?.minus(1L)
                     val resolvedUrl =
                         verifiedExternal?.url
                             ?: if (data.first != null) {
@@ -716,9 +734,60 @@ internal class StreamRepositoryImpl(
                     }
                 }.onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
-                    Logger.w("Stream", "Stream unavailable: ${it.message ?: it::class.simpleName}")
-                    emit(null)
+                    val hqFallback =
+                        if (parallelHqDeferred != null) {
+                            kotlinx.coroutines.withTimeoutOrNull(2_600L) { parallelHqDeferred.await() }
+                        } else {
+                            null
+                        }
+                    if (hqFallback != null) {
+                        markHqCheckedInSession(videoId)
+                        Logger.i(
+                            "Stream",
+                            "$videoId: fallback 320k win after YouTube failure (${hqFallback.sourceName}, ${hqFallback.bitrateBps / 1000} kbps verified, ${hqFallback.contentLength} bytes)",
+                        )
+                        if (!isDownloading && !isVideo && !muxed) {
+                            putCachedStreamUrl(streamCacheKey, hqFallback.url, 21_600L)
+                        }
+                        emit(hqFallback.url)
+                        val dur = localSong?.durationSeconds
+                        backgroundScope.launch {
+                            runCatching {
+                                insertNewFormat(
+                                    NewFormatEntity(
+                                        videoId = videoId,
+                                        itag = itag,
+                                        mimeType = hqFallback.mimeType,
+                                        codecs = hqFallback.codecs,
+                                        bitrate = hqFallback.bitrateBps,
+                                        sampleRate = hqFallback.sampleRateHz,
+                                        contentLength = hqFallback.contentLength,
+                                        loudnessDb = null,
+                                        lengthSeconds = dur,
+                                        playbackTrackingVideostatsPlaybackUrl = null,
+                                        playbackTrackingAtrUrl = null,
+                                        playbackTrackingVideostatsWatchtimeUrl = null,
+                                        cpn = null,
+                                        expiredTime = now().plusSeconds(21_600L),
+                                        audioUrl = hqFallback.url,
+                                        videoUrl = null,
+                                        bpm = null,
+                                        musicKey = null,
+                                        keyScale = null,
+                                    ),
+                                )
+                            }
+                        }
+                    } else {
+                        Logger.w("Stream", "Stream unavailable: ${it.message ?: it::class.simpleName}")
+                        emit(null)
+                    }
                 }
+            } finally {
+                if (parallelHqDeferred?.isActive == true) {
+                    parallelHqDeferred.cancel()
+                }
+            }
         }.flowOn(Dispatchers.IO)
 
     override fun initPlayback(
@@ -809,18 +878,48 @@ internal class StreamRepositoryImpl(
 
     override suspend fun invalidateFormat(videoId: String) {
         withContext(Dispatchers.IO) {
-            youTube.invalidateExtractor()
+            var cachedYoutubeUrl: String? = null
             streamCacheMutex.withLock {
                 val prefix = "$videoId|"
                 val keysToRemove = streamUrlCache.keys.filter { it.startsWith(prefix) }
-                keysToRemove.forEach { streamUrlCache.remove(it) }
+                keysToRemove.forEach { key ->
+                    val removed = streamUrlCache.remove(key)
+                    if (cachedYoutubeUrl == null && removed != null && isYouTubeStreamUrl(removed.url)) {
+                        cachedYoutubeUrl = removed.url
+                    }
+                }
             }
-            localDataSource.getNewFormat(videoId)?.let { format ->
+            val existingFormat = localDataSource.getNewFormat(videoId)
+            val candidateUrl =
+                cachedYoutubeUrl
+                    ?: existingFormat
+                        ?.takeIf { !it.expiredTime.isBefore(now()) }
+                        ?.let { fmt ->
+                            listOfNotNull(fmt.audioUrl, fmt.videoUrl).firstOrNull(::isYouTubeStreamUrl)
+                        }
+            // Only invalidate the shared JS cipher decoder when a fresh YouTube URL actually
+            // fails a 403 probe — never on JioSaavn drops, bot-checks, or missing/expired cache.
+            if (candidateUrl != null &&
+                kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                    runCatching { youTube.is403Url(candidateUrl) }.getOrDefault(false)
+                } == true
+            ) {
+                youTube.invalidateExtractor()
+            }
+            existingFormat?.let { format ->
                 Logger.d("Stream", "Invalidating cached format for $videoId")
                 localDataSource.updateNewFormat(
-                    format.copy(expiredTime = now().plusSeconds(-1)),
+                    format.copy(
+                        audioUrl = null,
+                        videoUrl = null,
+                        expiredTime = now().plusSeconds(-1),
+                    ),
                 )
             }
         }
     }
+
+    private fun isYouTubeStreamUrl(url: String): Boolean =
+        url.contains("googlevideo.com", ignoreCase = true) ||
+            url.contains("youtube.com", ignoreCase = true)
 }

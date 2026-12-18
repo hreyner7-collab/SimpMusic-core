@@ -9,6 +9,9 @@ import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.ANDROID
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.IOS
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.TVHTML5
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.TVHTML5_SIMPLY
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB_EMBEDDED
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB_REMIX
 import com.maxrave.kotlinytmusicscraper.models.YouTubeLocale
 import com.maxrave.kotlinytmusicscraper.models.body.AccountMenuBody
@@ -28,6 +31,7 @@ import com.maxrave.kotlinytmusicscraper.models.body.PlayerBody
 import com.maxrave.kotlinytmusicscraper.models.body.SearchBody
 import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 import com.maxrave.kotlinytmusicscraper.models.response.RemoteConfig
+import com.maxrave.kotlinytmusicscraper.utils.normalizeCookieString
 import com.maxrave.kotlinytmusicscraper.utils.parseCookieString
 import com.maxrave.kotlinytmusicscraper.utils.sha1
 import com.maxrave.ktorext.curl.CurlLogger
@@ -39,6 +43,7 @@ import io.ktor.client.engine.ProxyConfig
 import io.ktor.client.plugins.ClientRequestException
 import io.ktor.client.plugins.HttpRedirect
 import io.ktor.client.plugins.HttpResponseValidator
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.compression.ContentEncoding
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.defaultRequest
@@ -74,6 +79,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
@@ -89,6 +96,7 @@ import okio.Path.Companion.toPath
 import okio.SYSTEM
 import okio.buffer
 import okio.use
+import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 
 private const val TAG = "YouTubeScraperClient"
@@ -106,17 +114,52 @@ class Ytmusic {
             encodeDefaults = true
         }
     private var httpClient = createClient()
+    private val clientMutex = Mutex()
     private var downloadClient: HttpClient? = null
     private var externalAudioClient: HttpClient? = null
+    private var probeClient: HttpClient? = null
 
-    private fun getExternalAudioClient(): HttpClient =
-        externalAudioClient ?: HttpClient(getEngine()) {
-            expectSuccess = false
-            install(HttpRedirect) {
-                checkHttpMethod = false
-                allowHttpsDowngrade = true
-            }
-        }.also { externalAudioClient = it }
+    private suspend fun getExternalAudioClient(): HttpClient =
+        clientMutex.withLock {
+            externalAudioClient ?: HttpClient(getEngine()) {
+                expectSuccess = false
+                install(HttpTimeout) {
+                    connectTimeoutMillis = 2_500L
+                    socketTimeoutMillis = 3_500L
+                    requestTimeoutMillis = 3_500L
+                }
+                install(HttpRedirect) {
+                    checkHttpMethod = false
+                    allowHttpsDowngrade = true
+                }
+                if (proxy != null) {
+                    engine {
+                        proxy = this@Ytmusic.proxy
+                    }
+                }
+            }.also { externalAudioClient = it }
+        }
+
+    private suspend fun getProbeClient(): HttpClient =
+        clientMutex.withLock {
+            probeClient ?: HttpClient(getEngine()) {
+                expectSuccess = false
+                install(HttpTimeout) {
+                    connectTimeoutMillis = 3_000L
+                    socketTimeoutMillis = 3_500L
+                    requestTimeoutMillis = 4_000L
+                }
+                install(HttpRedirect) {
+                    checkHttpMethod = false
+                    allowHttpsDowngrade = true
+                }
+                if (proxy != null) {
+                    engine {
+                        proxy = this@Ytmusic.proxy
+                    }
+                }
+            }.also { probeClient = it }
+        }
 
     private fun getDownloadClient(): HttpClient =
         downloadClient ?: HttpClient(getEngine()) {
@@ -124,6 +167,11 @@ class Ytmusic {
             install(HttpRedirect) {
                 checkHttpMethod = false
                 allowHttpsDowngrade = true
+            }
+            if (proxy != null) {
+                engine {
+                    proxy = this@Ytmusic.proxy
+                }
             }
             // Disable logging for download - significantly improves performance
             // Note: Don't install Logging plugin for download client
@@ -142,8 +190,8 @@ class Ytmusic {
     var cookie: String? = null
         set(value) {
             field = value
-            cookieMap = if (value == null) emptyMap() else parseCookieString(value)
-            extractor.logIn(value)
+            cookieMap = if (value.isNullOrBlank()) emptyMap() else parseCookieString(value)
+            extractor.logIn(value?.takeIf { it.isNotBlank() }?.let(::normalizeCookieString))
         }
 
     var pageId: String? = null
@@ -168,6 +216,12 @@ class Ytmusic {
             field = value
             httpClient.close()
             httpClient = createClient()
+            externalAudioClient?.let { runCatching { it.close() } }
+            externalAudioClient = null
+            probeClient?.let { runCatching { it.close() } }
+            probeClient = null
+            downloadClient?.let { runCatching { it.close() } }
+            downloadClient = null
         }
 
     private val extractor = Extractor()
@@ -232,6 +286,19 @@ class Ytmusic {
 
     internal fun HttpRequestBuilder.mask(value: String = "*") = header("X-Goog-FieldMask", value)
 
+    private fun isMainYouTubeClient(client: YouTubeClient): Boolean =
+        client == WEB || client == TVHTML5 || client == TVHTML5_SIMPLY || client == WEB_EMBEDDED
+
+    private fun innertubeEndpoint(
+        client: YouTubeClient,
+        endpoint: String,
+    ): String =
+        if (isMainYouTubeClient(client)) {
+            "https://www.youtube.com/youtubei/v1/$endpoint"
+        } else {
+            endpoint
+        }
+
     @OptIn(ExperimentalTime::class)
     private fun HttpRequestBuilder.ytClient(
         client: YouTubeClient,
@@ -239,29 +306,33 @@ class Ytmusic {
         isUsingReferer: Boolean = true,
         customCookie: String? = null,
     ) {
+        val origin = if (isMainYouTubeClient(client)) "https://www.youtube.com" else "https://music.youtube.com"
         contentType(ContentType.Application.Json)
         headers {
             append("X-Goog-Api-Format-Version", "1")
             append("X-YouTube-Client-Name", "${client.xClientName ?: 1}")
             append("X-YouTube-Client-Version", client.clientVersion)
-            append("X-Goog-Authuser", authUser.toString())
-            pageId?.let {
-                append("X-Goog-Pageid", it)
-            }
-            append("x-origin", "https://music.youtube.com")
-            if (client.referer != null && isUsingReferer) {
-                append("Referer", client.referer)
+            append("Origin", origin)
+            append("x-origin", origin)
+            if (isUsingReferer) {
+                append("Referer", client.referer ?: "$origin/")
             }
             if (setLogin) {
-                val cookie = customCookie ?: this@Ytmusic.cookie
-                cookie?.let { cookie ->
-                    append("Cookie", cookie)
-                    if ("SAPISID" !in cookieMap || "__Secure-3PAPISID" !in cookieMap) return@let
-                    val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds / 1000
-                    val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"]
-                    val sapisidHash = sha1("$currentTime $sapisidCookie https://music.youtube.com")
-                    Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
-                    append("Authorization", "SAPISIDHASH ${currentTime}_$sapisidHash")
+                val effectiveCookie = customCookie ?: this@Ytmusic.cookie
+                if (!effectiveCookie.isNullOrBlank()) {
+                    append("X-Goog-Authuser", authUser.toString())
+                    pageId?.let {
+                        append("X-Goog-Pageid", it)
+                    }
+                    append("Cookie", effectiveCookie)
+                    val map = if (customCookie != null) parseCookieString(customCookie) else cookieMap
+                    val sapisidCookie = map["SAPISID"] ?: map["__Secure-3PAPISID"]
+                    if (sapisidCookie != null) {
+                        val currentTime = Clock.System.now().epochSeconds
+                        val sapisidHash = sha1("$currentTime $sapisidCookie $origin")
+                        Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
+                        append("Authorization", "SAPISIDHASH ${currentTime}_$sapisidHash")
+                    }
                 }
             }
         }
@@ -271,16 +342,18 @@ class Ytmusic {
 
     @OptIn(ExperimentalTime::class)
     internal fun getAuthorizationHeader(): String? =
-        cookie?.let { cookie ->
-            if ("SAPISID" !in cookieMap || "__Secure-3PAPISID" !in cookieMap) null
-            val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds / 1000
-            val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"]
+        cookie?.takeIf { it.isNotBlank() }?.let {
+            val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"] ?: return@let null
+            val currentTime = Clock.System.now().epochSeconds
             val sapisidHash = sha1("$currentTime $sapisidCookie https://music.youtube.com")
             Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
             "SAPISIDHASH ${currentTime}_$sapisidHash"
         }
 
-    fun getNewPipePlayer(videoId: String): List<Pair<Int, String>> = extractor.newPipePlayer(videoId)
+    fun getNewPipePlayer(
+        videoId: String,
+        noLogIn: Boolean = false,
+    ): List<Pair<Int, String>> = extractor.newPipePlayer(videoId, noLogIn)
 
     fun invalidateExtractor() = extractor.invalidateDecoder()
 
@@ -485,21 +558,31 @@ class Ytmusic {
      * `206` to 1-byte `bytes=0-0` and `200` to `HEAD` on unauthenticated `c=IOS` URLs that then
      * reject real playback chunks with `403 Forbidden`, so a 1-byte or HEAD check is not sufficient.
      */
-    suspend fun test403Error(url: String): Boolean =
+    suspend fun test403Error(
+        url: String,
+        userAgent: String? = null,
+    ): Boolean =
         try {
-            var ok = false
-            httpClient
-                .prepareRequest {
-                    url(url)
-                    header(HttpHeaders.Range, "bytes=0-65535")
-                }.execute { res ->
-                    if (res.status.value in 200..299) {
-                        val packet = res.bodyAsChannel().readRemaining(2048L)
-                        val bytes = packet.readByteArray()
-                        ok = bytes.size >= 64
+            withTimeoutOrNull(3_500L) {
+                var ok = false
+                getProbeClient()
+                    .prepareRequest {
+                        url(url)
+                        header(HttpHeaders.Range, "bytes=0-65535")
+                        if (!userAgent.isNullOrBlank()) {
+                            header(HttpHeaders.UserAgent, userAgent)
+                        }
+                    }.execute { res ->
+                        if (res.status.value in 200..299) {
+                            val packet = res.bodyAsChannel().readRemaining(2048L)
+                            val bytes = packet.readByteArray()
+                            ok = bytes.size >= 64
+                        }
                     }
-                }
-            ok
+                ok
+            } ?: false
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
         } catch (_: Throwable) {
             false
         }
@@ -510,8 +593,9 @@ class Ytmusic {
         playlistId: String?,
         cpn: String?,
         signatureTimestamp: Int? = null,
-    ) = httpClient.post("player") {
-        ytClient(client, setLogin = true)
+        setLogin: Boolean = true,
+    ) = httpClient.post(innertubeEndpoint(client, "player")) {
+        ytClient(client, setLogin = setLogin)
         setBody(
             PlayerBody(
                 context =
@@ -883,7 +967,7 @@ class Ytmusic {
         index: Int?,
         params: String?,
         continuation: String? = null,
-    ) = httpClient.post("next") {
+    ) = httpClient.post(innertubeEndpoint(client, "next")) {
         ytClient(client, setLogin = true)
         setBody(
             NextBody(
@@ -967,6 +1051,8 @@ class Ytmusic {
     }
 
     suspend fun getSwJsData() = httpClient.get("https://music.youtube.com/sw.js_data")
+
+    suspend fun getYouTubeSwJsData() = httpClient.get("https://www.youtube.com/sw.js_data")
 
     suspend fun accountMenu(
         customCookie: String? = null,

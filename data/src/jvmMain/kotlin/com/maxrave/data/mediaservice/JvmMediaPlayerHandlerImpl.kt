@@ -45,6 +45,7 @@ import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
 import com.maxrave.domain.data.player.ReverbEffect
 import com.maxrave.domain.data.player.ReverbPreset
+import com.maxrave.domain.extension.isBefore
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.toGenericMediaItem
@@ -119,6 +120,7 @@ import org.simpmusic.nowplayingcenter.NPYC
 import org.simpmusic.nowplayingcenter.domain.NowPlayingListener
 import org.simpmusic.nowplayingcenter.domain.Platform
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.cos
@@ -141,6 +143,8 @@ private const val SMOOTH_SNAP_MS = 1_000L
 // it. A second still serves what reads the ticks off screen: SponsorBlock (a skip can now land up to
 // a second late), the watch-time pings, the 5 s position save and the scrobbler.
 private const val OFF_SCREEN_TICK_MS = 1_000L
+
+private const val MAX_CONSECUTIVE_ERROR_SKIPS = 3
 
 class JvmMediaPlayerHandlerImpl(
     private val dataStoreManager: DataStoreManager,
@@ -186,11 +190,17 @@ class JvmMediaPlayerHandlerImpl(
 
     private fun smoothedPosition(rawMs: Long): Long {
         val playing = _controlState.value.isPlaying
+        val currentUiState = _simpleMediaState.value
+        val isBufferingUi =
+            player.playbackState == PlayerConstants.STATE_BUFFERING ||
+                currentUiState is SimpleMediaState.Loading ||
+                currentUiState is SimpleMediaState.Buffering
         val nowNanos = System.nanoTime()
         val resync =
             !playing ||
+                isBufferingUi ||
                 smoothAnchorMs < 0L ||
-                rawMs < 0L ||
+                rawMs <= 0L ||
                 kotlin.math.abs(rawMs - smoothLastPublishedMs) > SMOOTH_SNAP_MS
         if (resync) {
             smoothAnchorMs = rawMs
@@ -357,6 +367,38 @@ class JvmMediaPlayerHandlerImpl(
     @Volatile
     private var blockedSkipStreak: Int = 0
 
+    @Volatile
+    private var endlessQueueEnabled: Boolean = false
+
+    @Volatile
+    private var saveStateOfPlaybackEnabled: Boolean = false
+
+    @Volatile
+    private var lastRawPositionMs: Long = 0L
+
+    @Volatile
+    private var pendingRestoreSeekMediaId: String? = null
+
+    @Volatile
+    private var pendingRestoreSeekMs: Long = 0L
+
+    private val consecutiveErrorSkips = AtomicInteger(0)
+
+    @Volatile
+    private var lastErrorMediaId: String? = null
+
+    private var errorAutoSkipJob: Job? = null
+
+    private var initPlaybackJob: Job? = null
+
+    private var nypcNowPlayingJob: Job? = null
+
+    private var nypcButtonsJob: Job? = null
+
+    private var nypcDurationJob: Job? = null
+
+    private val watchTimeLock = Any()
+
     /** How long the sleep timer spends ramping the volume down before it stops playback. */
     private val sleepFadeDurationMs = 5_000L
 
@@ -389,10 +431,14 @@ class JvmMediaPlayerHandlerImpl(
     private var getRelatedJob: Job? = null
     private var loadMoreJob: Job? = null
     private var toggleRadioJob: Job? = null
+    private var shufflePlaylistJob: Job? = null
     private val loadMediaItemGeneration = AtomicLong(0L)
     private val restoreQueueMutex = Mutex()
 
-    private fun cancelQueueLoadingJobs(cancelToggleRadio: Boolean = true) {
+    private fun cancelQueueLoadingJobs(
+        cancelToggleRadio: Boolean = true,
+        cancelShufflePlaylist: Boolean = true,
+    ) {
         loadJob?.cancel()
         loadJob = null
         getRelatedJob?.cancel()
@@ -402,6 +448,10 @@ class JvmMediaPlayerHandlerImpl(
         if (cancelToggleRadio) {
             toggleRadioJob?.cancel()
             toggleRadioJob = null
+        }
+        if (cancelShufflePlaylist) {
+            shufflePlaylistJob?.cancel()
+            shufflePlaylistJob = null
         }
     }
 
@@ -571,7 +621,18 @@ class JvmMediaPlayerHandlerImpl(
             }
         }
         _nowPlaying.value = player.currentMediaItem
-        if (runBlocking { dataStoreManager.saveStateOfPlayback.first() } == TRUE) {
+        saveStateOfPlaybackEnabled = runBlocking { dataStoreManager.saveStateOfPlayback.first() } == TRUE
+        backgroundScope.launch {
+            dataStoreManager.saveStateOfPlayback.collectLatest { value ->
+                saveStateOfPlaybackEnabled = value == TRUE
+            }
+        }
+        backgroundScope.launch {
+            dataStoreManager.endlessQueue.collectLatest { value ->
+                endlessQueueEnabled = value == TRUE
+            }
+        }
+        if (saveStateOfPlaybackEnabled) {
             Logger.d(TAG, "SaveStateOfPlayback TRUE")
             val shuffleKey = runBlocking { dataStoreManager.shuffleKey.first() }
             val repeatKey = runBlocking { dataStoreManager.repeatKey.first() }
@@ -587,8 +648,8 @@ class JvmMediaPlayerHandlerImpl(
             player.shuffleModeEnabled = restoredShuffle
             player.repeatMode = restoredRepeatMode
             // Ensure controlState is in sync after restore, regardless of listener callbacks
-            _controlState.value =
-                _controlState.value.copy(
+            _controlState.update {
+                it.copy(
                     isShuffle = restoredShuffle,
                     repeatState =
                         when (restoredRepeatMode) {
@@ -597,6 +658,7 @@ class JvmMediaPlayerHandlerImpl(
                             else -> RepeatState.None
                         },
                 )
+            }
         }
         player.volume = runBlocking { dataStoreManager.playerVolume.first() }
         mayBeRestoreQueue()
@@ -632,9 +694,12 @@ class JvmMediaPlayerHandlerImpl(
         coroutineScope.launch {
             val controlStateJob =
                 launch {
-                    controlState.collectLatest {
-                        updateNotification()
-                    }
+                    controlState
+                        .map { Triple(it.isLiked, it.repeatState, it.isShuffle) }
+                        .distinctUntilChanged()
+                        .collectLatest {
+                            updateNotification()
+                        }
                 }
             val sponsorBlockCategoriesJob =
                 launch {
@@ -685,7 +750,7 @@ class JvmMediaPlayerHandlerImpl(
                 launch {
                     format.collectLatest { formatTemp ->
                         if (dataStoreManager.sendBackToGoogle.first() == TRUE) {
-                            if (formatTemp != null) {
+                            if (formatTemp != null && !formatTemp.expiredTime.isBefore(now())) {
                                 println("format in viewModel: $formatTemp")
                                 Logger.d(TAG, "Collect format ${formatTemp.videoId}")
                                 Logger.w(TAG, "Format expire at ${formatTemp.expiredTime}")
@@ -865,7 +930,8 @@ class JvmMediaPlayerHandlerImpl(
                             val thumbUrl =
                                 Regex("=w\\d+-h\\d+").replace(
                                     track?.thumbnails?.lastOrNull()?.url
-                                        ?: "http://i.ytimg.com/vi/${track?.videoId}/maxresdefault.jpg",
+                                        ?: mediaItem.metadata.artworkUri
+                                        ?: "http://i.ytimg.com/vi/$videoId/maxresdefault.jpg",
                                     "=w544-h544",
                                 )
                             val newSong =
@@ -888,13 +954,25 @@ class JvmMediaPlayerHandlerImpl(
                     updateDiscordRpc(song)
                     // Launched separately: "now playing" is a network round trip, and this job
                     // still has the rest of the track state to publish.
-                    coroutineScope.launch { lastfmScrobbler.onTrackStarted(song) }
-                    nypc?.setNowPlaying(
-                        song.title,
-                        song.artistName?.joinToString(", ") ?: "",
-                        song.albumName ?: "",
-                        song.thumbnails,
-                    )
+                    coroutineScope.launch {
+                        runCatching { lastfmScrobbler.onTrackStarted(song) }
+                    }
+                    nypcNowPlayingJob?.cancel()
+                    nypcNowPlayingJob =
+                        backgroundScope.launch {
+                            runCatching {
+                                nypc?.setNowPlaying(
+                                    song.title,
+                                    song.artistName?.joinToString(", ") ?: "",
+                                    song.albumName ?: "",
+                                    song.thumbnails,
+                                )
+                            }.onFailure { e ->
+                                if (e !is CancellationException) {
+                                    Logger.w(TAG, "nypc.setNowPlaying failed: ${e.message}")
+                                }
+                            }
+                        }
                     updateMacOSNowPlayingInfo(song)
                 }
                 songEntityJob?.cancel()
@@ -935,20 +1013,22 @@ class JvmMediaPlayerHandlerImpl(
 
     private fun getSkipSegments(videoId: String) {
         _skipSegments.value = null
-        coroutineScope.launch {
-            streamRepository.getSkipSegments(videoId).collect { response ->
-                when (response) {
-                    is Resource.Success -> {
-                        _skipSegments.value = response.data
-                    }
+        getSkipSegmentsJob?.cancel()
+        getSkipSegmentsJob =
+            coroutineScope.launch {
+                streamRepository.getSkipSegments(videoId).collect { response ->
+                    when (response) {
+                        is Resource.Success -> {
+                            _skipSegments.value = response.data
+                        }
 
-                    is Resource.Error -> {
-                        Logger.e(TAG, "getSkipSegments: ${response.message}")
-                        _skipSegments.value = null
+                        is Resource.Error -> {
+                            Logger.e(TAG, "getSkipSegments: ${response.message}")
+                            _skipSegments.value = null
+                        }
                     }
                 }
             }
-        }
     }
 
     private fun getFormat(mediaId: String?) {
@@ -974,98 +1054,153 @@ class JvmMediaPlayerHandlerImpl(
         watchTime: String?,
         cpn: String?,
     ) {
+        initPlaybackJob?.cancel()
         jobWatchtime?.cancel()
-        coroutineScope.launch {
-            if (playback != null && atr != null && watchTime != null && cpn != null) {
-                watchTimeList = arrayListOf()
-                streamRepository
-                    .initPlayback(playback, atr, watchTime, cpn, queueData.value.data.playlistId)
-                    .collect {
-                        if (it.first == 204) {
-                            Logger.d("Check initPlayback", "Success")
-                            watchTimeList.add(0f)
-                            watchTimeList.add(5.54f)
-                            watchTimeList.add(it.second)
-                            updateWatchTime()
-                        }
+        initPlaybackJob =
+            coroutineScope.launch {
+                if (playback != null && atr != null && watchTime != null && cpn != null) {
+                    synchronized(watchTimeLock) {
+                        watchTimeList = arrayListOf()
                     }
+                    streamRepository
+                        .initPlayback(playback, atr, watchTime, cpn, queueData.value.data.playlistId)
+                        .collect {
+                            if (it.first == 204) {
+                                Logger.d("Check initPlayback", "Success")
+                                synchronized(watchTimeLock) {
+                                    watchTimeList.add(0f)
+                                    watchTimeList.add(5.54f)
+                                    watchTimeList.add(it.second)
+                                }
+                                updateWatchTime()
+                            }
+                        }
+                }
             }
-        }
     }
 
     private fun updateWatchTime() {
-        coroutineScope.launch {
-            jobWatchtime =
-                launch {
-                    simpleMediaState.collect { state ->
-                        if (state is SimpleMediaState.Progress) {
-                            val value = state.progress
-                            if (value > 0 && watchTimeList.isNotEmpty()) {
-                                val second = (value / 1000).toFloat()
-                                if (second in watchTimeList.last()..watchTimeList.last() + 1.2f) {
-                                    val watchTimeUrl =
-                                        _format.value?.playbackTrackingVideostatsWatchtimeUrl
-                                    val cpn = _format.value?.cpn
-                                    if (second + 20.23f < (player.duration / 1000).toFloat()) {
-                                        watchTimeList.add(second + 20.23f)
-                                        if (watchTimeUrl != null && cpn != null) {
-                                            streamRepository
-                                                .updateWatchTime(
-                                                    watchTimeUrl,
-                                                    watchTimeList,
-                                                    cpn,
-                                                    queueData.value.data.playlistId,
-                                                ).collect { response ->
-                                                    if (response == 204) {
-                                                        Logger.d("Check updateWatchTime", "Success")
-                                                    }
-                                                }
+        jobWatchtime?.cancel()
+        jobWatchtime =
+            coroutineScope.launch {
+                simpleMediaState.collect { state ->
+                    if (state is SimpleMediaState.Progress) {
+                        val value = state.progress
+                        if (value > 0) {
+                            val second = (value / 1000).toFloat()
+                            val lastMark = synchronized(watchTimeLock) { watchTimeList.lastOrNull() }
+                            if (lastMark != null && second in lastMark..lastMark + 1.2f) {
+                                val watchTimeUrl =
+                                    _format.value?.playbackTrackingVideostatsWatchtimeUrl
+                                val cpn = _format.value?.cpn
+                                if (second + 20.23f < (player.duration / 1000).toFloat()) {
+                                    val snapshot =
+                                        synchronized(watchTimeLock) {
+                                            watchTimeList.add(second + 20.23f)
+                                            ArrayList(watchTimeList)
                                         }
-                                    } else {
-                                        watchTimeList.clear()
-                                        if (watchTimeUrl != null && cpn != null) {
-                                            streamRepository
-                                                .updateWatchTimeFull(
-                                                    watchTimeUrl,
-                                                    cpn,
-                                                    queueData.value.data.playlistId,
-                                                ).collect { response ->
-                                                    if (response == 204) {
-                                                        Logger.d("Check updateWatchTimeFull", "Success")
-                                                    }
+                                    if (watchTimeUrl != null && cpn != null) {
+                                        streamRepository
+                                            .updateWatchTime(
+                                                watchTimeUrl,
+                                                snapshot,
+                                                cpn,
+                                                queueData.value.data.playlistId,
+                                            ).collect { response ->
+                                                if (response == 204) {
+                                                    Logger.d("Check updateWatchTime", "Success")
                                                 }
-                                        }
+                                            }
                                     }
-                                    Logger.w("Check updateWatchTime", watchTimeList.toString())
+                                    Logger.w("Check updateWatchTime", snapshot.toString())
+                                } else {
+                                    synchronized(watchTimeLock) {
+                                        watchTimeList.clear()
+                                    }
+                                    if (watchTimeUrl != null && cpn != null) {
+                                        streamRepository
+                                            .updateWatchTimeFull(
+                                                watchTimeUrl,
+                                                cpn,
+                                                queueData.value.data.playlistId,
+                                            ).collect { response ->
+                                                if (response == 204) {
+                                                    Logger.d("Check updateWatchTimeFull", "Success")
+                                                }
+                                            }
+                                    }
+                                    Logger.w("Check updateWatchTime", "[]")
                                 }
                             }
                         }
                     }
                 }
-            jobWatchtime?.join()
-        }
+            }
+    }
+
+    private fun updateNypcButtons(
+        isPlaying: Boolean,
+        canGoNext: Boolean,
+        canGoPrevious: Boolean,
+    ) {
+        if (nypc == null) return
+        nypcButtonsJob?.cancel()
+        nypcButtonsJob =
+            backgroundScope.launch {
+                runCatching {
+                    nypc.setButtonEnabled(
+                        isPlaying = isPlaying,
+                        canGoNext = canGoNext,
+                        canGoPrevious = canGoPrevious,
+                    )
+                }.onFailure { e ->
+                    if (e !is CancellationException) {
+                        Logger.w(TAG, "nypc.setButtonEnabled failed: ${e.message}")
+                    }
+                }
+            }
+    }
+
+    private fun updateNypcDuration(durationMs: Long) {
+        if (nypc == null || durationMs <= 0L) return
+        nypcDurationJob?.cancel()
+        nypcDurationJob =
+            backgroundScope.launch {
+                runCatching {
+                    nypc.setDuration(durationMs)
+                }.onFailure { e ->
+                    if (e !is CancellationException) {
+                        Logger.w(TAG, "nypc.setDuration failed: ${e.message}")
+                    }
+                }
+            }
     }
 
     private fun updateNextPreviousTrackAvailability() {
-        _controlState.value =
-            _controlState.value.copy(
-                isNextAvailable = player.hasNextMediaItem(),
-                // On the first track of the queue Previous restarts it, so the button stays usable there,
-                // except under Repeat All in a radio or a mix, where it would wrap round to the end of a
-                // queue that keeps loading more.
-                isPreviousAvailable =
-                    (player.hasPreviousMediaItem() || currentOrderIndex() == 0) &&
-                        !(
-                            player.repeatMode == PlayerConstants.REPEAT_MODE_ALL &&
-                                currentOrderIndex() == 0 &&
-                                queueData.value.data.playlistId?.isEndlessQueueId() == true
-                        ),
-            )
-        coroutineScope.launch {
-            nypc?.setButtonEnabled(
-                isPlaying = controlState.value.isPlaying,
-                canGoNext = controlState.value.isNextAvailable,
-                canGoPrevious = controlState.value.isPreviousAvailable,
+        val nextAvailable = player.hasNextMediaItem()
+        val prevAvailable =
+            (player.hasPreviousMediaItem() || currentOrderIndex() == 0) &&
+                !(
+                    player.repeatMode == PlayerConstants.REPEAT_MODE_ALL &&
+                        currentOrderIndex() == 0 &&
+                        queueData.value.data.playlistId?.isEndlessQueueId() == true
+                )
+        var snapshot: ControlState? = null
+        _controlState.update { state ->
+            state
+                .copy(
+                    isNextAvailable = nextAvailable,
+                    // On the first track of the queue Previous restarts it, so the button stays usable there,
+                    // except under Repeat All in a radio or a mix, where it would wrap round to the end of a
+                    // queue that keeps loading more.
+                    isPreviousAvailable = prevAvailable,
+                ).also { snapshot = it }
+        }
+        snapshot?.let {
+            updateNypcButtons(
+                isPlaying = it.isPlaying,
+                canGoNext = it.isNextAvailable,
+                canGoPrevious = it.isPreviousAvailable,
             )
         }
         updateMacOSCommandsEnabled()
@@ -1074,11 +1209,14 @@ class JvmMediaPlayerHandlerImpl(
     private fun addMediaItemNotSet(
         mediaItem: GenericMediaItem,
         index: Int? = null,
+        notifyAvailability: Boolean = true,
     ) {
         index?.let {
             player.addMediaItem(it, mediaItem)
         } ?: player.addMediaItem(mediaItem)
-        updateNextPreviousTrackAvailability()
+        if (notifyAvailability) {
+            updateNextPreviousTrackAvailability()
+        }
     }
 
     private fun moveMediaItem(
@@ -1104,29 +1242,15 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     private fun updateNotification() {
-        updateNotificationJob?.cancel()
-        updateNotificationJob =
-            coroutineScope.launch {
-                var id = (player.currentMediaItem?.mediaId ?: "")
-                if (id.contains("Video")) {
-                    id = id.removePrefix("Video")
-                }
-                val liked =
-                    songRepository
-                        .getSongById(id)
-                        .singleOrNull()
-                        ?.liked ?: false
-                Logger.w("Check liked", liked.toString())
-                _controlState.value = _controlState.value.copy(isLiked = liked)
-                onUpdateNotification.invoke(
-                    listOf(
-                        GenericCommandButton.Like(liked),
-                        GenericCommandButton.Repeat(repeatState = _controlState.value.repeatState),
-                        GenericCommandButton.Radio,
-                        GenericCommandButton.Shuffle(isShuffled = _controlState.value.isShuffle),
-                    ),
-                )
-            }
+        val state = _controlState.value
+        onUpdateNotification.invoke(
+            listOf(
+                GenericCommandButton.Like(state.isLiked),
+                GenericCommandButton.Repeat(repeatState = state.repeatState),
+                GenericCommandButton.Radio,
+                GenericCommandButton.Shuffle(isShuffled = state.isShuffle),
+            ),
+        )
     }
 
     // Region: Override functions
@@ -1160,7 +1284,13 @@ class JvmMediaPlayerHandlerImpl(
                     val intervalMs = if (AppOnScreen.onScreen.value) activeTickMs else OFF_SCREEN_TICK_MS
                     delay(intervalMs.milliseconds)
                     val rawPos = player.currentPosition
-                    _simpleMediaState.value = SimpleMediaState.Progress(smoothedPosition(rawPos))
+                    lastRawPositionMs = rawPos.coerceAtLeast(0L)
+                    val uiState = _simpleMediaState.value
+                    val keepBufferingUi =
+                        rawPos <= 0L && (uiState is SimpleMediaState.Loading || uiState is SimpleMediaState.Buffering)
+                    if (!keepBufferingUi) {
+                        _simpleMediaState.value = SimpleMediaState.Progress(smoothedPosition(rawPos))
+                    }
                     updateMacOSElapsedTime()
                     sinceLastPositionSaveMs += intervalMs
                     if (sinceLastPositionSaveMs >= positionPersistIntervalMs) {
@@ -1224,6 +1354,7 @@ class JvmMediaPlayerHandlerImpl(
             }
 
             PlayerEvent.Backward -> {
+                resetPositionSmoothing()
                 player.seekBack()
                 // A seek moves the position and Discord renders the progress bar client-side from the
                 // start/end timestamps (no periodic push), so refresh presence while playing.
@@ -1233,6 +1364,7 @@ class JvmMediaPlayerHandlerImpl(
             }
 
             PlayerEvent.Forward -> {
+                resetPositionSmoothing()
                 player.seekForward()
                 if (player.isPlaying) {
                     nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
@@ -1240,39 +1372,65 @@ class JvmMediaPlayerHandlerImpl(
             }
 
             PlayerEvent.PlayPause -> {
-                if (player.isPlaying) {
+                errorAutoSkipJob?.cancel()
+                if (player.isPlaying || (player.playWhenReady && player.playbackState == PlayerConstants.STATE_BUFFERING)) {
                     stopProgressUpdate()
                     player.pause()
+                } else if (player.mediaItemCount == 0) {
+                    restoreQueueAndPlay()
                 } else {
+                    consecutiveErrorSkips.set(0)
+                    lastErrorMediaId = null
                     player.play()
-                    startProgressUpdate()
                 }
             }
 
             PlayerEvent.Next -> {
+                errorAutoSkipJob?.cancel()
+                consecutiveErrorSkips.set(0)
+                lastErrorMediaId = null
                 resetCrossfade()
+                player.playWhenReady = true
                 player.seekToNext()
             }
 
             PlayerEvent.Previous -> {
+                errorAutoSkipJob?.cancel()
+                consecutiveErrorSkips.set(0)
+                lastErrorMediaId = null
                 resetCrossfade()
+                player.playWhenReady = true
                 player.seekToPrevious()
             }
 
             PlayerEvent.SkipToPrevious -> {
+                errorAutoSkipJob?.cancel()
+                consecutiveErrorSkips.set(0)
+                lastErrorMediaId = null
                 resetCrossfade()
+                player.playWhenReady = true
                 player.seekToPreviousMediaItem()
             }
 
             PlayerEvent.Stop -> {
+                errorAutoSkipJob?.cancel()
+                consecutiveErrorSkips.set(0)
+                lastErrorMediaId = null
+                pendingRestoreSeekMs = 0L
+                pendingRestoreSeekMediaId = null
                 stopProgressUpdate()
+                stopBufferedUpdate()
                 player.stop()
                 _nowPlayingState.value = NowPlayingTrackState.initial()
+                clearMacOSNowPlayingInfo()
+                updateNypcButtons(isPlaying = false, canGoNext = false, canGoPrevious = false)
             }
 
             is PlayerEvent.UpdateProgress -> {
                 val duration = player.duration
                 if (duration > 0L && playerEvent.newProgress.isFinite()) {
+                    pendingRestoreSeekMs = 0L
+                    pendingRestoreSeekMediaId = null
                     resetPositionSmoothing()
                     val targetMs =
                         ((duration.toDouble() * playerEvent.newProgress.coerceIn(0f, 100f)) / 100.0)
@@ -1293,38 +1451,39 @@ class JvmMediaPlayerHandlerImpl(
                 when (player.repeatMode) {
                     PlayerConstants.REPEAT_MODE_OFF -> {
                         player.repeatMode = PlayerConstants.REPEAT_MODE_ALL
-                        _controlState.value = _controlState.value.copy(repeatState = RepeatState.All)
+                        _controlState.update { it.copy(repeatState = RepeatState.All) }
                     }
 
                     PlayerConstants.REPEAT_MODE_ONE -> {
                         player.repeatMode = PlayerConstants.REPEAT_MODE_OFF
-                        _controlState.value = _controlState.value.copy(repeatState = RepeatState.None)
+                        _controlState.update { it.copy(repeatState = RepeatState.None) }
                     }
 
                     PlayerConstants.REPEAT_MODE_ALL -> {
                         player.repeatMode = PlayerConstants.REPEAT_MODE_ONE
-                        _controlState.value = _controlState.value.copy(repeatState = RepeatState.One)
+                        _controlState.update { it.copy(repeatState = RepeatState.One) }
                     }
 
                     else -> {
                         when (controlState.first().repeatState) {
                             RepeatState.None -> {
                                 player.repeatMode = PlayerConstants.REPEAT_MODE_ALL
-                                _controlState.value = _controlState.value.copy(repeatState = RepeatState.All)
+                                _controlState.update { it.copy(repeatState = RepeatState.All) }
                             }
 
                             RepeatState.One -> {
-                                player.repeatMode = PlayerConstants.REPEAT_MODE_ALL
-                                _controlState.value = _controlState.value.copy(repeatState = RepeatState.All)
+                                player.repeatMode = PlayerConstants.REPEAT_MODE_OFF
+                                _controlState.update { it.copy(repeatState = RepeatState.None) }
                             }
 
                             RepeatState.All -> {
                                 player.repeatMode = PlayerConstants.REPEAT_MODE_ONE
-                                _controlState.value = _controlState.value.copy(repeatState = RepeatState.One)
+                                _controlState.update { it.copy(repeatState = RepeatState.One) }
                             }
                         }
                     }
                 }
+                mayBeSavePlaybackState()
             }
 
             PlayerEvent.ToggleLike -> {
@@ -1338,7 +1497,7 @@ class JvmMediaPlayerHandlerImpl(
             player.shuffleModeEnabled = enabled
         }
         if (_controlState.value.isShuffle != enabled) {
-            _controlState.value = _controlState.value.copy(isShuffle = enabled)
+            _controlState.update { it.copy(isShuffle = enabled) }
         }
         backgroundScope.launch {
             if (dataStoreManager.saveStateOfPlayback.first() == TRUE) {
@@ -1408,10 +1567,15 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun like(liked: Boolean) {
-        _controlState.value = _controlState.value.copy(isLiked = liked)
+        _controlState.update { it.copy(isLiked = liked) }
     }
 
     override fun resetSongAndQueue() {
+        errorAutoSkipJob?.cancel()
+        consecutiveErrorSkips.set(0)
+        lastErrorMediaId = null
+        pendingRestoreSeekMs = 0L
+        pendingRestoreSeekMediaId = null
         loadMediaItemGeneration.incrementAndGet()
         cancelQueueLoadingJobs()
         player.clearMediaItems()
@@ -1566,9 +1730,23 @@ class JvmMediaPlayerHandlerImpl(
         clearMediaItemsInternal(cancelToggleRadio = true)
     }
 
-    private fun clearMediaItemsInternal(cancelToggleRadio: Boolean) {
-        loadMediaItemGeneration.incrementAndGet()
-        cancelQueueLoadingJobs(cancelToggleRadio = cancelToggleRadio)
+    private fun clearMediaItemsInternal(
+        cancelToggleRadio: Boolean,
+        cancelShufflePlaylist: Boolean = true,
+        bumpGeneration: Boolean = true,
+    ) {
+        errorAutoSkipJob?.cancel()
+        consecutiveErrorSkips.set(0)
+        lastErrorMediaId = null
+        pendingRestoreSeekMs = 0L
+        pendingRestoreSeekMediaId = null
+        if (bumpGeneration) {
+            loadMediaItemGeneration.incrementAndGet()
+        }
+        cancelQueueLoadingJobs(
+            cancelToggleRadio = cancelToggleRadio,
+            cancelShufflePlaylist = cancelShufflePlaylist,
+        )
         _queueData.update {
             it.copy(
                 queueState = QueueData.StateSource.STATE_CREATED,
@@ -1579,15 +1757,20 @@ class JvmMediaPlayerHandlerImpl(
 
     override fun addMediaItemList(mediaItemList: List<GenericMediaItem>) {
         for (mediaItem in mediaItemList) {
-            addMediaItemNotSet(mediaItem)
+            addMediaItemNotSet(mediaItem, notifyAvailability = false)
         }
+        updateNextPreviousTrackAvailability()
     }
 
     override fun playMediaItemInMediaSource(index: Int) {
         val i = if (player.shuffleModeEnabled) player.getUnshuffledIndex(index) else index
-        player.seekTo(i, 0)
-        player.prepare()
+        if (i !in 0 until player.mediaItemCount) return
+        errorAutoSkipJob?.cancel()
+        consecutiveErrorSkips.set(0)
+        lastErrorMediaId = null
+        resetCrossfade()
         player.playWhenReady = true
+        player.seekTo(i, 0)
     }
 
     override fun currentSongIndex(): Int = player.currentMediaItemIndex
@@ -1631,29 +1814,58 @@ class JvmMediaPlayerHandlerImpl(
     override fun shufflePlaylist(randomTrackIndex: Int) {
         val playlistId = _queueData.value.data.playlistId ?: return
         val firstPlayedTrack = _queueData.value.data.firstPlayedTrack ?: return
-        loadMediaItemGeneration.incrementAndGet()
+        val gen = loadMediaItemGeneration.incrementAndGet()
         cancelQueueLoadingJobs()
         setShuffle(true)
-        coroutineScope.launch {
-            if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
-                songRepository.insertSong(firstPlayedTrack.toSongEntity()).collect {
-                    Logger.w(TAG, "Inserted song: ${firstPlayedTrack.title}")
-                }
-                clearMediaItems()
-                firstPlayedTrack.durationSeconds?.let {
-                    songRepository.updateDurationSeconds(it, firstPlayedTrack.videoId)
-                }
-                addMediaItem(firstPlayedTrack.toGenericMediaItem(), playWhenReady = true)
-                val longId = playlistId.replace(LOCAL_PLAYLIST_ID, "").toLongOrNull() ?: return@launch
-                val localPlaylist = localPlaylistRepository.getLocalPlaylist(longId).lastOrNull()?.data
-                if (localPlaylist != null) {
-                    Logger.w(TAG, "shufflePlaylist: Local playlist track size ${localPlaylist.tracks?.size}")
-                    val trackCount = localPlaylist.tracks?.size ?: 0
-                    val listPosition =
-                        (0 until trackCount).toMutableList().apply {
-                            remove(randomTrackIndex)
+        shufflePlaylistJob =
+            coroutineScope.launch {
+                if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
+                    songRepository.insertSong(firstPlayedTrack.toSongEntity()).collect {
+                        Logger.w(TAG, "Inserted song: ${firstPlayedTrack.title}")
+                    }
+                    if (loadMediaItemGeneration.get() != gen) return@launch
+                    clearMediaItemsInternal(
+                        cancelToggleRadio = true,
+                        cancelShufflePlaylist = false,
+                        bumpGeneration = false,
+                    )
+                    firstPlayedTrack.durationSeconds?.let {
+                        songRepository.updateDurationSeconds(it, firstPlayedTrack.videoId)
+                    }
+                    if (loadMediaItemGeneration.get() != gen) return@launch
+                    addMediaItem(firstPlayedTrack.toGenericMediaItem(), playWhenReady = true)
+                    val longId = playlistId.replace(LOCAL_PLAYLIST_ID, "").toLongOrNull() ?: return@launch
+                    val localPlaylist = localPlaylistRepository.getLocalPlaylist(longId).lastOrNull()?.data
+                    if (loadMediaItemGeneration.get() != gen) return@launch
+                    if (localPlaylist != null) {
+                        Logger.w(TAG, "shufflePlaylist: Local playlist track size ${localPlaylist.tracks?.size}")
+                        val trackCount = localPlaylist.tracks?.size ?: 0
+                        val listPosition =
+                            (0 until trackCount).toMutableList().apply {
+                                remove(randomTrackIndex)
+                            }
+                        if (listPosition.isEmpty()) {
+                            _queueData.update {
+                                it.copy(
+                                    queueState = QueueData.StateSource.STATE_INITIALIZED,
+                                    data = it.data.copy(continuation = null),
+                                )
+                            }
+                            updateNextPreviousTrackAvailability()
+                            return@launch
                         }
-                    if (listPosition.isEmpty()) {
+                        listPosition.shuffle()
+                        _queueData.update {
+                            it.copy(
+                                // After shuffle prefix is offset and list position
+                                data =
+                                    it.data.copy(
+                                        continuation = "SHUFFLE0_${fromListIntToString(listPosition)}",
+                                    ),
+                            )
+                        }
+                        loadMore()
+                    } else {
                         _queueData.update {
                             it.copy(
                                 queueState = QueueData.StateSource.STATE_INITIALIZED,
@@ -1661,30 +1873,9 @@ class JvmMediaPlayerHandlerImpl(
                             )
                         }
                         updateNextPreviousTrackAvailability()
-                        return@launch
                     }
-                    listPosition.shuffle()
-                    _queueData.update {
-                        it.copy(
-                            // After shuffle prefix is offset and list position
-                            data =
-                                it.data.copy(
-                                    continuation = "SHUFFLE0_${fromListIntToString(listPosition)}",
-                                ),
-                        )
-                    }
-                    loadMore()
-                } else {
-                    _queueData.update {
-                        it.copy(
-                            queueState = QueueData.StateSource.STATE_INITIALIZED,
-                            data = it.data.copy(continuation = null),
-                        )
-                    }
-                    updateNextPreviousTrackAvailability()
                 }
             }
-        }
     }
 
     override fun loadMore() {
