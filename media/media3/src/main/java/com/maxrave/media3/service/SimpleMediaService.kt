@@ -105,15 +105,17 @@ internal class SimpleMediaService :
 
         val sessionToken = SessionToken(this, ComponentName(this, SimpleMediaService::class.java))
         val controllerFuture = MediaController.Builder(this, sessionToken).buildAsync()
-        controllerFuture.addListener({ controllerFuture.get() }, MoreExecutors.directExecutor())
-
-        simpleMediaServiceHandler.onUpdateNotification = { list ->
-            val commandButtonList = list.map { it.toCommandButton(this) }
-            mediaSession?.setMediaButtonPreferences(
-                commandButtonList,
-            )
-        }
+        controllerFuture.addListener(
+            {
+                runCatching { controllerFuture.get() }
+                    .onFailure { Logger.w("Service", "MediaController self-connect failed: ${it.message}") }
+            },
+            MoreExecutors.directExecutor(),
+        )
+        selfControllerFuture = controllerFuture
     }
+
+    private var selfControllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
 
     @UnstableApi
     override fun onStartCommand(
@@ -140,6 +142,10 @@ internal class SimpleMediaService :
         Logger.w("Service", "Starting release process")
         runBlocking {
             try {
+                selfControllerFuture?.let { future ->
+                    runCatching { MediaController.releaseFuture(future) }
+                }
+                selfControllerFuture = null
                 // Release MediaSession (don't release player - CrossfadeExoPlayerAdapter manages it)
                 mediaSession?.run {
                     this.player.pause()
