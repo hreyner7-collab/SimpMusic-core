@@ -20,6 +20,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
+import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.MediaType
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
 import com.maxrave.logger.Logger
@@ -737,6 +738,14 @@ internal class StreamRepositoryImpl(
                     val hqFallback =
                         if (parallelHqDeferred != null) {
                             kotlinx.coroutines.withTimeoutOrNull(2_600L) { parallelHqDeferred.await() }
+                        } else if (!isVideo && !muxed && localSong != null && localSong.title.isNotBlank()) {
+                            kotlinx.coroutines.withTimeoutOrNull(2_600L) {
+                                youTube.resolveHighQualityAudioStream(
+                                    title = localSong.title,
+                                    author = localSong.artistName?.joinToString(", ").orEmpty(),
+                                    durationSeconds = localSong.durationSeconds.coerceAtLeast(180),
+                                )
+                            }
                         } else {
                             null
                         }
@@ -779,8 +788,82 @@ internal class StreamRepositoryImpl(
                             }
                         }
                     } else {
-                        Logger.w("Stream", "Stream unavailable: ${it.message ?: it::class.simpleName}")
-                        emit(null)
+                        // Fallback B: anonymous retry without language filter (rescues cookie/region/language blocks).
+                        val anonUrl =
+                            if (!muxed) {
+                                runCatching {
+                                    val anonRes =
+                                        playerSingleFlight(
+                                            videoId = videoId,
+                                            noLogIn = true,
+                                            preferredAudioLanguage = null,
+                                        ).getOrNull()
+                                    val formats =
+                                        buildList {
+                                            anonRes?.second?.streamingData?.adaptiveFormats?.let(::addAll)
+                                            anonRes?.second?.streamingData?.formats?.let(::addAll)
+                                        }
+                                    formats
+                                        .filter { f -> !f.url.isNullOrBlank() && f.isAudio && !youTube.isManifestUrl(f.url.orEmpty()) }
+                                        .maxByOrNull { f -> f.bitrate }
+                                        ?.url
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+
+                        // Fallback C: search an alternate playable YouTube upload for the same song title + artist.
+                        val altUrl =
+                            if (anonUrl == null && !isVideo && !muxed && localSong != null && localSong.title.isNotBlank()) {
+                                runCatching {
+                                    val artist = localSong.artistName?.firstOrNull().orEmpty()
+                                    val query = "${localSong.title} $artist".trim()
+                                    val altId =
+                                        youTube
+                                            .search(query, YouTube.SearchFilter.FILTER_SONG)
+                                            .getOrNull()
+                                            ?.items
+                                            ?.filterIsInstance<SongItem>()
+                                            ?.firstOrNull { cand -> cand.id.isNotBlank() && cand.id != videoId }
+                                            ?.id
+                                    if (altId != null) {
+                                        val altRes =
+                                            playerSingleFlight(
+                                                videoId = altId,
+                                                noLogIn = true,
+                                                preferredAudioLanguage = null,
+                                            ).getOrNull()
+                                        val formats =
+                                            buildList {
+                                                altRes?.second?.streamingData?.adaptiveFormats?.let(::addAll)
+                                                altRes?.second?.streamingData?.formats?.let(::addAll)
+                                            }
+                                        formats
+                                            .filter { f -> !f.url.isNullOrBlank() && f.isAudio && !youTube.isManifestUrl(f.url.orEmpty()) }
+                                            .maxByOrNull { f -> f.bitrate }
+                                            ?.url
+                                    } else {
+                                        null
+                                    }
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+
+                        val rescuedUrl = anonUrl ?: altUrl
+                        if (rescuedUrl != null) {
+                            Logger.i(
+                                "Stream",
+                                "$videoId: rescued stream via ${if (anonUrl != null) "anonymous retry" else "alternate upload"}",
+                            )
+                            if (!isDownloading && !isVideo && !muxed) {
+                                putCachedStreamUrl(streamCacheKey, rescuedUrl, 3_600L)
+                            }
+                            emit(rescuedUrl)
+                        } else {
+                            Logger.w("Stream", "Stream unavailable: ${it.message ?: it::class.simpleName}")
+                            emit(null)
+                        }
                     }
                 }
             } finally {
