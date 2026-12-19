@@ -147,13 +147,20 @@ object CombinedMixBuilder {
                 }
     }
 
+    fun isPlayableVideoId(id: String?): Boolean {
+        val trimmed = id?.trim() ?: return false
+        if (trimmed.length < 5) return false
+        if (trimmed.startsWith("local:", ignoreCase = true) || trimmed.startsWith("spotify:", ignoreCase = true)) return false
+        return trimmed.none { it.isWhitespace() }
+    }
+
     fun buildMixes(
         seeds: List<CombinedMixSeed>,
         relatedBySeedVideoId: Map<String, List<CombinedMixSeed>> = emptyMap(),
         nowMs: Long,
         maxTracksPerMix: Int = 25,
     ): List<CombinedMix> {
-        val playableSeeds = mergeSeeds(seeds.filter { !it.videoId.isNullOrBlank() && it.title.isNotBlank() })
+        val playableSeeds = mergeSeeds(seeds.filter { isPlayableVideoId(it.videoId) && it.title.isNotBlank() })
         if (playableSeeds.isEmpty()) return emptyList()
 
         // 1. Build artist affinity graph across YouTube & Spotify.
@@ -279,7 +286,7 @@ object CombinedMixBuilder {
                     related = clusterRelated,
                     maxCount = maxTracksPerMix,
                 )
-            if (tracks.size < 2 && mixNumber > 1) continue
+            if (tracks.size < 2) continue
 
             usedAnchorKeys.add(anchor.key)
             usedAnchorKeys.addAll(neighbors.take(2))
@@ -395,7 +402,7 @@ object CombinedMixBuilder {
         val coreLimit = if (related.isNotEmpty()) (maxCount * 0.65).toInt().coerceAtLeast(1) else maxCount
 
         fun addSeed(seed: CombinedMixSeed) {
-            val vid = seed.videoId ?: return
+            val vid = seed.videoId?.takeIf(::isPlayableVideoId) ?: return
             if (result.size >= maxCount || !seenIds.add(vid)) return
             result.add(
                 CombinedMixTrack(

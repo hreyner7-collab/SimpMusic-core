@@ -157,7 +157,7 @@ internal class CombinedMixRepositoryImpl(
                     } else {
                         localByKey[CombinedMixBuilder.normalizeTrackKey(sp.title, sp.artists)]
                     }
-                if (!localVideoId.isNullOrBlank()) {
+                if (CombinedMixBuilder.isPlayableVideoId(localVideoId)) {
                     seeds.add(
                         CombinedMixSeed(
                             videoId = localVideoId,

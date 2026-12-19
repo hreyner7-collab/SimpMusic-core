@@ -690,6 +690,7 @@ enum class LibraryChipType {
     WRAPPED,
     CHART,
     SPOTIFY_PLAYLIST,
+    SP_AND_YT_MUSIC,
     YOUTUBE_MUSIC_PLAYLIST,
     YOUTUBE_MIX_FOR_YOU,
     LOCAL_PLAYLIST,
@@ -704,6 +705,7 @@ enum class LibraryChipType {
             YOUTUBE_MUSIC_PLAYLIST -> "youtube_music_playlist"
             YOUTUBE_MIX_FOR_YOU -> "youtube_mix_for_you"
             SPOTIFY_PLAYLIST -> "spotify_playlist"
+            SP_AND_YT_MUSIC -> "sp_and_yt_music"
             LOCAL_PLAYLIST -> "local_playlist"
             FAVORITE_PLAYLIST -> "favorite_playlist"
             DOWNLOADED_PLAYLIST -> "downloaded_playlist"
@@ -719,6 +721,7 @@ enum class LibraryChipType {
                 "youtube_music_playlist" -> YOUTUBE_MUSIC_PLAYLIST
                 "youtube_mix_for_you" -> YOUTUBE_MIX_FOR_YOU
                 "spotify_playlist" -> SPOTIFY_PLAYLIST
+                "sp_and_yt_music" -> SP_AND_YT_MUSIC
                 "local_playlist" -> LOCAL_PLAYLIST
                 "favorite_playlist" -> FAVORITE_PLAYLIST
                 "downloaded_playlist" -> DOWNLOADED_PLAYLIST

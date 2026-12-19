@@ -10,7 +10,7 @@ class CombinedMixBuilderTest {
         val seeds =
             listOf(
                 CombinedMixSeed(
-                    videoId = "yt_1",
+                    videoId = "yt_track_01",
                     title = "Midnight Drive",
                     artists = listOf("The Weeknd - Topic"),
                     source = MixSource.YOUTUBE,
@@ -18,7 +18,7 @@ class CombinedMixBuilderTest {
                     isLiked = true,
                 ),
                 CombinedMixSeed(
-                    videoId = "sp_1",
+                    videoId = "sp_track_01",
                     spotifyId = "spotify:track:1",
                     title = "Blinding Lights",
                     artists = listOf("The Weeknd"),
@@ -27,14 +27,14 @@ class CombinedMixBuilderTest {
                     isLiked = true,
                 ),
                 CombinedMixSeed(
-                    videoId = "yt_2",
+                    videoId = "yt_track_02",
                     title = "Starboy",
                     artists = listOf("The Weeknd", "Daft Punk"),
                     source = MixSource.YOUTUBE,
                     weight = 2.4,
                 ),
                 CombinedMixSeed(
-                    videoId = "sp_2",
+                    videoId = "sp_track_02",
                     spotifyId = "spotify:track:2",
                     title = "Instant Crush",
                     artists = listOf("Daft Punk"),
@@ -42,14 +42,14 @@ class CombinedMixBuilderTest {
                     weight = 2.5,
                 ),
                 CombinedMixSeed(
-                    videoId = "yt_3",
+                    videoId = "yt_track_03",
                     title = "Electric Feel",
                     artists = listOf("MGMT"),
                     source = MixSource.YOUTUBE,
                     weight = 2.1,
                 ),
                 CombinedMixSeed(
-                    videoId = "sp_3",
+                    videoId = "sp_track_03",
                     spotifyId = "spotify:track:3",
                     title = "Little Dark Age",
                     artists = listOf("MGMT"),
@@ -60,10 +60,10 @@ class CombinedMixBuilderTest {
 
         val related =
             mapOf(
-                "yt_1" to
+                "yt_track_01" to
                     listOf(
                         CombinedMixSeed(
-                            videoId = "rel_1",
+                            videoId = "rel_track_1",
                             title = "After Hours",
                             artists = listOf("The Weeknd"),
                             source = MixSource.YOUTUBE,
@@ -71,7 +71,7 @@ class CombinedMixBuilderTest {
                             isDiscovery = true,
                         ),
                         CombinedMixSeed(
-                            videoId = "rel_2",
+                            videoId = "rel_track_2",
                             title = "Nightcall",
                             artists = listOf("Kavinsky"),
                             source = MixSource.SPOTIFY,
@@ -93,7 +93,7 @@ class CombinedMixBuilderTest {
 
         val discovery = mixes.firstOrNull { it.id == "combined_discovery" }
         assertTrue(discovery != null, "Expected discovery mix when related tracks exist")
-        assertTrue(discovery.tracks.any { it.videoId == "rel_2" && it.isDiscovery })
+        assertTrue(discovery.tracks.any { it.videoId == "rel_track_2" && it.isDiscovery })
     }
 
     @Test
@@ -130,5 +130,48 @@ class CombinedMixBuilderTest {
         assertEquals("daft punk", CombinedMixBuilder.normalizeArtistKey("Daft Punk - Topic"))
         assertEquals("taylor swift", CombinedMixBuilder.normalizeArtistKey("Taylor Swift VEVO"))
         assertEquals("the weeknd", CombinedMixBuilder.normalizeArtistKey("The Weeknd Official"))
+    }
+
+    @Test
+    fun rejectsUnplayableVideoIdsSoEveryMixTrackIsPlayable() {
+        val seeds =
+            listOf(
+                CombinedMixSeed(
+                    videoId = "local:abc123",
+                    title = "Bad Local",
+                    artists = listOf("Artist A"),
+                    source = MixSource.SPOTIFY,
+                ),
+                CombinedMixSeed(
+                    videoId = "spotify:track:123456",
+                    title = "Bad Spotify",
+                    artists = listOf("Artist A"),
+                    source = MixSource.SPOTIFY,
+                ),
+                CombinedMixSeed(
+                    videoId = "bad id with space",
+                    title = "Bad Space",
+                    artists = listOf("Artist A"),
+                    source = MixSource.YOUTUBE,
+                ),
+                CombinedMixSeed(
+                    videoId = "abc",
+                    title = "Too Short",
+                    artists = listOf("Artist A"),
+                    source = MixSource.YOUTUBE,
+                ),
+                CombinedMixSeed(
+                    videoId = "dQw4w9WgXcQ",
+                    title = "Playable Song",
+                    artists = listOf("Rick Astley"),
+                    source = MixSource.YOUTUBE,
+                    weight = 2.0,
+                ),
+            )
+
+        val mixes = CombinedMixBuilder.buildMixes(seeds, nowMs = 5_000L)
+        assertEquals(1, mixes.size)
+        assertTrue(mixes.all { mix -> mix.tracks.isNotEmpty() && mix.tracks.all { CombinedMixBuilder.isPlayableVideoId(it.videoId) } })
+        assertEquals(listOf("dQw4w9WgXcQ"), mixes.first().tracks.map { it.videoId })
     }
 }
