@@ -1,9 +1,13 @@
 package com.maxrave.domain.data.model.home
 
 import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.model.browse.playlist.Author
+import com.maxrave.domain.data.model.browse.playlist.PlaylistBrowse
 import com.maxrave.domain.data.model.searchResult.songs.Album
 import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
+import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
+import com.maxrave.domain.data.type.PlaylistType
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -86,7 +90,66 @@ data class CombinedMix(
     val tracks: List<CombinedMixTrack>,
     val seedArtists: List<String>,
     val updatedAtMs: Long,
-)
+) : PlaylistType {
+    override fun playlistType(): PlaylistType.Type = PlaylistType.Type.YOUTUBE_PLAYLIST
+
+    fun toHomeContent(): Content =
+        Content(
+            album = null,
+            artists = null,
+            description = subtitle,
+            isExplicit = false,
+            playlistId = id,
+            browseId = null,
+            thumbnails =
+                thumbnails
+                    .filter { it.isNotBlank() }
+                    .map { Thumbnail(height = 544, width = 544, url = it) },
+            title = title,
+            videoId = null,
+            views = null,
+            playEndpoint = YouTubeWatchEndpoint(playlistId = id),
+        )
+
+    fun toPlaylistBrowse(year: String): PlaylistBrowse {
+        val mappedTracks =
+            tracks
+                .filter { CombinedMixBuilder.isPlayableVideoId(it.videoId) }
+                .map { it.toTrack() }
+        val totalSeconds = mappedTracks.sumOf { (it.durationSeconds ?: 0).coerceAtLeast(0) }
+        val mins = totalSeconds / 60
+        val durationText =
+            if (mins >= 60) {
+                "${mins / 60} hr ${mins % 60} min"
+            } else if (mins > 0) {
+                "$mins min"
+            } else {
+                ""
+            }
+        val mappedThumbs =
+            thumbnails
+                .filter { it.isNotBlank() }
+                .map { Thumbnail(height = 544, width = 544, url = it) }
+        return PlaylistBrowse(
+            author = Author(id = "", name = subtitle.ifBlank { "Spotify & YouTube" }),
+            description = description,
+            duration = durationText,
+            durationSeconds = totalSeconds,
+            id = id,
+            privacy = "PUBLIC",
+            thumbnails =
+                if (mappedThumbs.isNotEmpty()) {
+                    mappedThumbs
+                } else {
+                    mappedTracks.firstOrNull()?.thumbnails.orEmpty()
+                },
+            title = title,
+            trackCount = mappedTracks.size,
+            tracks = mappedTracks,
+            year = year,
+        )
+    }
+}
 
 /**
  * Pure, deterministic clustering & ranking engine that builds YouTube-style personalized mixes

@@ -3,10 +3,14 @@ package com.maxrave.kotlinytmusicscraper
 import com.maxrave.logger.Logger
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
-import io.ktor.client.request.head
+import io.ktor.client.request.header
 import io.ktor.client.request.parameter
+import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
+import io.ktor.utils.io.readRemaining
+import kotlinx.io.readByteArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -358,39 +362,80 @@ internal object HighQualityAudioResolver {
         return best
     }
 
+    private val contentRangeTotalRegex = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+
+    internal fun isPlayableAudioHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 128) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        // Reject HTML/XML/JSON error bodies disguised as HTTP 200.
+        if (b0 == '<'.code || b0 == '{'.code || b0 == '['.code) return false
+        // ISO BMFF (MP4 / M4A): box type "ftyp" or "moov" or "styp" at bytes 4..7.
+        if (bytes.size >= 8) {
+            val box =
+                charArrayOf(
+                    (bytes[4].toInt() and 0xFF).toChar(),
+                    (bytes[5].toInt() and 0xFF).toChar(),
+                    (bytes[6].toInt() and 0xFF).toChar(),
+                    (bytes[7].toInt() and 0xFF).toChar(),
+                ).concatToString()
+            if (box == "ftyp" || box == "moov" || box == "styp") return true
+        }
+        // ID3v2 ("ID3") or ADTS/MP3 sync word (0xFF 0xE0..0xFF).
+        if (b0 == 'I'.code && b1 == 'D'.code && (bytes[2].toInt() and 0xFF) == '3'.code) return true
+        if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) return true
+        return false
+    }
+
     private suspend fun verifyStream(
         httpClient: HttpClient,
         candidate: ExternalTrackCandidate,
     ): VerifiedHighQualityStream? =
         try {
-            val head =
-                withTimeoutOrNull(1300L) {
-                    httpClient.head(candidate.url320)
-                } ?: return null
-            if (head.status.value !in 200..206) return null
-            val contentType = head.headers[HttpHeaders.ContentType]?.lowercase().orEmpty()
-            if (!contentType.startsWith("audio/") && !contentType.startsWith("application/octet-stream")) {
-                return null
-            }
-            val contentLength = head.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: return null
-            if (contentLength <= 0L) return null
+            withTimeoutOrNull(1800L) {
+                var verified: VerifiedHighQualityStream? = null
+                httpClient
+                    .prepareGet(candidate.url320) {
+                        header(HttpHeaders.Range, "bytes=0-65535")
+                    }.execute { res ->
+                        if (res.status.value !in 200..206) return@execute
+                        val contentType = res.headers[HttpHeaders.ContentType]?.lowercase().orEmpty()
+                        if (!contentType.startsWith("audio/") && !contentType.startsWith("video/mp4") && !contentType.startsWith("application/octet-stream")) {
+                            return@execute
+                        }
+                        val contentRange = res.headers[HttpHeaders.ContentRange].orEmpty()
+                        val totalBytes =
+                            contentRangeTotalRegex.find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                                ?: res.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                                ?: return@execute
+                        if (totalBytes <= 0L) return@execute
 
-            // Real average bitrate computed strictly from the server's actual file size & duration.
-            val realBitrateBps = ((contentLength * 8L) / candidate.durationSec.coerceAtLeast(1)).toInt()
-            if (realBitrateBps !in 240_000..450_000) {
-                Logger.w(TAG, "Rejecting unverified bitrate ${realBitrateBps / 1000} kbps for ${candidate.title}")
-                return null
-            }
+                        val realBitrateBps = ((totalBytes * 8L) / candidate.durationSec.coerceAtLeast(1)).toInt()
+                        if (realBitrateBps !in 240_000..450_000) {
+                            Logger.w(TAG, "Rejecting unverified bitrate ${realBitrateBps / 1000} kbps for ${candidate.title}")
+                            return@execute
+                        }
 
-            VerifiedHighQualityStream(
-                url = candidate.url320,
-                bitrateBps = realBitrateBps,
-                sampleRateHz = 44_100,
-                contentLength = contentLength,
-                mimeType = "audio/mp4",
-                codecs = "mp4a.40.2",
-                sourceName = "JioSaavn 320k AAC",
-            )
+                        val packet = res.bodyAsChannel().readRemaining(2048L)
+                        val sample = packet.readByteArray()
+                        if (!isPlayableAudioHeader(sample)) {
+                            Logger.w(TAG, "Rejecting non-audio payload for ${candidate.title} (${sample.size} bytes)")
+                            return@execute
+                        }
+
+                        verified =
+                            VerifiedHighQualityStream(
+                                url = candidate.url320,
+                                bitrateBps = realBitrateBps,
+                                sampleRateHz = 44_100,
+                                contentLength = totalBytes,
+                                mimeType = "audio/mp4",
+                                codecs = "mp4a.40.2",
+                                sourceName = "JioSaavn 320k AAC",
+                            )
+                    }
+                verified
+            }
         } catch (c: CancellationException) {
             throw c
         } catch (_: Throwable) {

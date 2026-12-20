@@ -130,11 +130,17 @@ internal class StreamRepositoryImpl(
 
     private val streamCacheMutex = Mutex()
     private val streamUrlCache = LinkedHashMap<String, CachedStreamUrl>(64)
+    private val recentFormatMutex = Mutex()
+    private val recentFormats = LinkedHashMap<String, NewFormatEntity>(128)
     private val hqCheckedMutex = Mutex()
     private val hqCheckedInSession = HashSet<String>(128)
+    private val hqBlockedInSession = HashSet<String>(128)
 
     private suspend fun isHqCheckedInSession(videoId: String): Boolean =
-        hqCheckedMutex.withLock { videoId in hqCheckedInSession }
+        hqCheckedMutex.withLock { videoId in hqCheckedInSession || videoId in hqBlockedInSession }
+
+    private suspend fun isHqBlockedInSession(videoId: String): Boolean =
+        hqCheckedMutex.withLock { videoId in hqBlockedInSession }
 
     private suspend fun markHqCheckedInSession(videoId: String) {
         hqCheckedMutex.withLock {
@@ -142,6 +148,35 @@ internal class StreamRepositoryImpl(
             hqCheckedInSession.add(videoId)
         }
     }
+
+    private suspend fun markHqBlockedInSession(videoId: String) {
+        hqCheckedMutex.withLock {
+            if (hqBlockedInSession.size >= 512) hqBlockedInSession.clear()
+            hqBlockedInSession.add(videoId)
+            hqCheckedInSession.add(videoId)
+        }
+    }
+
+    private suspend fun putRecentFormat(format: NewFormatEntity) {
+        recentFormatMutex.withLock {
+            if (recentFormats.size >= 160) {
+                val oldestKey = recentFormats.keys.firstOrNull()
+                if (oldestKey != null) recentFormats.remove(oldestKey)
+            }
+            recentFormats[format.videoId] = format
+        }
+    }
+
+    private suspend fun getRecentFormat(videoId: String): NewFormatEntity? =
+        recentFormatMutex.withLock {
+            val fmt = recentFormats[videoId] ?: return@withLock null
+            if (fmt.expiredTime.isBefore(now())) {
+                recentFormats.remove(videoId)
+                null
+            } else {
+                fmt
+            }
+        }
 
     override suspend fun getMatchingNewFormat(
         videoId: String,
@@ -184,10 +219,15 @@ internal class StreamRepositoryImpl(
     }
     override suspend fun insertNewFormat(newFormat: NewFormatEntity) =
         withContext(Dispatchers.IO) {
+            putRecentFormat(newFormat)
             localDataSource.insertNewFormat(newFormat)
         }
 
-    override fun getNewFormat(videoId: String): Flow<NewFormatEntity?> = flow { emit(localDataSource.getNewFormat(videoId)) }.flowOn(Dispatchers.IO)
+    override fun getNewFormat(videoId: String): Flow<NewFormatEntity?> =
+        flow {
+            val mem = getRecentFormat(videoId)
+            emit(mem ?: localDataSource.getNewFormat(videoId))
+        }.flowOn(Dispatchers.IO)
 
     override suspend fun getFormatFlow(videoId: String) = localDataSource.getNewFormatAsFlow(videoId)
 
@@ -310,8 +350,10 @@ internal class StreamRepositoryImpl(
                 } else {
                     null
                 }
+            val hqBlocked = isHqBlockedInSession(videoId)
             val parallelHqDeferred: Deferred<com.maxrave.kotlinytmusicscraper.VerifiedHighQualityStream?>? =
                 if (
+                    !hqBlocked &&
                     !isVideo &&
                     !muxed &&
                     localSong != null &&
@@ -357,34 +399,35 @@ internal class StreamRepositoryImpl(
                                     "$videoId: instant parallel 320k win (${hqWinner.sourceName}, ${hqWinner.bitrateBps / 1000} kbps verified, ${hqWinner.contentLength} bytes)",
                                 )
                                 putCachedStreamUrl(streamCacheKey, hqWinner.url, 21_600L)
-                                emit(hqWinner.url)
                                 val dur = localSong?.durationSeconds
+                                val hqFormat =
+                                    NewFormatEntity(
+                                        videoId = videoId,
+                                        itag = itag,
+                                        mimeType = hqWinner.mimeType,
+                                        codecs = hqWinner.codecs,
+                                        bitrate = hqWinner.bitrateBps,
+                                        sampleRate = hqWinner.sampleRateHz,
+                                        contentLength = hqWinner.contentLength,
+                                        loudnessDb = null,
+                                        lengthSeconds = dur,
+                                        playbackTrackingVideostatsPlaybackUrl = null,
+                                        playbackTrackingAtrUrl = null,
+                                        playbackTrackingVideostatsWatchtimeUrl = null,
+                                        cpn = null,
+                                        expiredTime = now().plusSeconds(21_600L),
+                                        audioUrl = hqWinner.url,
+                                        videoUrl = null,
+                                        bpm = null,
+                                        musicKey = null,
+                                        keyScale = null,
+                                    )
+                                // Publish into memory synchronously BEFORE emit() so mid-song chunks
+                                // (position > 0) always see the exact format/container that started.
+                                putRecentFormat(hqFormat)
+                                emit(hqWinner.url)
                                 backgroundScope.launch {
-                                    runCatching {
-                                        insertNewFormat(
-                                            NewFormatEntity(
-                                                videoId = videoId,
-                                                itag = itag,
-                                                mimeType = hqWinner.mimeType,
-                                                codecs = hqWinner.codecs,
-                                                bitrate = hqWinner.bitrateBps,
-                                                sampleRate = hqWinner.sampleRateHz,
-                                                contentLength = hqWinner.contentLength,
-                                                loudnessDb = null,
-                                                lengthSeconds = dur,
-                                                playbackTrackingVideostatsPlaybackUrl = null,
-                                                playbackTrackingAtrUrl = null,
-                                                playbackTrackingVideostatsWatchtimeUrl = null,
-                                                cpn = null,
-                                                expiredTime = now().plusSeconds(21_600L),
-                                                audioUrl = hqWinner.url,
-                                                videoUrl = null,
-                                                bpm = null,
-                                                musicKey = null,
-                                                keyScale = null,
-                                            ),
-                                        )
-                                    }
+                                    runCatching { localDataSource.insertNewFormat(hqFormat) }
                                 }
                                 return@flow
                             }
@@ -506,7 +549,7 @@ internal class StreamRepositoryImpl(
                             ?: localSong?.durationSeconds?.takeIf { it > 0 }
                     val ytBitrate = format?.bitrate ?: 0
                     val verifiedExternal =
-                        if (!isVideo && !muxed && ytBitrate < 240_000) {
+                        if (!hqBlocked && !isVideo && !muxed && ytBitrate < 240_000) {
                             markHqCheckedInSession(videoId)
                             if (parallelHqDeferred != null) {
                                 // Already running in parallel with YouTube — wait at most 650ms so
@@ -553,33 +596,24 @@ internal class StreamRepositoryImpl(
                         )
                     }
                     val rangeEnd = format?.contentLength?.takeIf { it > 0L && !preferMp4AudioContainer }?.minus(1L)
+                    fun appendSafeYouTubeRange(rawUrl: String, cpnValue: String?): String {
+                        val withCpn = if (cpnValue != null && !rawUrl.contains("cpn=")) "$rawUrl&cpn=$cpnValue" else rawUrl
+                        val isNativeMobileClient =
+                            withCpn.contains("c=IOS", ignoreCase = true) ||
+                                withCpn.contains("c=VISIONOS", ignoreCase = true) ||
+                                withCpn.contains("c=ANDROID", ignoreCase = true)
+                        return if (youTube.isManifestUrl(rawUrl) || withCpn.contains("range=") || rangeEnd == null || isNativeMobileClient) {
+                            withCpn
+                        } else {
+                            "$withCpn&range=0-$rangeEnd"
+                        }
+                    }
                     val resolvedUrl =
                         verifiedExternal?.url
-                            ?: if (data.first != null) {
-                                if (muxed) {
-                                    response.streamingData?.hlsManifestUrl
-                                } else {
-                                    format?.url?.let { url ->
-                                        val withCpn = if (url.contains("cpn=")) url else "$url&cpn=${data.first}"
-                                        if (youTube.isManifestUrl(url) || withCpn.contains("range=") || rangeEnd == null) {
-                                            withCpn
-                                        } else {
-                                            "$withCpn&range=0-$rangeEnd"
-                                        }
-                                    }
-                                }
+                            ?: if (muxed) {
+                                response.streamingData?.hlsManifestUrl
                             } else {
-                                if (muxed) {
-                                    response.streamingData?.hlsManifestUrl
-                                } else {
-                                    format?.url?.let { url ->
-                                        if (youTube.isManifestUrl(url) || url.contains("range=") || rangeEnd == null) {
-                                            url
-                                        } else {
-                                            "$url&range=0-$rangeEnd"
-                                        }
-                                    }
-                                }
+                                format?.url?.let { url -> appendSafeYouTubeRange(url, data.first) }
                             }
                     if (!isDownloading && !isVideo && !muxed && resolvedUrl != null) {
                         putCachedStreamUrl(
@@ -588,98 +622,99 @@ internal class StreamRepositoryImpl(
                             if (verifiedExternal != null) 21_600L else (response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
                         )
                     }
-                    // Emit stream URL immediately so playback starts without waiting for Room DB or Tidal lookup.
+                    val formatEntity =
+                        if (verifiedExternal != null) {
+                            NewFormatEntity(
+                                videoId = videoId,
+                                itag = itag,
+                                mimeType = verifiedExternal.mimeType,
+                                codecs = verifiedExternal.codecs,
+                                bitrate = verifiedExternal.bitrateBps,
+                                sampleRate = verifiedExternal.sampleRateHz,
+                                contentLength = verifiedExternal.contentLength,
+                                loudnessDb =
+                                    response.playerConfig
+                                        ?.audioConfig
+                                        ?.loudnessDb
+                                        ?.toFloat(),
+                                lengthSeconds = durationSecond,
+                                playbackTrackingVideostatsPlaybackUrl =
+                                    response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
+                                        "https://s.youtube.com",
+                                        "https://music.youtube.com",
+                                    ),
+                                playbackTrackingAtrUrl =
+                                    response.playbackTracking?.atrUrl?.baseUrl?.replace(
+                                        "https://s.youtube.com",
+                                        "https://music.youtube.com",
+                                    ),
+                                playbackTrackingVideostatsWatchtimeUrl =
+                                    response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
+                                        "https://s.youtube.com",
+                                        "https://music.youtube.com",
+                                    ),
+                                cpn = data.first,
+                                expiredTime = now().plusSeconds(21_600L),
+                                audioUrl = verifiedExternal.url,
+                                videoUrl = videoFormat?.url,
+                                bpm = null,
+                                musicKey = null,
+                                keyScale = null,
+                            )
+                        } else {
+                            NewFormatEntity(
+                                videoId = if (VIDEO_QUALITY.itags.contains(format?.itag)) "${MERGING_DATA_TYPE.VIDEO}$videoId" else videoId,
+                                itag = format?.itag ?: itag,
+                                mimeType =
+                                    Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
+                                        .find(
+                                            format?.mimeType ?: "",
+                                        )?.groupValues
+                                        ?.getOrNull(1) ?: format?.mimeType ?: "",
+                                codecs =
+                                    Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
+                                        .find(
+                                            format?.mimeType ?: "",
+                                        )?.groupValues
+                                        ?.getOrNull(2) ?: format?.mimeType ?: "",
+                                bitrate = format?.bitrate,
+                                sampleRate = format?.audioSampleRate,
+                                contentLength = format?.contentLength,
+                                loudnessDb =
+                                    response.playerConfig
+                                        ?.audioConfig
+                                        ?.loudnessDb
+                                        ?.toFloat(),
+                                lengthSeconds = response.videoDetails?.lengthSeconds?.toInt(),
+                                playbackTrackingVideostatsPlaybackUrl =
+                                    response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
+                                        "https://s.youtube.com",
+                                        "https://music.youtube.com",
+                                    ),
+                                playbackTrackingAtrUrl =
+                                    response.playbackTracking?.atrUrl?.baseUrl?.replace(
+                                        "https://s.youtube.com",
+                                        "https://music.youtube.com",
+                                    ),
+                                playbackTrackingVideostatsWatchtimeUrl =
+                                    response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
+                                        "https://s.youtube.com",
+                                        "https://music.youtube.com",
+                                    ),
+                                cpn = data.first,
+                                expiredTime = now().plusSeconds(response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
+                                audioUrl = if (muxed) response.streamingData?.hlsManifestUrl else format?.url,
+                                videoUrl = if (muxed) response.streamingData?.hlsManifestUrl else videoFormat?.url,
+                                bpm = null,
+                                musicKey = null,
+                                keyScale = null,
+                            )
+                        }
+                    // Synchronously record formatEntity in memory BEFORE emit() so chunk #1+ never races SQLite.
+                    putRecentFormat(formatEntity)
                     emit(resolvedUrl)
                     backgroundScope.launch {
-                        val formatEntity =
-                            if (verifiedExternal != null) {
-                                NewFormatEntity(
-                                    videoId = videoId,
-                                    itag = itag,
-                                    mimeType = verifiedExternal.mimeType,
-                                    codecs = verifiedExternal.codecs,
-                                    bitrate = verifiedExternal.bitrateBps,
-                                    sampleRate = verifiedExternal.sampleRateHz,
-                                    contentLength = verifiedExternal.contentLength,
-                                    loudnessDb =
-                                        response.playerConfig
-                                            ?.audioConfig
-                                            ?.loudnessDb
-                                            ?.toFloat(),
-                                    lengthSeconds = durationSecond,
-                                    playbackTrackingVideostatsPlaybackUrl =
-                                        response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    playbackTrackingAtrUrl =
-                                        response.playbackTracking?.atrUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    playbackTrackingVideostatsWatchtimeUrl =
-                                        response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    cpn = data.first,
-                                    expiredTime = now().plusSeconds(21_600L),
-                                    audioUrl = verifiedExternal.url,
-                                    videoUrl = videoFormat?.url,
-                                    bpm = null,
-                                    musicKey = null,
-                                    keyScale = null,
-                                )
-                            } else {
-                                NewFormatEntity(
-                                    videoId = if (VIDEO_QUALITY.itags.contains(format?.itag)) "${MERGING_DATA_TYPE.VIDEO}$videoId" else videoId,
-                                    itag = format?.itag ?: itag,
-                                    mimeType =
-                                        Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
-                                            .find(
-                                                format?.mimeType ?: "",
-                                            )?.groupValues
-                                            ?.getOrNull(1) ?: format?.mimeType ?: "",
-                                    codecs =
-                                        Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
-                                            .find(
-                                                format?.mimeType ?: "",
-                                            )?.groupValues
-                                            ?.getOrNull(2) ?: format?.mimeType ?: "",
-                                    bitrate = format?.bitrate,
-                                    sampleRate = format?.audioSampleRate,
-                                    contentLength = format?.contentLength,
-                                    loudnessDb =
-                                        response.playerConfig
-                                            ?.audioConfig
-                                            ?.loudnessDb
-                                            ?.toFloat(),
-                                    lengthSeconds = response.videoDetails?.lengthSeconds?.toInt(),
-                                    playbackTrackingVideostatsPlaybackUrl =
-                                        response.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    playbackTrackingAtrUrl =
-                                        response.playbackTracking?.atrUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    playbackTrackingVideostatsWatchtimeUrl =
-                                        response.playbackTracking?.videostatsWatchtimeUrl?.baseUrl?.replace(
-                                            "https://s.youtube.com",
-                                            "https://music.youtube.com",
-                                        ),
-                                    cpn = data.first,
-                                    expiredTime = now().plusSeconds(response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
-                                    audioUrl = if (muxed) response.streamingData?.hlsManifestUrl else format?.url,
-                                    videoUrl = if (muxed) response.streamingData?.hlsManifestUrl else videoFormat?.url,
-                                    bpm = null,
-                                    musicKey = null,
-                                    keyScale = null,
-                                )
-                            }
-                        runCatching { insertNewFormat(formatEntity) }
+                        runCatching { localDataSource.insertNewFormat(formatEntity) }
                         // After TIDAL answers "too many requests", further lookups only fail again and
                         // compete with playback for the connection, so they pause for a while.
                         val tidalPaused = tidalPausedUntil?.let { now().isBefore(it) } == true
@@ -736,7 +771,9 @@ internal class StreamRepositoryImpl(
                 }.onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
                     val hqFallback =
-                        if (parallelHqDeferred != null) {
+                        if (hqBlocked) {
+                            null
+                        } else if (parallelHqDeferred != null) {
                             kotlinx.coroutines.withTimeoutOrNull(2_600L) { parallelHqDeferred.await() }
                         } else if (!isVideo && !muxed && localSong != null && localSong.title.isNotBlank()) {
                             kotlinx.coroutines.withTimeoutOrNull(2_600L) {
@@ -962,17 +999,33 @@ internal class StreamRepositoryImpl(
     override suspend fun invalidateFormat(videoId: String) {
         withContext(Dispatchers.IO) {
             var cachedYoutubeUrl: String? = null
+            var hadExternalUrl = false
             streamCacheMutex.withLock {
                 val prefix = "$videoId|"
                 val keysToRemove = streamUrlCache.keys.filter { it.startsWith(prefix) }
                 keysToRemove.forEach { key ->
                     val removed = streamUrlCache.remove(key)
-                    if (cachedYoutubeUrl == null && removed != null && isYouTubeStreamUrl(removed.url)) {
-                        cachedYoutubeUrl = removed.url
+                    if (removed != null) {
+                        if (isYouTubeStreamUrl(removed.url)) {
+                            if (cachedYoutubeUrl == null) cachedYoutubeUrl = removed.url
+                        } else {
+                            hadExternalUrl = true
+                        }
                     }
                 }
             }
+            val removedRecent = recentFormatMutex.withLock { recentFormats.remove(videoId) }
+            if (removedRecent?.audioUrl?.let { !isYouTubeStreamUrl(it) } == true) {
+                hadExternalUrl = true
+            }
             val existingFormat = localDataSource.getNewFormat(videoId)
+            if (existingFormat?.audioUrl?.let { !isYouTubeStreamUrl(it) } == true) {
+                hadExternalUrl = true
+            }
+            if (hadExternalUrl) {
+                Logger.w("Stream", "Blocking external HQ resolver in session for $videoId after playback failure")
+                markHqBlockedInSession(videoId)
+            }
             val candidateUrl =
                 cachedYoutubeUrl
                     ?: existingFormat

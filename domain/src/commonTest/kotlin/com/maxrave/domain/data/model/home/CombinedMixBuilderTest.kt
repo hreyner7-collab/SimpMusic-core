@@ -1,5 +1,6 @@
 package com.maxrave.domain.data.model.home
 
+import com.maxrave.domain.utils.isRadioPlaylistId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -173,5 +174,54 @@ class CombinedMixBuilderTest {
         assertEquals(1, mixes.size)
         assertTrue(mixes.all { mix -> mix.tracks.isNotEmpty() && mix.tracks.all { CombinedMixBuilder.isPlayableVideoId(it.videoId) } })
         assertEquals(listOf("dQw4w9WgXcQ"), mixes.first().tracks.map { it.videoId })
+    }
+
+    @Test
+    fun mapsCombinedMixToNativeHomeContentAndPlaylistBrowse() {
+        val mix =
+            CombinedMix(
+                id = "combined_supermix",
+                title = "My Supermix",
+                subtitle = "The Weeknd, Daft Punk & more",
+                description = "Blended from YouTube & Spotify",
+                thumbnails = listOf("https://img/1.jpg", "https://img/2.jpg", "https://img/3.jpg", "https://img/4.jpg"),
+                source = MixSource.BOTH,
+                youtubeCount = 2,
+                spotifyCount = 2,
+                tracks =
+                    listOf(
+                        CombinedMixTrack(
+                            videoId = "dQw4w9WgXcQ",
+                            title = "Never Gonna Give You Up",
+                            artists = listOf("Rick Astley"),
+                            durationSeconds = 213,
+                            thumbnailUrl = "https://img/1.jpg",
+                        ),
+                        CombinedMixTrack(
+                            videoId = "4NRXx6U8ABQ",
+                            title = "Blinding Lights",
+                            artists = listOf("The Weeknd"),
+                            durationSeconds = 200,
+                            thumbnailUrl = "https://img/2.jpg",
+                        ),
+                    ),
+                seedArtists = listOf("The Weeknd", "Daft Punk"),
+                updatedAtMs = 1_700_000_000_000L,
+            )
+
+        val homeContent = mix.toHomeContent()
+        assertEquals("combined_supermix", homeContent.playlistId)
+        assertEquals("combined_supermix", homeContent.playEndpoint?.playlistId)
+        assertEquals(4, homeContent.thumbnails.size)
+
+        val browse = mix.toPlaylistBrowse("2026")
+        assertEquals("combined_supermix", browse.id)
+        assertEquals("My Supermix", browse.title)
+        assertEquals("The Weeknd, Daft Punk & more", browse.author.name)
+        assertEquals(2, browse.trackCount)
+        assertEquals(2, browse.tracks.size)
+        assertEquals("6 min", browse.duration)
+        assertTrue("RDMM".isRadioPlaylistId())
+        assertTrue("RDAMPLPL123".isRadioPlaylistId())
     }
 }

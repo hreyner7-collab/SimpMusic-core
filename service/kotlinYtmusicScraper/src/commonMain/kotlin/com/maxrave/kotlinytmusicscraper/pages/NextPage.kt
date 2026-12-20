@@ -108,9 +108,9 @@ object NextPage {
         )
 
     fun fromPlaylistPanelVideoRenderer(renderer: PlaylistPanelVideoRenderer): SongItem? {
-        val longByLineRuns = renderer.longBylineText?.runs?.splitBySeparator() ?: return null
+        val longByLineRuns = renderer.longBylineText?.runs?.splitBySeparator().orEmpty()
         return SongItem(
-            id = renderer.videoId ?: return null,
+            id = renderer.videoId?.takeIf { it.isNotBlank() } ?: return null,
             title =
                 renderer.title
                     ?.runs
@@ -122,7 +122,7 @@ object NextPage {
                         name = it.text,
                         id = it.navigationEndpoint?.browseEndpoint?.browseId,
                     )
-                } ?: return null,
+                }.orEmpty(),
             album =
                 longByLineRuns
                     .getOrNull(1)
@@ -140,11 +140,11 @@ object NextPage {
                     ?.runs
                     ?.firstOrNull()
                     ?.text
-                    ?.parseTime() ?: return null,
+                    ?.parseTime() ?: 0,
             thumbnail =
                 renderer.thumbnail.thumbnails
                     .lastOrNull()
-                    ?.url ?: return null,
+                    ?.url.orEmpty(),
             explicit =
                 renderer.badges?.find {
                     it.musicInlineBadgeRenderer?.icon?.iconType == "MUSIC_EXPLICIT_BADGE"

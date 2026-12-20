@@ -1384,7 +1384,24 @@ class YouTube {
                 raced?.streams ?: emptyList()
             }
         val streamsList = rawStreams.orderByAudioTrack(preferredAudioLanguage)
-        if (streamsList.isEmpty()) return null
+        if (streamsList.isEmpty()) {
+            // Preserve direct playable URLs already present on WEB_REMIX (e.g. YouTube Music
+            // Premium or unciphered formats) when every external racer failed.
+            val directAudio =
+                sigResponse.streamingData
+                    ?.adaptiveFormats
+                    ?.firstOrNull { it.isAudio && !it.url.isNullOrBlank() && !isManifestUrl(it.url) }
+                    ?.url
+                    ?: sigResponse.streamingData
+                        ?.formats
+                        ?.firstOrNull { !it.url.isNullOrBlank() && !isManifestUrl(it.url) }
+                        ?.url
+            if (directAudio != null && ytMusic.test403Error(directAudio, WEB_REMIX.userAgent)) {
+                com.maxrave.kotlinytmusicscraper.extractor.ExtractSource.record(videoId, "WEB_REMIX · direct")
+                return sigResponse
+            }
+            return null
+        }
 
         decodedSigResponse = mergeNewPipeStreams(sigResponse, streamsList)
         listUrlSig.addAll(
@@ -1658,10 +1675,16 @@ class YouTube {
             raceFirstNonNull(
                 listOf(
                     {
+                        innerTubeClientStreams(YouTubeClient.ANDROID_VR, "ANDROID_VR", videoId, anonVisitor, failureReasons)
+                    },
+                    {
                         innerTubeClientStreams(YouTubeClient.VISIONOS, "VISIONOS", videoId, anonVisitor, failureReasons)
                     },
                     {
                         innerTubeClientStreams(YouTubeClient.IOS, "IOS", videoId, anonVisitor, failureReasons)
+                    },
+                    {
+                        innerTubeClientStreams(YouTubeClient.TVHTML5_SIMPLY, "TVHTML5_SIMPLY", videoId, anonVisitor, failureReasons)
                     },
                     {
                         val pipeStreams =

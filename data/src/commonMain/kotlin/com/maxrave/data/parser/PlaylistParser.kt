@@ -25,7 +25,7 @@ internal fun parsePlaylistData(
     playlistId: String,
     viewString: String,
 ): PlaylistBrowse? {
-    if (header != null) {
+    if (header != null || listContent.isNotEmpty()) {
         var title = ""
         val listAuthor: ArrayList<Author> = arrayListOf()
         var duration = ""

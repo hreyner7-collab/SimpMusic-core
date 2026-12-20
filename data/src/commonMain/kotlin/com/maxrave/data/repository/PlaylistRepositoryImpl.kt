@@ -205,6 +205,61 @@ internal class PlaylistRepositoryImpl(
             }.flowOn(Dispatchers.IO)
         }
 
+    private fun extractPlaylistHeader(result: com.maxrave.kotlinytmusicscraper.models.response.BrowseResponse): Any? =
+        result.header?.musicDetailHeaderRenderer
+            ?: result.header?.musicEditablePlaylistDetailHeaderRenderer
+            ?: result.contents
+                ?.twoColumnBrowseResultsRenderer
+                ?.tabs
+                ?.firstOrNull()
+                ?.tabRenderer
+                ?.content
+                ?.sectionListRenderer
+                ?.contents
+                ?.firstOrNull()
+                ?.musicResponsiveHeaderRenderer
+            ?: result.contents
+                ?.twoColumnBrowseResultsRenderer
+                ?.tabs
+                ?.firstOrNull()
+                ?.tabRenderer
+                ?.content
+                ?.sectionListRenderer
+                ?.contents
+                ?.firstOrNull()
+                ?.musicEditablePlaylistDetailHeaderRenderer
+                ?.header
+                ?.musicResponsiveHeaderRenderer
+            ?: result.contents
+                ?.singleColumnBrowseResultsRenderer
+                ?.tabs
+                ?.firstOrNull()
+                ?.tabRenderer
+                ?.content
+                ?.sectionListRenderer
+                ?.contents
+                ?.firstOrNull()
+                ?.musicResponsiveHeaderRenderer
+            ?: result.contents
+                ?.singleColumnBrowseResultsRenderer
+                ?.tabs
+                ?.firstOrNull()
+                ?.tabRenderer
+                ?.content
+                ?.sectionListRenderer
+                ?.contents
+                ?.firstOrNull()
+                ?.musicEditablePlaylistDetailHeaderRenderer
+                ?.header
+                ?.musicResponsiveHeaderRenderer
+
+    private suspend fun fallbackTracksFromNextEndpoint(playlistId: String): Pair<String?, Pair<List<Track>, String?>>? {
+        val bareId = playlistId.removePrefix("VL")
+        val next = youTube.next(endpoint = WatchEndpoint(playlistId = bareId)).getOrNull() ?: return null
+        if (next.items.isEmpty()) return null
+        return next.title to (next.items.toListTrack() to next.continuation)
+    }
+
     override fun getRDATRadioData(
         radioId: String,
         viewString: String,
@@ -242,63 +297,80 @@ internal class PlaylistRepositoryImpl(
                                     ?.musicPlaylistShelfRenderer
                                     ?.contents
                         if (data != null) {
-                            Logger.d("Data", "data: $data")
-                            Logger.d("Data", "data size: ${data.size}")
                             listContent.addAll(data)
                         }
-                        val header =
-                            result.header?.musicDetailHeaderRenderer
-                                ?: result.header?.musicEditablePlaylistDetailHeaderRenderer
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.tabs
-                                    ?.firstOrNull()
-                                    ?.tabRenderer
-                                    ?.content
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicResponsiveHeaderRenderer
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.tabs
-                                    ?.firstOrNull()
-                                    ?.tabRenderer
-                                    ?.content
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicEditablePlaylistDetailHeaderRenderer
-                                    ?.header
-                                    ?.musicResponsiveHeaderRenderer
-                        Logger.d("Header", "header: $header")
-                        val finalContinueParam =
-                            result.getPlaylistContinuation()
-                        Logger.d("Repository", "playlist data: ${listContent.size}")
-                        Logger.d("Repository", "continueParam: $finalContinueParam")
-//                        else {
-//                            var listTrack = playlistBrowse.tracks.toMutableList()
-                        Logger.d("Repository", "playlist final data: ${listContent.size}")
-                        if (finalContinueParam != null) {
-                            parsePlaylistData(header, listContent, radioId, viewString)?.let { playlist ->
+                        val header = extractPlaylistHeader(result)
+                        val finalContinueParam = result.getPlaylistContinuation()
+                        val parsed = parsePlaylistData(header, listContent, radioId, viewString)
+                        if (parsed != null && parsed.tracks.isNotEmpty()) {
+                            emit(
+                                Resource.Success(
+                                    Pair(
+                                        parsed.copy(
+                                            author = Author("", "YouTube Music"),
+                                        ),
+                                        finalContinueParam,
+                                    ),
+                                ),
+                            )
+                        } else {
+                            val fallback = fallbackTracksFromNextEndpoint(radioId)
+                            if (fallback != null) {
+                                val (nextTitle, tracksAndCont) = fallback
+                                val thumb = tracksAndCont.first.firstOrNull()?.thumbnails.orEmpty()
                                 emit(
                                     Resource.Success(
                                         Pair(
-                                            playlist.copy(
+                                            PlaylistBrowse(
                                                 author = Author("", "YouTube Music"),
+                                                description = parsed?.description.orEmpty(),
+                                                duration = "",
+                                                durationSeconds = 0,
+                                                id = radioId,
+                                                privacy = "PUBLIC",
+                                                thumbnails = parsed?.thumbnails?.takeIf { it.isNotEmpty() } ?: thumb,
+                                                title = parsed?.title?.takeIf { it.isNotBlank() } ?: nextTitle ?: "Mix",
+                                                trackCount = tracksAndCont.first.size,
+                                                tracks = tracksAndCont.first,
+                                                year = now().year.toString(),
                                             ),
-                                            finalContinueParam,
+                                            tracksAndCont.second,
                                         ),
                                     ),
                                 )
-                            } ?: emit(Resource.Error("Can't parse data"))
-                        } else {
-                            emit(Resource.Error("Continue param is null"))
+                            } else {
+                                emit(Resource.Error("Can't parse data"))
+                            }
                         }
                     }.onFailure { e ->
                         if (e is kotlinx.coroutines.CancellationException) throw e
-                        Logger.e("Playlist Data", e.message ?: e::class.simpleName ?: "Error")
-                        emit(Resource.Error(e.message.toString()))
+                        val fallback = fallbackTracksFromNextEndpoint(radioId)
+                        if (fallback != null) {
+                            val (nextTitle, tracksAndCont) = fallback
+                            emit(
+                                Resource.Success(
+                                    Pair(
+                                        PlaylistBrowse(
+                                            author = Author("", "YouTube Music"),
+                                            description = "",
+                                            duration = "",
+                                            durationSeconds = 0,
+                                            id = radioId,
+                                            privacy = "PUBLIC",
+                                            thumbnails = tracksAndCont.first.firstOrNull()?.thumbnails.orEmpty(),
+                                            title = nextTitle ?: "Mix",
+                                            trackCount = tracksAndCont.first.size,
+                                            tracks = tracksAndCont.first,
+                                            year = now().year.toString(),
+                                        ),
+                                        tracksAndCont.second,
+                                    ),
+                                ),
+                            )
+                        } else {
+                            Logger.e("Playlist Data", e.message ?: e::class.simpleName ?: "Error")
+                            emit(Resource.Error(e.message.toString()))
+                        }
                     }
             }
         }.flowOn(Dispatchers.IO)
@@ -345,31 +417,7 @@ internal class PlaylistRepositoryImpl(
                             Logger.d("getPlaylistData", "data: $data")
                             Logger.d("getPlaylistData", "data size: ${data.size}")
                         }
-                        val header =
-                            result.header?.musicDetailHeaderRenderer
-                                ?: result.header?.musicEditablePlaylistDetailHeaderRenderer
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.tabs
-                                    ?.firstOrNull()
-                                    ?.tabRenderer
-                                    ?.content
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicResponsiveHeaderRenderer
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.tabs
-                                    ?.firstOrNull()
-                                    ?.tabRenderer
-                                    ?.content
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicEditablePlaylistDetailHeaderRenderer
-                                    ?.header
-                                    ?.musicResponsiveHeaderRenderer
+                        val header = extractPlaylistHeader(result)
                         Logger.d("getPlaylistData", "header: $header")
                         var continueParam =
                             result.getPlaylistContinuation()
@@ -475,31 +523,7 @@ internal class PlaylistRepositoryImpl(
                             Logger.d("getPlaylistData", "data: $data")
                             Logger.d("getPlaylistData", "data size: ${data.size}")
                         }
-                        val header =
-                            result.header?.musicDetailHeaderRenderer
-                                ?: result.header?.musicEditablePlaylistDetailHeaderRenderer
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.tabs
-                                    ?.firstOrNull()
-                                    ?.tabRenderer
-                                    ?.content
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicResponsiveHeaderRenderer
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.tabs
-                                    ?.firstOrNull()
-                                    ?.tabRenderer
-                                    ?.content
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicEditablePlaylistDetailHeaderRenderer
-                                    ?.header
-                                    ?.musicResponsiveHeaderRenderer
+                        val header = extractPlaylistHeader(result)
                         Logger.d("getPlaylistData", "header: $header")
                         val continueParam =
                             result.getPlaylistContinuation()
@@ -509,16 +533,17 @@ internal class PlaylistRepositoryImpl(
                             result.getPlaylistShuffleEndpoint()
                         Logger.d("getPlaylistData", "Endpoint: $radioEndpoint $shuffleEndpoint")
                         try {
-                            parsePlaylistData(header, data ?: emptyList(), playlistId, viewString)?.let { playlist ->
+                            val parsed = parsePlaylistData(header, data ?: emptyList(), playlistId, viewString)
+                            if (parsed != null && parsed.tracks.isNotEmpty()) {
                                 emit(
                                     Resource.Success<Pair<PlaylistBrowse, String?>>(
                                         Pair(
-                                            playlist.copy(
+                                            parsed.copy(
                                                 tracks =
-                                                    playlist.tracks.toMutableList().apply {
+                                                    parsed.tracks.toMutableList().apply {
                                                         addAll(listContent)
                                                     },
-                                                trackCount = (playlist.trackCount + listContent.size),
+                                                trackCount = (parsed.trackCount + listContent.size),
                                                 shuffleEndpoint = shuffleEndpoint?.toYouTubeWatchEndpoint(),
                                                 radioEndpoint = radioEndpoint?.toYouTubeWatchEndpoint(),
                                             ),
@@ -526,11 +551,56 @@ internal class PlaylistRepositoryImpl(
                                         ),
                                     ),
                                 )
-                            } ?: emit(
-                                Resource.Error<
-                                    Pair<PlaylistBrowse, String?>,
-                                >("Error"),
-                            )
+                            } else {
+                                // Fallback for YouTube playlists / mixes whose browse page carries no shelf items
+                                // (e.g. WatchEndpoint-backed playlists, private mixes, or RD* playlists).
+                                val fallback = fallbackTracksFromNextEndpoint(playlistId)
+                                if (fallback != null) {
+                                    val (nextTitle, tracksAndCont) = fallback
+                                    emit(
+                                        Resource.Success<Pair<PlaylistBrowse, String?>>(
+                                            Pair(
+                                                PlaylistBrowse(
+                                                    author = parsed?.author ?: Author("", "YouTube Music"),
+                                                    description = parsed?.description.orEmpty(),
+                                                    duration = parsed?.duration.orEmpty(),
+                                                    durationSeconds = 0,
+                                                    id = playlistId,
+                                                    privacy = parsed?.privacy ?: "PUBLIC",
+                                                    thumbnails =
+                                                        parsed?.thumbnails?.takeIf { it.isNotEmpty() }
+                                                            ?: tracksAndCont.first.firstOrNull()?.thumbnails.orEmpty(),
+                                                    title = parsed?.title?.takeIf { it.isNotBlank() } ?: nextTitle ?: "Playlist",
+                                                    trackCount = tracksAndCont.first.size,
+                                                    tracks = tracksAndCont.first,
+                                                    year = parsed?.year ?: now().year.toString(),
+                                                    shuffleEndpoint = shuffleEndpoint?.toYouTubeWatchEndpoint(),
+                                                    radioEndpoint = radioEndpoint?.toYouTubeWatchEndpoint(),
+                                                ),
+                                                tracksAndCont.second,
+                                            ),
+                                        ),
+                                    )
+                                } else if (parsed != null) {
+                                    emit(
+                                        Resource.Success<Pair<PlaylistBrowse, String?>>(
+                                            Pair(
+                                                parsed.copy(
+                                                    shuffleEndpoint = shuffleEndpoint?.toYouTubeWatchEndpoint(),
+                                                    radioEndpoint = radioEndpoint?.toYouTubeWatchEndpoint(),
+                                                ),
+                                                continueParam,
+                                            ),
+                                        ),
+                                    )
+                                } else {
+                                    emit(
+                                        Resource.Error<
+                                            Pair<PlaylistBrowse, String?>,
+                                        >("Error"),
+                                    )
+                                }
+                            }
                         } catch (e: Exception) {
                             e.printStackTrace()
                             emit(
@@ -540,12 +610,38 @@ internal class PlaylistRepositoryImpl(
                             )
                         }
                     }.onFailure { e ->
-                        Logger.e("getPlaylistData", e.message ?: "Error")
-                        emit(
-                            Resource.Error<
-                                Pair<PlaylistBrowse, String?>,
-                            >(e.message.toString()),
-                        )
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        val fallback = fallbackTracksFromNextEndpoint(playlistId)
+                        if (fallback != null) {
+                            val (nextTitle, tracksAndCont) = fallback
+                            emit(
+                                Resource.Success<Pair<PlaylistBrowse, String?>>(
+                                    Pair(
+                                        PlaylistBrowse(
+                                            author = Author("", "YouTube Music"),
+                                            description = "",
+                                            duration = "",
+                                            durationSeconds = 0,
+                                            id = playlistId,
+                                            privacy = "PUBLIC",
+                                            thumbnails = tracksAndCont.first.firstOrNull()?.thumbnails.orEmpty(),
+                                            title = nextTitle ?: "Playlist",
+                                            trackCount = tracksAndCont.first.size,
+                                            tracks = tracksAndCont.first,
+                                            year = now().year.toString(),
+                                        ),
+                                        tracksAndCont.second,
+                                    ),
+                                ),
+                            )
+                        } else {
+                            Logger.e("getPlaylistData", e.message ?: "Error")
+                            emit(
+                                Resource.Error<
+                                    Pair<PlaylistBrowse, String?>,
+                                >(e.message.toString()),
+                            )
+                        }
                     }
             }
         }.flowOn(Dispatchers.IO)

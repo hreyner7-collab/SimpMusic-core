@@ -401,9 +401,9 @@ private fun provideResolvingDataSourceFactory(
                         Logger.d("Stream", "Audio")
                         val cleanUrl = stripConflictingRangeQuery(it)
                         val isExternalCdn = cleanUrl.contains("saavncdn.com")
-                        if (isExternalCdn && dataSpec.position == 0L) {
-                            // Clear any stale partial YouTube WebM chunks in playerCache so ExoPlayer
-                            // never mixes WebM bytes with MP4/AAC bytes under the same mediaId key.
+                        if (dataSpec.position == 0L) {
+                            // Clear any stale partial spans in playerCache whenever a fresh stream URL
+                            // is resolved at byte 0, preventing WebM <-> MP4 container splicing.
                             runCatching { playerCache.removeResource(mediaId) }
                         }
                         dataSpecReturn =
@@ -609,6 +609,9 @@ private fun userAgentForStreamUrl(url: String): String {
         "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
         "ANDROID_MUSIC" -> "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip"
         "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15"
+        "TVHTML5" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+        "MWEB" -> "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)"
         else -> "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
     }
 }

@@ -293,4 +293,23 @@ class MpvPlayerPlaybackFixesTest {
                 exec.shutdownNow()
             }
         }
+
+    @Test
+    fun stripsConflictingRangeQueryAndMatchesInnerTubeClientUserAgents() {
+        val raw = "https://rr3---sn-abc.googlevideo.com/videoplayback?expire=1700000000&c=VISIONOS&itag=140&range=0-7699504&cpn=xyz"
+        val stripped = stripConflictingMpvRangeQuery(raw)
+        assertFalse(stripped.contains("range=0-"))
+        assertTrue(stripped.contains("c=VISIONOS"))
+        assertTrue(stripped.contains("cpn=xyz"))
+        assertTrue(userAgentForMpvStreamUrl(stripped).startsWith("com.google.visionos.youtube/"))
+
+        val iosUrl = "https://rr1---sn-abc.googlevideo.com/videoplayback?c=IOS&itag=140"
+        assertTrue(userAgentForMpvStreamUrl(iosUrl).startsWith("com.google.ios.youtube/"))
+
+        val vrUrl = "https://rr2---sn-abc.googlevideo.com/videoplayback?c=ANDROID_VR&itag=251"
+        assertTrue(userAgentForMpvStreamUrl(vrUrl).startsWith("com.google.android.apps.youtube.vr.oculus/"))
+
+        val hlsManifest = "https://manifest.googlevideo.com/api/manifest/hls_playlist/range=0-100/index.m3u8"
+        assertEquals(hlsManifest, stripConflictingMpvRangeQuery(hlsManifest))
+    }
 }

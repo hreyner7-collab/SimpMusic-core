@@ -953,7 +953,14 @@ class MpvPlayer private constructor(
         // `start` is read by the next loadfile, so it rides on the handle like the options in [create]:
         // reset to "none" when startMs == 0 so a prior mid-track start doesn't leak to the next track.
         setPropertyString("start", if (startMs > 0) (startMs / 1000.0).toString() else "none")
-        if (!command("loadfile", url, "replace")) {
+        val cleanUrl = if (url.startsWith("edl://")) url else stripConflictingMpvRangeQuery(url)
+        if (cleanUrl.startsWith("http://", ignoreCase = true) ||
+            cleanUrl.startsWith("https://", ignoreCase = true) ||
+            cleanUrl.startsWith("edl://", ignoreCase = true)
+        ) {
+            setPropertyString("user-agent", userAgentForMpvStreamUrl(cleanUrl))
+        }
+        if (!command("loadfile", cleanUrl, "replace")) {
             lastEndFileError = -1
             lastEndFileErrorText = "loadfile failed"
             eventListener?.error(this)
@@ -1978,9 +1985,45 @@ internal fun buildMpvCreateOptions(
     opts["network-timeout"] = "15"
     opts["demuxer-max-bytes"] = maxBytes.toString()
     opts["demuxer-max-back-bytes"] = maxBackBytes.toString()
+    opts["user-agent"] = DEFAULT_MPV_STREAM_USER_AGENT
     opts["stream-lavf-o"] = lavfReconnect
     opts["demuxer-lavf-o"] = lavfReconnect
     return opts
+}
+
+private const val DEFAULT_MPV_STREAM_USER_AGENT =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+private val MPV_RANGE_QUERY_REGEX = Regex("([?&])range=0-\\d+(&?)")
+private val MPV_CLIENT_PARAM_REGEX = Regex("[?&]c=([^&;]+)")
+
+internal fun stripConflictingMpvRangeQuery(url: String): String {
+    if (!url.contains("range=0-") || url.contains(".m3u8") || url.contains(".mpd")) return url
+    return MPV_RANGE_QUERY_REGEX
+        .replace(url) { match ->
+            val leading = match.groupValues[1]
+            val trailing = match.groupValues[2]
+            when {
+                leading == "?" && trailing == "&" -> "?"
+                leading == "&" && trailing == "&" -> "&"
+                else -> ""
+            }
+        }.trimEnd('?', '&')
+}
+
+internal fun userAgentForMpvStreamUrl(url: String): String {
+    val client = MPV_CLIENT_PARAM_REGEX.find(url)?.groupValues?.getOrNull(1)?.uppercase()
+    return when (client) {
+        "VISIONOS" -> "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)"
+        "ANDROID" -> "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
+        "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        "ANDROID_MUSIC" -> "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip"
+        "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15"
+        "TVHTML5" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+        "MWEB" -> "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)"
+        else -> DEFAULT_MPV_STREAM_USER_AGENT
+    }
 }
 
 private val MPV_AUDIO_DEVICE_NAME_REGEX = Regex(""""name"\s*:\s*"((?:\\.|[^"\\])*)"""")

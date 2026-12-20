@@ -1,5 +1,6 @@
 package com.maxrave.domain.repository
 
+import com.maxrave.domain.data.type.PlaylistType
 import com.maxrave.domain.utils.Resource
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,7 +22,9 @@ data class SpotifyLibraryItem(
     val trackCount: Int,
     val localPlaylistId: Long? = null,
     val lastSyncedAtMs: Long? = null,
-)
+) : PlaylistType {
+    override fun playlistType(): PlaylistType.Type = PlaylistType.Type.LOCAL
+}
 
 data class SpotifyLibraryLoadProgress(
     val stage: String,

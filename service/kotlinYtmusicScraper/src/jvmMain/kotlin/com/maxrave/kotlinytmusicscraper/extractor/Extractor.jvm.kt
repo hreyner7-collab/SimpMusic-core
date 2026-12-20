@@ -77,39 +77,36 @@ actual class Extractor {
             val effectiveCookie = if (noLogIn) "" else savedCookie
             ServiceList.YouTube.tokens = effectiveCookie
             val isSignedIn = effectiveCookie.isNotBlank()
-            // Signed-in users route PipePipe through "web" so PipePipe attaches Cookie + SAPISIDHASH
-            // and populates webStreamingData instead of failing on anonymous "visionos" bot checks.
             val primaryClient = if (isSignedIn) CLIENT_WEB else CLIENT_VISIONOS
 
-            // Tier 1 — ciphers solved locally.
-            // Re-registered every time: PipePipe drops the local decoder for good the first time it
-            // throws, and the getter is package-private so its state cannot be read from here.
             YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
             val localAttempt = pipePipeStreams(videoId, LOCAL_TIER, primaryClient)
             localAttempt.streams?.let { return it }
 
-            if (localAttempt.botBlocked) {
-                // Short-circuit: pipepipe.dev only changes JS cipher solving and cannot bypass a
-                // YouTube bot-check; anonymous BravePipe also hits anonymous visionos.
-                if (isSignedIn && primaryClient == CLIENT_WEB && !Thread.currentThread().isInterrupted) {
-                    val tvAttempt = pipePipeStreams(videoId, LOCAL_TIER, CLIENT_TV_DOWNGRADED)
-                    tvAttempt.streams?.let { return it }
-                }
+            if (isSignedIn && !Thread.currentThread().isInterrupted) {
+                val tvAttempt = pipePipeStreams(videoId, LOCAL_TIER, CLIENT_TV_DOWNGRADED)
+                tvAttempt.streams?.let { return it }
+
+                // Signed-in WEB frequently serves SABR-only or anti-bot challenges; fall back to
+                // cookie-less VISIONOS so signed-in sessions keep 100% of anonymous playback reach.
+                ServiceList.YouTube.tokens = ""
+                val anonVisionAttempt = pipePipeStreams(videoId, LOCAL_TIER, CLIENT_VISIONOS)
+                anonVisionAttempt.streams?.let { return it }
+            } else if (localAttempt.botBlocked) {
                 return emptyList()
             }
 
             if (Thread.currentThread().isInterrupted) return emptyList()
 
-            // Tier 2 — same extractor with no local decoder at all, so every challenge is solved at
-            // api.pipepipe.dev. This is the tier a 403/cipher failure from tier 1 must reach.
             YoutubeApiDecoder.setLocalDecoder(null)
-            val remoteAttempt = pipePipeStreams(videoId, REMOTE_TIER, primaryClient)
+            val remoteClient = if (ServiceList.YouTube.tokens.isNullOrBlank()) CLIENT_VISIONOS else primaryClient
+            val remoteAttempt = pipePipeStreams(videoId, REMOTE_TIER, remoteClient)
             remoteAttempt.streams?.let { return it }
-            if (remoteAttempt.botBlocked || Thread.currentThread().isInterrupted) return emptyList()
+            if (Thread.currentThread().isInterrupted) return emptyList()
 
-            // Tier 3 — a different extractor entirely.
             return braveStreams(videoId)
         } finally {
+            ServiceList.YouTube.tokens = savedCookie
             extractorLock.unlock()
         }
     }

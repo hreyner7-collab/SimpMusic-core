@@ -88,23 +88,30 @@ actual class Extractor {
             val localAttempt = pipePipeStreams(videoId, LOCAL_TIER, primaryClient)
             localAttempt.streams?.let { return it }
 
-            if (localAttempt.botBlocked) {
-                if (isSignedIn && primaryClient == CLIENT_WEB && !Thread.currentThread().isInterrupted) {
-                    val tvAttempt = pipePipeStreams(videoId, LOCAL_TIER, CLIENT_TV_DOWNGRADED)
-                    tvAttempt.streams?.let { return it }
-                }
+            if (isSignedIn && !Thread.currentThread().isInterrupted) {
+                val tvAttempt = pipePipeStreams(videoId, LOCAL_TIER, CLIENT_TV_DOWNGRADED)
+                tvAttempt.streams?.let { return it }
+
+                // Signed-in WEB frequently serves SABR-only or anti-bot challenges; fall back to
+                // cookie-less VISIONOS so signed-in sessions keep 100% of anonymous playback reach.
+                ServiceList.YouTube.tokens = ""
+                val anonVisionAttempt = pipePipeStreams(videoId, LOCAL_TIER, CLIENT_VISIONOS)
+                anonVisionAttempt.streams?.let { return it }
+            } else if (localAttempt.botBlocked) {
                 return emptyList()
             }
 
             if (Thread.currentThread().isInterrupted) return emptyList()
 
             YoutubeApiDecoder.setLocalDecoder(null)
-            val remoteAttempt = pipePipeStreams(videoId, REMOTE_TIER, primaryClient)
+            val remoteClient = if (ServiceList.YouTube.tokens.isNullOrBlank()) CLIENT_VISIONOS else primaryClient
+            val remoteAttempt = pipePipeStreams(videoId, REMOTE_TIER, remoteClient)
             remoteAttempt.streams?.let { return it }
-            if (remoteAttempt.botBlocked || Thread.currentThread().isInterrupted) return emptyList()
+            if (Thread.currentThread().isInterrupted) return emptyList()
 
             return braveStreams(videoId)
         } finally {
+            ServiceList.YouTube.tokens = savedCookie
             extractorLock.unlock()
         }
     }

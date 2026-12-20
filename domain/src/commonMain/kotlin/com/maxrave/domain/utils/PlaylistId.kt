@@ -12,7 +12,7 @@ package com.maxrave.domain.utils
  * Deliberately not the bare `RD` prefix: `RDCLAK5uy_…` is a curated YouTube Music playlist with a
  * finite track list, and calling it a radio would hide its download button.
  */
-private val RADIO_PLAYLIST_ID_PREFIXES = listOf("RDAMVM", "RDEM", "RDAT", "RDTM")
+private val RADIO_PLAYLIST_ID_PREFIXES = listOf("RDAMVM", "RDEM", "RDAT", "RDTM", "RDMM", "RDAMPL", "RDAO", "RDQM")
 
 private val RADIO_MIX_ID_PREFIXES = listOf("RDAT", "RDTM")
 

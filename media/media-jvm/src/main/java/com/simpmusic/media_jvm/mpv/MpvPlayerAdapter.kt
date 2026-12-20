@@ -2509,8 +2509,9 @@ class MpvPlayerAdapter internal constructor(
      * always resolves to a single audio URL and never opens a video stream.
      */
     private fun buildPlaybackUrl(source: PlayableSource): String {
-        val audioSlave = source.audioSlaveUrl
-        return if (audioSlave != null) buildEdlUrl(source.url, audioSlave) else source.url
+        val cleanPrimary = stripConflictingMpvRangeQuery(source.url)
+        val audioSlave = source.audioSlaveUrl?.let(::stripConflictingMpvRangeQuery)
+        return if (audioSlave != null) buildEdlUrl(cleanPrimary, audioSlave) else cleanPrimary
     }
 
     /**

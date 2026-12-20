@@ -312,20 +312,13 @@ fun MusicShelfRenderer.Content.toPlaylistItemData(): MusicResponsiveListItemRend
     this.musicResponsiveListItemRenderer?.playlistItemData
 
 fun MusicShelfRenderer.Content.toSongItem(): SongItem? {
-    val flexColumns = this.musicResponsiveListItemRenderer?.flexColumns
-    val fixedColumns = this.musicResponsiveListItemRenderer?.fixedColumns
-    val menu = this.musicResponsiveListItemRenderer?.menu
+    val renderer = this.musicResponsiveListItemRenderer ?: return null
+    val flexColumns = renderer.flexColumns
+    val fixedColumns = renderer.fixedColumns
+    val menu = renderer.menu
+    val resolvedId = renderer.videoId?.takeIf { it.isNotBlank() } ?: return null
     return SongItem(
-        id =
-            flexColumns
-                ?.firstOrNull()
-                ?.musicResponsiveListItemFlexColumnRenderer
-                ?.text
-                ?.runs
-                ?.firstOrNull()
-                ?.navigationEndpoint
-                ?.watchEndpoint
-                ?.videoId ?: return null,
+        id = resolvedId,
         title =
             flexColumns
                 .firstOrNull()
