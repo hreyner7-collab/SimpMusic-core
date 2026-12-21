@@ -2511,7 +2511,25 @@ class MpvPlayerAdapter internal constructor(
     private fun buildPlaybackUrl(source: PlayableSource): String {
         val cleanPrimary = stripConflictingMpvRangeQuery(source.url)
         val audioSlave = source.audioSlaveUrl?.let(::stripConflictingMpvRangeQuery)
-        return if (audioSlave != null) buildEdlUrl(cleanPrimary, audioSlave) else cleanPrimary
+        if (audioSlave != null) return buildEdlUrl(cleanPrimary, audioSlave)
+        // Route progressive HTTP audio on real Desktop playback through our localhost loopback proxy
+        // so libmpv starts from HeadChunkCache RAM in <1ms and reuses the warmed HTTP/2 pool.
+        val canUseFastProxy =
+            playerFactory == null &&
+                !source.isVideo &&
+                !source.isLive &&
+                dataStoreManager.getJVMProxy() == null &&
+                (cleanPrimary.startsWith("http://", ignoreCase = true) || cleanPrimary.startsWith("https://", ignoreCase = true)) &&
+                !cleanPrimary.contains(".m3u8", ignoreCase = true) &&
+                !cleanPrimary.contains(".mpd", ignoreCase = true)
+        return if (canUseFastProxy) {
+            com.simpmusic.media_jvm.cache.HeadChunkLoopbackProxy.shared.wrapUrl(
+                upstreamUrl = cleanPrimary,
+                userAgent = userAgentForMpvStreamUrl(cleanPrimary),
+            )
+        } else {
+            cleanPrimary
+        }
     }
 
     /**

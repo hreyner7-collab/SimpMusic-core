@@ -15,6 +15,7 @@ kotlin {
     dependencies {
         implementation(projects.common)
         implementation(projects.domain)
+        implementation(projects.ktorExt)
         implementation(platform(libs.koin.bom))
         implementation(libs.koin.jvm)
         implementation(libs.kotlinx.serialization.json)

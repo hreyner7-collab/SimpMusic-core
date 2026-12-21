@@ -53,6 +53,7 @@ dependencies {
 
     implementation(projects.common)
     implementation(projects.domain)
+    implementation(projects.ktorExt)
 
     // Koin
     implementation(platform(libs.koin.bom))

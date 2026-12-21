@@ -36,19 +36,21 @@ class HeadChunkCacheTest {
     }
 
     @Test
-    fun enforcesStrictTwoEntryAnd256KbMemoryCap() {
+    fun enforcesBoundedEntryAndMemoryCap() {
         val oversized = ByteArray(200_000) { 0x4F }
-        HeadChunkCache.put("https://cdn.example.com/a.webm", oversized, totalLength = 5_000_000L)
-        HeadChunkCache.put("https://cdn.example.com/b.webm", oversized, totalLength = 5_000_000L)
-        HeadChunkCache.put("https://cdn.example.com/c.webm", oversized, totalLength = 5_000_000L)
+        val totalPuts = HeadChunkCache.MAX_ENTRIES + 2
+        for (i in 0 until totalPuts) {
+            HeadChunkCache.put("https://cdn.example.com/track_$i.webm", oversized, totalLength = 5_000_000L)
+        }
 
-        assertNull(HeadChunkCache.get("https://cdn.example.com/a.webm"))
-        val hitB = HeadChunkCache.get("https://cdn.example.com/b.webm")
-        val hitC = HeadChunkCache.get("https://cdn.example.com/c.webm")
-        assertNotNull(hitB)
-        assertNotNull(hitC)
-        assertEquals(HeadChunkCache.MAX_CHUNK_BYTES, hitB.bytes.size)
-        assertEquals(HeadChunkCache.MAX_CHUNK_BYTES, hitC.bytes.size)
+        assertNull(HeadChunkCache.get("https://cdn.example.com/track_0.webm"))
+        assertNull(HeadChunkCache.get("https://cdn.example.com/track_1.webm"))
+        val hitFirstKept = HeadChunkCache.get("https://cdn.example.com/track_2.webm")
+        val hitLastKept = HeadChunkCache.get("https://cdn.example.com/track_${totalPuts - 1}.webm")
+        assertNotNull(hitFirstKept)
+        assertNotNull(hitLastKept)
+        assertEquals(HeadChunkCache.MAX_CHUNK_BYTES, hitFirstKept.bytes.size)
+        assertEquals(HeadChunkCache.MAX_CHUNK_BYTES, hitLastKept.bytes.size)
         assertTrue(HeadChunkCache.totalBufferedBytes() <= HeadChunkCache.MAX_ENTRIES * HeadChunkCache.MAX_CHUNK_BYTES)
     }
 

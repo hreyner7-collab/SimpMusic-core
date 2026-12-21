@@ -69,14 +69,14 @@ kotlin {
                 // Add Android-specific dependencies here. Note that this source set depends on
                 // commonMain by default and will correctly pull the Android artifacts of any KMP
                 // dependencies declared in commonMain.
-                implementation(libs.ktor.client.okhttp)
+                api(libs.ktor.client.okhttp)
                 implementation(libs.brotli.dec)
             }
         }
 
         jvmMain {
             dependencies {
-                implementation(libs.ktor.client.okhttp)
+                api(libs.ktor.client.okhttp)
                 implementation(libs.brotli.dec)
             }
         }

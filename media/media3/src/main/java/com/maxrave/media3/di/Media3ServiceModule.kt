@@ -639,17 +639,19 @@ private fun provideHttpDataSourceFactory(
     DefaultDataSource.Factory(
         context,
         OkHttpDataSource.Factory(
-            OkHttpClient
-                .Builder()
-                .retryOnConnectionFailure(true)
-                .connectTimeout(30.seconds)
-                .readTimeout(30.seconds)
-                .addInterceptor { chain ->
-                    val req = chain.request()
-                    val ua = userAgentForStreamUrl(req.url.toString())
-                    chain.proceed(req.newBuilder().header("User-Agent", ua).build())
-                }.proxy(
-                    proxy,
+            com.maxrave.ktorext.FastOkHttpPool
+                .applyFastConfig(
+                    OkHttpClient
+                        .Builder()
+                        .connectTimeout(30.seconds)
+                        .readTimeout(30.seconds)
+                        .addInterceptor { chain ->
+                            val req = chain.request()
+                            val ua = userAgentForStreamUrl(req.url.toString())
+                            chain.proceed(req.newBuilder().header("User-Agent", ua).build())
+                        }.proxy(
+                            proxy,
+                        ),
                 ).build(),
         ),
     )

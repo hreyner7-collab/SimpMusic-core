@@ -35,6 +35,7 @@ import com.maxrave.kotlinytmusicscraper.models.response.RemoteConfig
 import com.maxrave.kotlinytmusicscraper.utils.normalizeCookieString
 import com.maxrave.kotlinytmusicscraper.utils.parseCookieString
 import com.maxrave.kotlinytmusicscraper.utils.sha1
+import com.maxrave.ktorext.configureFastEngine
 import com.maxrave.ktorext.curl.CurlLogger
 import com.maxrave.ktorext.encoding.brotli
 import com.maxrave.ktorext.getEngine
@@ -106,6 +107,14 @@ private const val DOWNLOAD_USER_AGENT =
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 private const val DEFAULT_PARALLEL_DOWNLOADS = 4
 private const val CHUNK_SIZE = 1024L * 1024L // 1MB per chunk
+private const val FAST_HEAD_PROBE_BYTES = 32_768L // 32 KB (~2s Opus / full AAC header)
+private const val FAST_PLAYER_FIELD_MASK =
+    "playabilityStatus(status,reason)," +
+        "streamingData.adaptiveFormats(itag,url,mimeType,bitrate,audioSampleRate,contentLength)," +
+        "streamingData.formats(itag,url,mimeType,bitrate,audioSampleRate,contentLength)," +
+        "streamingData.expiresInSeconds," +
+        "streamingData.hlsManifestUrl," +
+        "videoDetails(videoId,title,author,lengthSeconds,isLive)"
 
 class Ytmusic {
     val normalJson =
@@ -120,9 +129,13 @@ class Ytmusic {
     private var externalAudioClient: HttpClient? = null
     private var probeClient: HttpClient? = null
 
+    @kotlin.concurrent.Volatile
+    private var lastWarmCdnOrigin: String? = null
+
     private suspend fun getExternalAudioClient(): HttpClient =
         clientMutex.withLock {
             externalAudioClient ?: HttpClient(getEngine()) {
+                configureFastEngine()
                 expectSuccess = false
                 install(HttpTimeout) {
                     connectTimeoutMillis = 3_000L
@@ -144,6 +157,7 @@ class Ytmusic {
     private suspend fun getProbeClient(): HttpClient =
         clientMutex.withLock {
             probeClient ?: HttpClient(getEngine()) {
+                configureFastEngine()
                 expectSuccess = false
                 install(HttpTimeout) {
                     connectTimeoutMillis = 3_000L
@@ -164,6 +178,7 @@ class Ytmusic {
 
     private fun getDownloadClient(): HttpClient =
         downloadClient ?: HttpClient(getEngine()) {
+            configureFastEngine()
             expectSuccess = true
             install(HttpRedirect) {
                 checkHttpMethod = false
@@ -235,6 +250,7 @@ class Ytmusic {
     @OptIn(ExperimentalSerializationApi::class)
     private fun createClient() =
         HttpClient(getEngine()) {
+            configureFastEngine()
             expectSuccess = true
             // Speed: CurlLogger and Logging(LogLevel.ALL) cloned and printed every request/response
             // body (and leaked cookies) on the hot path. Removed. sign-in on this client lands in the app log in one place. Host and path
@@ -498,6 +514,7 @@ class Ytmusic {
         header(HttpHeaders.UserAgent, client.userAgent)
         header("X-YouTube-Client-Name", "${client.xClientName ?: client.clientName}")
         header("X-YouTube-Client-Version", client.clientVersion)
+        header("X-Goog-FieldMask", FAST_PLAYER_FIELD_MASK)
         if (!anonymousVisitorData.isNullOrBlank()) {
             header("X-Goog-Visitor-Id", anonymousVisitorData)
         }
@@ -556,10 +573,11 @@ class Ytmusic {
     private val contentRangeTotalRegex = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
 
     /**
-     * Probes an extracted media URL with a real 128 KB byte-range GET (`bytes=0-131071`), verifies
-     * both a 2xx status and genuine non-HTML/JSON media payload bytes (`>= 64` bytes), and stores
-     * the captured head chunk in [com.maxrave.domain.data.player.HeadChunkCache] so playback starts
-     * from RAM in 0 ms without downloading byte `0` a second time.
+     * Probes an extracted media URL with a fast 32 KB byte-range GET (`bytes=0-32767`, ~2 s of Opus
+     * or full MP4 header + opening AAC frames), verifies both a 2xx status and genuine non-HTML/JSON
+     * media payload bytes (`>= 64` bytes), and stores the captured head chunk in
+     * [com.maxrave.domain.data.player.HeadChunkCache] so playback starts from RAM in 0 ms while
+     * reusing the warmed HTTP/2 + TLS connection for bytes `32768..EOF`.
      */
     suspend fun probeAndCaptureHeadChunk(
         url: String,
@@ -571,7 +589,7 @@ class Ytmusic {
                 getProbeClient()
                     .prepareRequest {
                         url(url)
-                        header(HttpHeaders.Range, "bytes=0-131071")
+                        header(HttpHeaders.Range, "bytes=0-${FAST_HEAD_PROBE_BYTES - 1L}")
                         if (!userAgent.isNullOrBlank()) {
                             header(HttpHeaders.UserAgent, userAgent)
                         }
@@ -585,12 +603,16 @@ class Ytmusic {
                                     } else {
                                         null
                                     }
-                            val packet = res.bodyAsChannel().readRemaining(131_072L)
+                            val packet = res.bodyAsChannel().readRemaining(FAST_HEAD_PROBE_BYTES)
                             val bytes = packet.readByteArray()
                             if (bytes.size >= 64) {
                                 val b0 = bytes[0].toInt() and 0xFF
                                 if (b0 != '<'.code && b0 != '{'.code) {
                                     com.maxrave.domain.data.player.HeadChunkCache.put(url, bytes, totalBytes)
+                                    val hostEnd = url.indexOf('/', startIndex = 8)
+                                    if (hostEnd > 8 && url.contains("googlevideo.com", ignoreCase = true)) {
+                                        lastWarmCdnOrigin = url.substring(0, hostEnd)
+                                    }
                                     captured = bytes to totalBytes
                                 }
                             }
@@ -633,7 +655,8 @@ class Ytmusic {
             launch {
                 runCatching {
                     withTimeoutOrNull(2_500L) {
-                        getProbeClient().get("https://www.youtube.com/generate_204")
+                        val cdnOrigin = lastWarmCdnOrigin ?: "https://redirector.googlevideo.com"
+                        getProbeClient().get("$cdnOrigin/generate_204")
                     }
                 }
             }

@@ -137,6 +137,35 @@ internal class StreamRepositoryImpl(
     private val hqCheckedInSession = HashSet<String>(128)
     private val hqBlockedInSession = HashSet<String>(128)
 
+    @kotlin.concurrent.Volatile
+    private var cachedSettingsOwner: DataStoreManager? = null
+
+    @kotlin.concurrent.Volatile
+    private var cachedQuality: String? = null
+
+    @kotlin.concurrent.Volatile
+    private var cachedDownloadQuality: String? = null
+
+    @kotlin.concurrent.Volatile
+    private var cachedAudioLang: String? = null
+
+    private fun ensureSettingsSubscribed(dataStoreManager: DataStoreManager) {
+        if (cachedSettingsOwner === dataStoreManager) return
+        cachedSettingsOwner = dataStoreManager
+        cachedQuality = null
+        cachedDownloadQuality = null
+        cachedAudioLang = null
+        backgroundScope.launch {
+            runCatching { dataStoreManager.quality.collect { cachedQuality = it } }
+        }
+        backgroundScope.launch {
+            runCatching { dataStoreManager.downloadQuality.collect { cachedDownloadQuality = it } }
+        }
+        backgroundScope.launch {
+            runCatching { dataStoreManager.preferredAudioLanguage.collect { cachedAudioLang = it } }
+        }
+    }
+
     private suspend fun isHqCheckedInSession(videoId: String): Boolean =
         hqCheckedMutex.withLock { videoId in hqCheckedInSession || videoId in hqBlockedInSession }
 
@@ -387,13 +416,16 @@ internal class StreamRepositoryImpl(
         muxed: Boolean,
     ): Flow<String?> =
         flow {
-            val itag =
+            ensureSettingsSubscribed(dataStoreManager)
+            val qualityStr =
                 if (isDownloading) {
-                    QUALITY.itagOf(dataStoreManager.downloadQuality.first())
+                    cachedDownloadQuality ?: dataStoreManager.downloadQuality.first().also { cachedDownloadQuality = it }
                 } else {
-                    QUALITY.itagOf(dataStoreManager.quality.first())
+                    cachedQuality ?: dataStoreManager.quality.first().also { cachedQuality = it }
                 }
-            val preferredAudioLanguage = dataStoreManager.preferredAudioLanguage.first()
+            val itag = QUALITY.itagOf(qualityStr)
+            val preferredAudioLanguage =
+                cachedAudioLang ?: dataStoreManager.preferredAudioLanguage.first().also { cachedAudioLang = it }
             val streamCacheKey = "$videoId|$itag|$preferredAudioLanguage"
             if (!isDownloading && !isVideo && !muxed) {
                 if (!isHqBlockedInSession(videoId)) {
@@ -426,41 +458,34 @@ internal class StreamRepositoryImpl(
                 } else {
                     ITAG.VIDEO_360P
                 }
-            // Start verified 320 kbps lookup IN PARALLEL with YouTube using lock-free TrackMetadataRegistry
-            // (or local Room metadata <2ms) so upgrading to 320 kbps adds ZERO delay even on brand-new
-            // Discover Mix / Radio / Search tracks that aren't yet in Room.
+            // Lock-free RAM lookup (<0.01ms) only — NEVER block launching YouTube on a Room SQLite query!
             val registryHint =
                 if (!isVideo && !muxed) {
                     com.maxrave.domain.data.player.TrackMetadataRegistry.get(videoId)
                 } else {
                     null
                 }
-            val localSong =
-                if (!isVideo && !muxed && (registryHint == null || registryHint.durationSeconds == null)) {
-                    runCatching { localDataSource.getSong(videoId) }.getOrNull()
-                } else {
-                    null
-                }
-            val initialTitle = registryHint?.title?.takeIf { it.isNotBlank() } ?: localSong?.title.orEmpty()
-            val initialAuthor =
-                registryHint?.artists?.takeIf { it.isNotBlank() }
-                    ?: localSong?.artistName?.joinToString(", ").orEmpty()
-            val initialDurationSec =
-                registryHint?.durationSeconds?.takeIf { it in 20..900 }
-                    ?: localSong?.durationSeconds?.takeIf { it in 20..900 }
+            val initialTitle = registryHint?.title?.takeIf { it.isNotBlank() }.orEmpty()
+            val initialAuthor = registryHint?.artists?.takeIf { it.isNotBlank() }.orEmpty()
+            val initialDurationSec = registryHint?.durationSeconds?.takeIf { it in 20..900 }
             val hqBlocked = isHqBlockedInSession(videoId)
             val parallelHqDeferred: Deferred<com.maxrave.kotlinytmusicscraper.VerifiedHighQualityStream?>? =
-                if (
-                    !hqBlocked &&
-                    !isVideo &&
-                    !muxed &&
-                    initialTitle.isNotBlank()
-                ) {
+                if (!hqBlocked && !isVideo && !muxed) {
                     backgroundScope.async {
+                        val localSong =
+                            if (initialTitle.isBlank() || initialDurationSec == null) {
+                                runCatching { localDataSource.getSong(videoId) }.getOrNull()
+                            } else {
+                                null
+                            }
+                        val hqTitle = initialTitle.ifBlank { localSong?.title.orEmpty() }
+                        val hqAuthor = initialAuthor.ifBlank { localSong?.artistName?.joinToString(", ").orEmpty() }
+                        val hqDur = initialDurationSec ?: localSong?.durationSeconds?.takeIf { it in 20..900 }
+                        if (hqTitle.isBlank()) return@async null
                         youTube.resolveHighQualityAudioStream(
-                            title = initialTitle,
-                            author = initialAuthor,
-                            durationSeconds = initialDurationSec,
+                            title = hqTitle,
+                            author = hqAuthor,
+                            durationSeconds = hqDur,
                         )
                     }
                 } else {
@@ -483,9 +508,15 @@ internal class StreamRepositoryImpl(
                 var author =
                     videoDetails?.author?.takeIf { it.isNotBlank() }
                         ?: initialAuthor
-                val durationSec =
+                var durationSec =
                     videoDetails?.lengthSeconds?.toIntOrNull()?.takeIf { it in 20..900 }
                         ?: initialDurationSec
+                if (title.isBlank() || durationSec == null) {
+                    val localFallback = runCatching { localDataSource.getSong(videoId) }.getOrNull()
+                    if (title.isBlank()) title = localFallback?.title.orEmpty()
+                    if (author.isBlank()) author = localFallback?.artistName?.joinToString(", ").orEmpty()
+                    if (durationSec == null) durationSec = localFallback?.durationSeconds?.takeIf { it in 20..900 }
+                }
                 if (title.isBlank()) {
                     val oembed = youTube.fetchOEmbedMetadata(videoId)
                     if (oembed != null) {

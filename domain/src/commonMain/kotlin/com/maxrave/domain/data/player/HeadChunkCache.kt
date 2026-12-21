@@ -12,12 +12,13 @@ import kotlin.time.TimeSource
  * captured during stream verification so the media player can decode and start audio output in 0 ms
  * from RAM instead of opening a second connection to re-download byte `0`.
  *
- * Memory budget: capped at [MAX_ENTRIES] (2) × [MAX_CHUNK_BYTES] (128 KB) = 256 KB max RAM.
+ * Memory budget: capped at [MAX_ENTRIES] (12) × [MAX_CHUNK_BYTES] (128 KB) = 1.5 MB worst-case
+ * (~384 KB typical with 32 KB fast-probe chunks).
  */
 object HeadChunkCache {
-    const val MAX_ENTRIES: Int = 2
+    const val MAX_ENTRIES: Int = 12
     const val MAX_CHUNK_BYTES: Int = 131_072
-    val DEFAULT_TTL: Duration = 90.seconds
+    val DEFAULT_TTL: Duration = 180.seconds
 
     data class Entry(
         val key: String,

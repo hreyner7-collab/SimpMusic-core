@@ -1909,6 +1909,10 @@ class YouTube {
                         }
                     val webRemixDeferred =
                         async(Dispatchers.Default) {
+                            // Stagger WEB_REMIX by 380ms so the 99% fast path (VISIONOS/IOS/ANDROID_VR
+                            // resolving in ~200-280ms) never wastes an HTTP/2 POST or CPU on a request
+                            // that would immediately be cancelled.
+                            delay(380L)
                             runCatching {
                                 kotlinx.coroutines.withTimeout(4500L) {
                                     ytMusic
