@@ -387,6 +387,9 @@ class JvmMediaPlayerHandlerImpl(
     @Volatile
     private var lastErrorMediaId: String? = null
 
+    @Volatile
+    private var explicitContentAllowed: Boolean = true
+
     private var errorAutoSkipJob: Job? = null
 
     private var initPlaybackJob: Job? = null
@@ -517,6 +520,11 @@ class JvmMediaPlayerHandlerImpl(
         getFormatJob = Job()
         jobWatchtime = Job()
         skipSilent = runBlocking { dataStoreManager.skipSilent.first() == TRUE }
+        backgroundScope.launch {
+            dataStoreManager.explicitContentEnabled.collectLatest { enabled ->
+                explicitContentAllowed = enabled != FALSE
+            }
+        }
         backgroundScope.launch {
             dataStoreManager.playbackBlocklistFlow().collectLatest { state ->
                 currentBlocklist = state
@@ -2885,7 +2893,7 @@ class JvmMediaPlayerHandlerImpl(
             }
         val gen = loadMediaItemGeneration.incrementAndGet()
         cancelQueueLoadingJobs()
-        if (track.isExplicit && dataStoreManager.explicitContentEnabled.first() == FALSE) {
+        if (track.isExplicit && !explicitContentAllowed) {
             showToast(ToastType.ExplicitContent)
             return
         }
@@ -2908,7 +2916,14 @@ class JvmMediaPlayerHandlerImpl(
         }
         when (type) {
             SONG_CLICK, VIDEO_CLICK, SHARE -> {
-                getRelated(track.videoId)
+                // Give Track #0 350ms of uncontested VIP network & CPU headroom before fetching radio queue.
+                getRelatedJob =
+                    coroutineScope.launch {
+                        delay(350L)
+                        if (loadMediaItemGeneration.get() == gen) {
+                            getRelated(track.videoId)
+                        }
+                    }
             }
 
             PLAYLIST_CLICK, ALBUM_CLICK, RADIO_CLICK -> {

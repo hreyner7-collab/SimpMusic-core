@@ -1964,8 +1964,8 @@ internal fun buildMpvCreateOptions(
     opts["cache-pause"] = "no"
     opts["cache-pause-initial"] = "no"
     opts["demuxer-readahead-secs"] = aheadBufferSecs.toString()
-    opts["demuxer-lavf-probesize"] = "32768"
-    opts["demuxer-lavf-analyzeduration"] = "0.05"
+    opts["demuxer-lavf-probesize"] = if (liveStream) "32768" else "8192"
+    opts["demuxer-lavf-analyzeduration"] = if (liveStream) "0.05" else "0"
     opts["audio-buffer"] = if (mirrorMode) "0.75" else "0.50"
     opts["audio-exclusive"] = "no"
     opts["audio-format"] = "float"

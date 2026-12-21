@@ -396,7 +396,7 @@ internal object HighQualityAudioResolver {
                 var verified: VerifiedHighQualityStream? = null
                 httpClient
                     .prepareGet(candidate.url320) {
-                        header(HttpHeaders.Range, "bytes=0-65535")
+                        header(HttpHeaders.Range, "bytes=0-131071")
                     }.execute { res ->
                         if (res.status.value !in 200..206) return@execute
                         val contentType = res.headers[HttpHeaders.ContentType]?.lowercase().orEmpty()
@@ -416,12 +416,13 @@ internal object HighQualityAudioResolver {
                             return@execute
                         }
 
-                        val packet = res.bodyAsChannel().readRemaining(2048L)
+                        val packet = res.bodyAsChannel().readRemaining(131_072L)
                         val sample = packet.readByteArray()
                         if (!isPlayableAudioHeader(sample)) {
                             Logger.w(TAG, "Rejecting non-audio payload for ${candidate.title} (${sample.size} bytes)")
                             return@execute
                         }
+                        com.maxrave.domain.data.player.HeadChunkCache.put(candidate.url320, sample, totalBytes)
 
                         verified =
                             VerifiedHighQualityStream(

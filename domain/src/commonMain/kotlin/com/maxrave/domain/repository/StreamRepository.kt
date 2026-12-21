@@ -74,6 +74,12 @@ interface StreamRepository {
     suspend fun invalidateFormat(videoId: String)
 
     /**
+     * Pre-warms network connections, anonymous visitor tokens, and cipher decoders on app launch
+     * so the very first track tap resolves without cold-start latency.
+     */
+    suspend fun warmUp() {}
+
+    /**
      * Which extractor and cipher decoder produced this video's stream URLs, for the info sheet.
      *
      * Null until the video has actually been extracted in this run — it is not persisted, because it

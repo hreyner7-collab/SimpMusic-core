@@ -576,7 +576,11 @@ private fun provideCacheDataSource(
             CacheDataSource
                 .Factory()
                 .setCache(playerCache)
-                .setUpstreamDataSourceFactory(provideHttpDataSourceFactory(context, proxy)),
+                .setUpstreamDataSourceFactory(
+                    com.maxrave.media3.datasource.HeadChunkDataSource.Factory(
+                        provideHttpDataSourceFactory(context, proxy),
+                    ),
+                ),
         ).setCacheWriteDataSinkFactory(null)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
@@ -651,7 +655,7 @@ private fun provideLoadControl(): LoadControl =
             // bufferForPlaybackMs=
             0,
             // bufferForPlaybackAfterRebufferMs=
-            500,
+            250,
         ).setBackBuffer(30_000, true)
         .setPrioritizeTimeOverSizeThresholds(true)
         .build()

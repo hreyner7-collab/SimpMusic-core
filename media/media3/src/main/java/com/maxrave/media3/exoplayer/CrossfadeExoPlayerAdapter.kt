@@ -840,7 +840,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                             90_000,
                             240_000,
                             0,
-                            500,
+                            250,
                         ).setBackBuffer(30_000, true)
                         .setPrioritizeTimeOverSizeThresholds(true)
                         .build(),

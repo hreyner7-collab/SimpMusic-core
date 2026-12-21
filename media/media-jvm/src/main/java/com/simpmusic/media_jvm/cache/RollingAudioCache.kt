@@ -35,6 +35,7 @@ class RollingAudioCache(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val lock = Any()
 
     init {
@@ -102,80 +103,99 @@ class RollingAudioCache(
         }
     }
 
-    /** Copies a remote stream URL to the rolling cache in the background without blocking playback. */
+    /** Copies a remote stream URL to the rolling cache in the background without competing with initial mpv startup. */
     fun cacheUrlInBackground(
         videoId: String,
         url: String,
+        initialDelayMs: Long = 2_200L,
     ) {
         if (videoId.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://"))) return
+        // Cancel any lingering background downloads for older tracks so the active song keeps 100% bandwidth.
+        for ((otherId, oldJob) in inFlightJobs) {
+            if (otherId != videoId) {
+                oldJob.cancel()
+                inFlightJobs.remove(otherId)
+                inFlight.remove(otherId)
+            }
+        }
         if (entryFile(videoId).let { it.exists() && it.length() > 0L }) return
         if (!inFlight.add(videoId)) return
 
-        scope.launch {
-            try {
-                if (!isEnabled()) return@launch
-                val limit = maxBytes()
-                if (limit <= 0L) return@launch
-                if (!cacheDir.exists()) cacheDir.mkdirs()
-
-                val tmp = File(cacheDir, "${safeId(videoId)}_${System.nanoTime()}.tmp")
-                var success = false
+        val job =
+            scope.launch {
                 try {
-                    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 10_000
-                        readTimeout = 20_000
-                        instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "Mozilla/5.0")
+                    if (initialDelayMs > 0L) {
+                        kotlinx.coroutines.delay(initialDelayMs)
                     }
+                    if (!isEnabled()) return@launch
+                    val limit = maxBytes()
+                    if (limit <= 0L) return@launch
+                    if (!cacheDir.exists()) cacheDir.mkdirs()
+
+                    val cleanUrl = com.simpmusic.media_jvm.mpv.stripConflictingMpvRangeQuery(url)
+                    val matchedUa = com.simpmusic.media_jvm.mpv.userAgentForMpvStreamUrl(cleanUrl)
+                    val tmp = File(cacheDir, "${safeId(videoId)}_${System.nanoTime()}.tmp")
+                    var success = false
                     try {
-                        if (conn.responseCode !in 200..299) return@launch
-                        val contentLength = conn.contentLengthLong
-                        // Skip single files larger than half the configured rolling cache cap (e.g. multi-hour podcasts)
-                        if (contentLength > 0L && contentLength > (limit / 2).coerceAtLeast(32L * 1024 * 1024)) {
-                            return@launch
+                        val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 10_000
+                            readTimeout = 20_000
+                            instanceFollowRedirects = true
+                            setRequestProperty("User-Agent", matchedUa)
                         }
-                        var totalWritten = 0L
-                        val maxSingleFile = (limit / 2).coerceAtLeast(32L * 1024 * 1024)
-                        conn.inputStream.use { input ->
-                            FileOutputStream(tmp).use { output ->
-                                val buf = ByteArray(16 * 1024)
-                                while (true) {
-                                    val read = input.read(buf)
-                                    if (read <= 0) break
-                                    totalWritten += read
-                                    if (totalWritten > maxSingleFile) {
-                                        return@launch
+                        try {
+                            if (conn.responseCode !in 200..299) return@launch
+                            val contentLength = conn.contentLengthLong
+                            // Skip single files larger than half the configured rolling cache cap (e.g. multi-hour podcasts)
+                            if (contentLength > 0L && contentLength > (limit / 2).coerceAtLeast(32L * 1024 * 1024)) {
+                                return@launch
+                            }
+                            var totalWritten = 0L
+                            val maxSingleFile = (limit / 2).coerceAtLeast(32L * 1024 * 1024)
+                            conn.inputStream.use { input ->
+                                FileOutputStream(tmp).use { output ->
+                                    val buf = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read <= 0) break
+                                        totalWritten += read
+                                        if (totalWritten > maxSingleFile) {
+                                            return@launch
+                                        }
+                                        output.write(buf, 0, read)
                                     }
-                                    output.write(buf, 0, read)
                                 }
                             }
+                            success = totalWritten > 4096L && (contentLength <= 0L || totalWritten >= contentLength)
+                        } finally {
+                            conn.disconnect()
                         }
-                        success = totalWritten > 4096L && (contentLength <= 0L || totalWritten >= contentLength)
-                    } finally {
-                        conn.disconnect()
-                    }
-                    if (success) {
-                        synchronized(lock) {
-                            val target = entryFile(videoId)
-                            if (target.exists()) target.delete()
-                            if (!tmp.renameTo(target)) {
-                                tmp.copyTo(target, overwrite = true)
-                                tmp.delete()
+                        if (success) {
+                            synchronized(lock) {
+                                val target = entryFile(videoId)
+                                if (target.exists()) target.delete()
+                                if (!tmp.renameTo(target)) {
+                                    tmp.copyTo(target, overwrite = true)
+                                    tmp.delete()
+                                }
+                                target.setLastModified(System.currentTimeMillis())
+                                evictIfNeededLocked(limit)
                             }
-                            target.setLastModified(System.currentTimeMillis())
-                            evictIfNeededLocked(limit)
+                            Logger.d(TAG, "Cached $videoId (${entryFile(videoId).length() / 1024} KB)")
                         }
-                        Logger.d(TAG, "Cached $videoId (${entryFile(videoId).length() / 1024} KB)")
+                    } finally {
+                        if (!success && tmp.exists()) runCatching { tmp.delete() }
                     }
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
+                } catch (e: Exception) {
+                    Logger.d(TAG, "Background cache skipped for $videoId: ${e.message}")
                 } finally {
-                    if (!success && tmp.exists()) runCatching { tmp.delete() }
+                    inFlightJobs.remove(videoId)
+                    inFlight.remove(videoId)
                 }
-            } catch (e: Exception) {
-                Logger.d(TAG, "Background cache skipped for $videoId: ${e.message}")
-            } finally {
-                inFlight.remove(videoId)
             }
-        }
+        inFlightJobs[videoId] = job
     }
 
     fun totalSizeBytes(): Long =

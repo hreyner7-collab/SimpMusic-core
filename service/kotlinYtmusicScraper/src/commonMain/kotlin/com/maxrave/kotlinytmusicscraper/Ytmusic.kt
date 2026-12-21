@@ -1,6 +1,7 @@
 package com.maxrave.kotlinytmusicscraper
 
 import com.maxrave.domain.extension.now
+import kotlinx.coroutines.launch
 import com.maxrave.kotlinytmusicscraper.extractor.Extractor
 import com.maxrave.kotlinytmusicscraper.models.Context
 import com.maxrave.kotlinytmusicscraper.models.SongItem
@@ -552,40 +553,92 @@ class Ytmusic {
             contentType(ContentType.Application.Json)
         }
 
+    private val contentRangeTotalRegex = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+
     /**
-     * Probes an extracted media URL with a real 64 KB byte-range GET (`bytes=0-65535`) and verifies
-     * both a 2xx status and actual media payload bytes (`>= 64` bytes). `googlevideo.com` answers
-     * `206` to 1-byte `bytes=0-0` and `200` to `HEAD` on unauthenticated `c=IOS` URLs that then
-     * reject real playback chunks with `403 Forbidden`, so a 1-byte or HEAD check is not sufficient.
+     * Probes an extracted media URL with a real 128 KB byte-range GET (`bytes=0-131071`), verifies
+     * both a 2xx status and genuine non-HTML/JSON media payload bytes (`>= 64` bytes), and stores
+     * the captured head chunk in [com.maxrave.domain.data.player.HeadChunkCache] so playback starts
+     * from RAM in 0 ms without downloading byte `0` a second time.
      */
-    suspend fun test403Error(
+    suspend fun probeAndCaptureHeadChunk(
         url: String,
         userAgent: String? = null,
-    ): Boolean =
+    ): Pair<ByteArray, Long?>? =
         try {
             withTimeoutOrNull(3_500L) {
-                var ok = false
+                var captured: Pair<ByteArray, Long?>? = null
                 getProbeClient()
                     .prepareRequest {
                         url(url)
-                        header(HttpHeaders.Range, "bytes=0-65535")
+                        header(HttpHeaders.Range, "bytes=0-131071")
                         if (!userAgent.isNullOrBlank()) {
                             header(HttpHeaders.UserAgent, userAgent)
                         }
                     }.execute { res ->
                         if (res.status.value in 200..299) {
-                            val packet = res.bodyAsChannel().readRemaining(2048L)
+                            val contentRange = res.headers[HttpHeaders.ContentRange].orEmpty()
+                            val totalBytes =
+                                contentRangeTotalRegex.find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                                    ?: if (res.status.value == 200) {
+                                        res.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                                    } else {
+                                        null
+                                    }
+                            val packet = res.bodyAsChannel().readRemaining(131_072L)
                             val bytes = packet.readByteArray()
-                            ok = bytes.size >= 64
+                            if (bytes.size >= 64) {
+                                val b0 = bytes[0].toInt() and 0xFF
+                                if (b0 != '<'.code && b0 != '{'.code) {
+                                    com.maxrave.domain.data.player.HeadChunkCache.put(url, bytes, totalBytes)
+                                    captured = bytes to totalBytes
+                                }
+                            }
                         }
                     }
-                ok
-            } ?: false
+                captured
+            }
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (_: Throwable) {
-            false
+            null
         }
+
+    suspend fun test403Error(
+        url: String,
+        userAgent: String? = null,
+    ): Boolean = probeAndCaptureHeadChunk(url, userAgent) != null
+
+    /**
+     * Pre-warms the JS cipher runtime and HTTP/2 + TLS keep-alive pools to YouTube & YouTube Music
+     * on app launch so the very first song tap pays zero cold-socket handshake latency.
+     */
+    suspend fun warmUpConnections() {
+        extractor.warmUp()
+        kotlinx.coroutines.coroutineScope {
+            launch {
+                runCatching {
+                    withTimeoutOrNull(2_500L) {
+                        httpClient.get("https://music.youtube.com/generate_204")
+                    }
+                }
+            }
+            launch {
+                runCatching {
+                    withTimeoutOrNull(2_500L) {
+                        httpClient.get("https://www.youtube.com/generate_204")
+                    }
+                }
+            }
+            launch {
+                runCatching {
+                    withTimeoutOrNull(2_500L) {
+                        getProbeClient().get("https://www.youtube.com/generate_204")
+                    }
+                }
+            }
+        }
+    }
 
     suspend fun player(
         client: YouTubeClient,

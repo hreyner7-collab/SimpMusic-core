@@ -257,6 +257,9 @@ internal class MediaServiceHandlerImpl(
     private var currentBlocklist: PlaybackBlocklistState = PlaybackBlocklistState()
 
     @Volatile
+    private var explicitContentAllowed: Boolean = true
+
+    @Volatile
     private var blockedSkipStreak: Int = 0
 
     /** How long the sleep timer spends ramping the volume down before it stops playback. */
@@ -392,6 +395,11 @@ internal class MediaServiceHandlerImpl(
         backgroundScope.launch {
             dataStoreManager.playbackBlocklistFlow().collectLatest { state ->
                 currentBlocklist = state
+            }
+        }
+        backgroundScope.launch {
+            dataStoreManager.explicitContentEnabled.collectLatest { enabled ->
+                explicitContentAllowed = enabled != FALSE
             }
         }
         // Collected rather than read once like the settings around it: the equalizer is adjusted
@@ -2601,7 +2609,7 @@ internal class MediaServiceHandlerImpl(
             }
         val gen = loadGeneration.incrementAndGet()
         cancelQueueJobs()
-        if (track.isExplicit && dataStoreManager.explicitContentEnabled.first() == FALSE) {
+        if (track.isExplicit && !explicitContentAllowed) {
             showToast(ToastType.ExplicitContent)
             return
         }
@@ -2624,7 +2632,14 @@ internal class MediaServiceHandlerImpl(
         }
         when (type) {
             SONG_CLICK, VIDEO_CLICK, SHARE -> {
-                getRelated(track.videoId)
+                // Give Track #0 350ms of uncontested VIP network & CPU headroom before fetching radio queue.
+                relatedJob =
+                    coroutineScope.launch {
+                        delay(350L)
+                        if (loadGeneration.get() == gen) {
+                            getRelated(track.videoId)
+                        }
+                    }
             }
 
             PLAYLIST_CLICK, ALBUM_CLICK, RADIO_CLICK -> {
