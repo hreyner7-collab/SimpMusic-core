@@ -450,69 +450,61 @@ internal class SongRepositoryImpl(
         fromPlaylist: Boolean,
     ): Flow<Pair<ArrayList<Track>?, String?>> =
         flow {
-            runCatching {
-                var newContinuation: String? = null
+            try {
+                val barePlaylistId = playlistId.removePrefix("VL")
+                val isRadio = playlistId.startsWith("RRDAMVM") || barePlaylistId.isRadioQueueId()
                 Logger.d(TAG, "getContinueTrack -> playlistId: $playlistId")
                 Logger.d(TAG, "getContinueTrack -> continuation: $continuation")
-                if (!fromPlaylist) {
+
+                suspend fun fetchFromNext(): Pair<ArrayList<Track>?, String?>? =
                     youTube
                         .next(
                             if (playlistId.startsWith("RRDAMVM")) {
                                 WatchEndpoint(videoId = playlistId.removePrefix("RRDAMVM"))
                             } else {
-                                WatchEndpoint(playlistId = playlistId)
+                                WatchEndpoint(playlistId = barePlaylistId)
                             },
                             continuation = continuation,
-                        ).onSuccess { next ->
+                        ).getOrNull()
+                        ?.let { next ->
                             val data: ArrayList<SongItem> = arrayListOf()
-                            // Only this branch can be a radio — the `else` below continues a real
-                            // playlist. `RRDAMVM…` counts as one too: it is YouTube's other
-                            // spelling for the radio of a single video, which `isRadioQueueId`
-                            // deliberately does not match because it never appears as a queue's
-                            // own playlistId.
-                            val isRadio =
-                                playlistId.startsWith("RRDAMVM") || playlistId.isRadioQueueId()
                             data.addAll(next.items.preferAudioWhenRadioAudioOnly(isRadio))
-                            newContinuation = next.continuation
-                            emit(Pair(data.toListTrack(), newContinuation))
-                        }.onFailure { exception ->
-                            exception.printStackTrace()
-                            emit(Pair(null, null))
+                            if (data.isEmpty()) null else Pair(data.toListTrack(), next.continuation)
                         }
-                } else {
+
+                suspend fun fetchFromBrowse(): Pair<ArrayList<Track>?, String?>? =
                     youTube
                         .customQuery(
                             browseId = null,
                             continuation = continuation,
                             setLogin = true,
-                        ).onSuccess { values ->
-                            Logger.d(TAG, "getPlaylistData -> continue: $continuation")
-                            Logger.d(TAG, "getPlaylistData -> values: ${values.onResponseReceivedActions}")
+                        ).getOrNull()
+                        ?.let { values ->
                             val dataMore: List<SongItem> =
                                 values.onResponseReceivedActions
                                     ?.firstOrNull()
                                     ?.appendContinuationItemsAction
                                     ?.continuationItems
-                                    ?.apply {
-                                        Logger.w(TAG, "getContinueTrack -> dataMore: ${this.size}")
-                                    }?.mapNotNull {
+                                    ?.mapNotNull {
                                         NextPage.fromMusicResponsiveListItemRenderer(
                                             it.musicResponsiveListItemRenderer ?: return@mapNotNull null,
                                         )
                                     } ?: emptyList()
-                            newContinuation =
-                                values.getPlaylistContinuation()
-                            emit(
-                                Pair<ArrayList<Track>?, String?>(
-                                    dataMore.toListTrack(),
-                                    newContinuation,
-                                ),
-                            )
-                        }.onFailure {
-                            Logger.e(TAG, "getContinueTrack -> Error: ${it.message}")
-                            emit(Pair(null, null))
+                            if (dataMore.isEmpty()) null else Pair(dataMore.toListTrack(), values.getPlaylistContinuation())
                         }
-                }
+
+                val result =
+                    if (!fromPlaylist || isRadio) {
+                        fetchFromNext() ?: fetchFromBrowse()
+                    } else {
+                        fetchFromBrowse() ?: fetchFromNext()
+                    }
+                emit(result ?: Pair(null, null))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Logger.e(TAG, "getContinueTrack uncaught error: ${e.message}")
+                emit(Pair(null, null))
             }
         }.flowOn(Dispatchers.IO)
 
@@ -649,7 +641,7 @@ internal class SongRepositoryImpl(
 
     override fun getRelatedData(videoId: String): Flow<Resource<Pair<List<Track>, String?>>> =
         flow {
-            runCatching {
+            try {
                 youTube
                     .next(WatchEndpoint(videoId = videoId))
                     .onSuccess { next ->
@@ -669,9 +661,15 @@ internal class SongRepositoryImpl(
                         val nextContinuation = next.continuation
                         emit(Resource.Success<Pair<List<Track>, String?>>(Pair(data.toListTrack().toList(), nextContinuation)))
                     }.onFailure { exception ->
+                        if (exception is kotlinx.coroutines.CancellationException) throw exception
                         exception.printStackTrace()
-                        emit(Resource.Error<Pair<List<Track>, String?>>(exception.message.toString()))
+                        emit(Resource.Error<Pair<List<Track>, String?>>(exception.message ?: "Error"))
                     }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Logger.e(TAG, "getRelatedData uncaught error: ${e.message}")
+                emit(Resource.Error<Pair<List<Track>, String?>>(e.message ?: "Error"))
             }
         }.flowOn(Dispatchers.IO)
 
@@ -748,21 +746,38 @@ internal class SongRepositoryImpl(
 
     override fun getRadioFromEndpoint(endpoint: YouTubeWatchEndpoint): Flow<Resource<Pair<List<Track>, String?>>> =
         flow {
-            runCatching {
-                youTube
-                    .next(endpoint.toWatchEndpoint())
+            try {
+                val watchEp = endpoint.toWatchEndpoint()
+                val normalizedEp = watchEp.copy(playlistId = watchEp.playlistId?.removePrefix("VL"))
+                val initial =
+                    youTube.next(normalizedEp).let { res ->
+                        if (res.getOrNull()?.items?.isNotEmpty() == true) {
+                            res
+                        } else if (!normalizedEp.playlistId.isNullOrBlank() && normalizedEp.params == null) {
+                            youTube.next(normalizedEp.copy(params = "wAEB"))
+                        } else {
+                            res
+                        }
+                    }
+                initial
                     .onSuccess { next ->
                         val items =
                             next.items.preferAudioWhenRadioAudioOnly(
-                                isRadio = endpoint.playlistId?.isRadioQueueId() == true,
+                                isRadio = normalizedEp.playlistId?.isRadioQueueId() == true,
                             )
-                        emit(Resource.Success(Pair(items.toListTrack(), next.continuation)))
+                        emit(Resource.Success<Pair<List<Track>, String?>>(Pair(items.toListTrack().toList(), next.continuation)))
                     }.onFailure {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
                         it.printStackTrace()
                         emit(Resource.Error(it.message ?: "Error"))
                     }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Logger.e(TAG, "getRadioFromEndpoint uncaught error: ${e.message}")
+                emit(Resource.Error(e.message ?: "Error"))
             }
-        }
+        }.flowOn(Dispatchers.IO)
 }
 
 private const val SMART_DOWNLOADS_WINDOW_DAYS = 30

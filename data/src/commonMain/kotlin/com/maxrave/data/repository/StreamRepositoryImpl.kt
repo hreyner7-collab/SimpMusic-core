@@ -106,7 +106,7 @@ internal class StreamRepositoryImpl(
                 }
             }
         return try {
-            kotlinx.coroutines.withTimeout(22_000L) {
+            kotlinx.coroutines.withTimeout(10_000L) {
                 entry.deferred.await()
             }
         } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
@@ -224,13 +224,22 @@ internal class StreamRepositoryImpl(
             markHqCheckedInSession(videoId)
             val targetItag = cached.itag
             backgroundScope.launch {
-                val localSong = runCatching { localDataSource.getSong(videoId) }.getOrNull() ?: return@launch
-                if (localSong.title.isBlank() || localSong.durationSeconds !in 20..900) return@launch
+                val hint = com.maxrave.domain.data.player.TrackMetadataRegistry.get(videoId)
+                val localSong =
+                    if (hint == null || hint.durationSeconds == null) {
+                        runCatching { localDataSource.getSong(videoId) }.getOrNull()
+                    } else {
+                        null
+                    }
+                val title = hint?.title?.takeIf { it.isNotBlank() } ?: localSong?.title.orEmpty()
+                val author = hint?.artists?.takeIf { it.isNotBlank() } ?: localSong?.artistName?.joinToString(", ").orEmpty()
+                val durationSec = hint?.durationSeconds ?: localSong?.durationSeconds?.takeIf { it in 20..900 }
+                if (title.isBlank() || durationSec == null || durationSec !in 20..900) return@launch
                 val hq =
                     youTube.resolveHighQualityAudioStream(
-                        title = localSong.title,
-                        author = localSong.artistName?.joinToString(", ").orEmpty(),
-                        durationSeconds = localSong.durationSeconds,
+                        title = title,
+                        author = author,
+                        durationSeconds = durationSec,
                     ) ?: return@launch
                 putNextPlayHqFormat(
                     NewFormatEntity(
@@ -242,7 +251,7 @@ internal class StreamRepositoryImpl(
                         sampleRate = hq.sampleRateHz,
                         contentLength = hq.contentLength,
                         loudnessDb = cached.loudnessDb,
-                        lengthSeconds = localSong.durationSeconds,
+                        lengthSeconds = durationSec,
                         playbackTrackingVideostatsPlaybackUrl = cached.playbackTrackingVideostatsPlaybackUrl,
                         playbackTrackingAtrUrl = cached.playbackTrackingAtrUrl,
                         playbackTrackingVideostatsWatchtimeUrl = cached.playbackTrackingVideostatsWatchtimeUrl,
@@ -417,29 +426,41 @@ internal class StreamRepositoryImpl(
                 } else {
                     ITAG.VIDEO_360P
                 }
-            // Start verified 320 kbps lookup IN PARALLEL with YouTube using local Room metadata (<2ms)
-            // so upgrading to 320 kbps adds ZERO delay to first-time playback (and often beats YouTube!).
-            val localSong =
+            // Start verified 320 kbps lookup IN PARALLEL with YouTube using lock-free TrackMetadataRegistry
+            // (or local Room metadata <2ms) so upgrading to 320 kbps adds ZERO delay even on brand-new
+            // Discover Mix / Radio / Search tracks that aren't yet in Room.
+            val registryHint =
                 if (!isVideo && !muxed) {
+                    com.maxrave.domain.data.player.TrackMetadataRegistry.get(videoId)
+                } else {
+                    null
+                }
+            val localSong =
+                if (!isVideo && !muxed && (registryHint == null || registryHint.durationSeconds == null)) {
                     runCatching { localDataSource.getSong(videoId) }.getOrNull()
                 } else {
                     null
                 }
+            val initialTitle = registryHint?.title?.takeIf { it.isNotBlank() } ?: localSong?.title.orEmpty()
+            val initialAuthor =
+                registryHint?.artists?.takeIf { it.isNotBlank() }
+                    ?: localSong?.artistName?.joinToString(", ").orEmpty()
+            val initialDurationSec =
+                registryHint?.durationSeconds?.takeIf { it in 20..900 }
+                    ?: localSong?.durationSeconds?.takeIf { it in 20..900 }
             val hqBlocked = isHqBlockedInSession(videoId)
             val parallelHqDeferred: Deferred<com.maxrave.kotlinytmusicscraper.VerifiedHighQualityStream?>? =
                 if (
                     !hqBlocked &&
                     !isVideo &&
                     !muxed &&
-                    localSong != null &&
-                    localSong.title.isNotBlank() &&
-                    localSong.durationSeconds in 20..900
+                    initialTitle.isNotBlank()
                 ) {
                     backgroundScope.async {
                         youTube.resolveHighQualityAudioStream(
-                            title = localSong.title,
-                            author = localSong.artistName?.joinToString(", ").orEmpty(),
-                            durationSeconds = localSong.durationSeconds,
+                            title = initialTitle,
+                            author = initialAuthor,
+                            durationSeconds = initialDurationSec,
                         )
                     }
                 } else {
@@ -450,6 +471,254 @@ internal class StreamRepositoryImpl(
             // Always cancel any unused parallelHqDeferred (or ytDeferred) on exit so no background
             // extraction leaks when the caller cancels or the other source wins.
             var keepParallelHqInBackground = false
+            suspend fun rescueAudioStream(
+                videoDetails: com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse.VideoDetails?,
+                allowAnonymousYtRetry: Boolean,
+                failureCause: String,
+            ): String? {
+                if (isVideo || muxed) return null
+                var title =
+                    videoDetails?.title?.takeIf { it.isNotBlank() }
+                        ?: initialTitle
+                var author =
+                    videoDetails?.author?.takeIf { it.isNotBlank() }
+                        ?: initialAuthor
+                val durationSec =
+                    videoDetails?.lengthSeconds?.toIntOrNull()?.takeIf { it in 20..900 }
+                        ?: initialDurationSec
+                if (title.isBlank()) {
+                    val oembed = youTube.fetchOEmbedMetadata(videoId)
+                    if (oembed != null) {
+                        title = oembed.first
+                        if (author.isBlank()) author = oembed.second
+                        com.maxrave.domain.data.player.TrackMetadataRegistry.put(videoId, title, author, durationSec)
+                    }
+                }
+
+                data class RescuedCandidate(
+                    val url: String,
+                    val mimeType: String,
+                    val codecs: String,
+                    val bitrate: Int,
+                    val sampleRate: Int?,
+                    val contentLength: Long?,
+                    val ttlSeconds: Long,
+                    val sourceLabel: String,
+                )
+
+                // Step 1 (<= 4.5s): Parallel multi-service progressive audio rescue!
+                // Races any in-flight 320k lookup + JioSaavn Direct/Mirror (>=120k) + Invidious &local=true proxy
+                // + SoundCloud progressive MP3 + Audius progressive MP3 (+ anonymous YT retry if not already tried).
+                val step1Racers =
+                    buildList<suspend () -> RescuedCandidate?> {
+                        val pendingHq = parallelHqDeferred
+                        if (pendingHq != null && !hqBlocked) {
+                            add {
+                                val hq = kotlinx.coroutines.withTimeoutOrNull(2_600L) { pendingHq.await() }
+                                hq?.let {
+                                    RescuedCandidate(
+                                        url = it.url,
+                                        mimeType = it.mimeType,
+                                        codecs = it.codecs,
+                                        bitrate = it.bitrateBps,
+                                        sampleRate = it.sampleRateHz,
+                                        contentLength = it.contentLength,
+                                        ttlSeconds = 21_600L,
+                                        sourceLabel = it.sourceName,
+                                    )
+                                }
+                            }
+                        }
+                        add {
+                            // If parallelHqDeferred is still running 320k, skip duplicate JioSaavn inside
+                            // multi-service only if we're not in rescue fallback; running with includeJioSaavn=true
+                            // covers 160k tracks + direct official API when 320k missed.
+                            val rescued =
+                                youTube.resolveMultiServiceFallbackAudio(
+                                    videoId = videoId,
+                                    title = title,
+                                    author = author,
+                                    durationSeconds = durationSec,
+                                    includeJioSaavn = !hqBlocked || parallelHqDeferred == null,
+                                )
+                            rescued?.let {
+                                RescuedCandidate(
+                                    url = it.url,
+                                    mimeType = it.mimeType,
+                                    codecs = it.codecs,
+                                    bitrate = it.bitrateBps,
+                                    sampleRate = it.sampleRateHz,
+                                    contentLength = it.contentLength,
+                                    ttlSeconds = if (it.sourceName.contains("JioSaavn")) 21_600L else 3_600L,
+                                    sourceLabel = it.sourceName,
+                                )
+                            }
+                        }
+                        if (allowAnonymousYtRetry) {
+                            add {
+                                val anonRes =
+                                    runCatching {
+                                        playerSingleFlight(
+                                            videoId = videoId,
+                                            noLogIn = true,
+                                            preferredAudioLanguage = null,
+                                        ).getOrNull()
+                                    }.getOrNull()
+                                val formats =
+                                    buildList {
+                                        anonRes?.second?.streamingData?.adaptiveFormats?.let(::addAll)
+                                        anonRes?.second?.streamingData?.formats?.let(::addAll)
+                                    }
+                                val best =
+                                    formats
+                                        .filter { f -> !f.url.isNullOrBlank() && f.isAudio && !youTube.isManifestUrl(f.url.orEmpty()) }
+                                        .maxByOrNull { f -> f.bitrate }
+                                best?.url?.let { url ->
+                                    RescuedCandidate(
+                                        url = url,
+                                        mimeType = best.mimeType.substringBefore(';').ifBlank { "audio/webm" },
+                                        codecs = if (best.mimeType.contains("mp4", ignoreCase = true)) "mp4a.40.2" else "opus",
+                                        bitrate = best.bitrate,
+                                        sampleRate = best.audioSampleRate,
+                                        contentLength = best.contentLength,
+                                        ttlSeconds = 3_600L,
+                                        sourceLabel = "Anonymous YouTube Retry",
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                var winner =
+                    kotlinx.coroutines.withTimeoutOrNull(6_200L) {
+                        com.maxrave.kotlinytmusicscraper.raceFirstNonNull(step1Racers)
+                    }
+
+                // Step 2 (<= 4.0s): Multi-query YouTube alternate upload rescue (Song + Video, racing top 3 distinct IDs).
+                if (winner == null && title.isNotBlank()) {
+                    val primaryAuthor = author.substringBefore(',').trim()
+                    val songQuery = "$title $primaryAuthor".trim()
+                    val videoQuery = "$title $primaryAuthor official audio".trim()
+                    val altIds =
+                        kotlinx.coroutines.withTimeoutOrNull<List<String>>(2_000L) {
+                            kotlinx.coroutines.coroutineScope {
+                                val songSearch =
+                                    async {
+                                        runCatching {
+                                            youTube.search(songQuery, YouTube.SearchFilter.FILTER_SONG).getOrNull()?.items.orEmpty()
+                                        }.getOrDefault(emptyList())
+                                    }
+                                val videoSearch =
+                                    async {
+                                        runCatching {
+                                            youTube.search(videoQuery, YouTube.SearchFilter.FILTER_VIDEO).getOrNull()?.items.orEmpty()
+                                        }.getOrDefault(emptyList())
+                                    }
+                                val combined = songSearch.await() + videoSearch.await()
+                                val out = LinkedHashSet<String>()
+                                for (item in combined) {
+                                    val (candId, candTitle, candDur) =
+                                        when (item) {
+                                            is SongItem -> Triple(item.id, item.title, item.duration)
+                                            is com.maxrave.kotlinytmusicscraper.models.VideoItem -> Triple(item.id, item.title, item.duration)
+                                            else -> continue
+                                        }
+                                    if (candId.isBlank() || candId == videoId) continue
+                                    if (youTube.hasVariantConflict(title, candTitle)) continue
+                                    if (durationSec != null && candDur != null && candDur > 0 && kotlin.math.abs(candDur - durationSec) > 25) {
+                                        continue
+                                    }
+                                    out.add(candId)
+                                    if (out.size >= 3) break
+                                }
+                                out.toList()
+                            }
+                        }.orEmpty()
+
+                    if (altIds.isNotEmpty()) {
+                        winner =
+                            kotlinx.coroutines.withTimeoutOrNull(3_800L) {
+                                com.maxrave.kotlinytmusicscraper.raceFirstNonNull(
+                                    altIds.map { altId ->
+                                        suspend {
+                                            val altRes =
+                                                runCatching {
+                                                    playerSingleFlight(
+                                                        videoId = altId,
+                                                        noLogIn = true,
+                                                        preferredAudioLanguage = null,
+                                                    ).getOrNull()
+                                                }.getOrNull()
+                                            val formats =
+                                                buildList {
+                                                    altRes?.second?.streamingData?.adaptiveFormats?.let(::addAll)
+                                                    altRes?.second?.streamingData?.formats?.let(::addAll)
+                                                }
+                                            val best =
+                                                formats
+                                                    .filter { f -> !f.url.isNullOrBlank() && f.isAudio && !youTube.isManifestUrl(f.url.orEmpty()) }
+                                                    .maxByOrNull { f -> f.bitrate }
+                                            best?.url?.let { url ->
+                                                RescuedCandidate(
+                                                    url = url,
+                                                    mimeType = best.mimeType.substringBefore(';').ifBlank { "audio/webm" },
+                                                    codecs = if (best.mimeType.contains("mp4", ignoreCase = true)) "mp4a.40.2" else "opus",
+                                                    bitrate = best.bitrate,
+                                                    sampleRate = best.audioSampleRate,
+                                                    contentLength = best.contentLength,
+                                                    ttlSeconds = 3_600L,
+                                                    sourceLabel = "Alternate YouTube Upload ($altId)",
+                                                )
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                    }
+                }
+
+                if (winner == null) {
+                    Logger.w("Stream", "$videoId: all YouTube + multi-service fallbacks exhausted ($failureCause)")
+                    return null
+                }
+
+                Logger.i(
+                    "Stream",
+                    "$videoId: rescued audio via ${winner.sourceLabel} (${winner.bitrate / 1000} kbps, ${winner.mimeType})",
+                )
+                if (!isDownloading) {
+                    putCachedStreamUrl(streamCacheKey, winner.url, winner.ttlSeconds)
+                }
+                val rescuedFormat =
+                    NewFormatEntity(
+                        videoId = videoId,
+                        itag = itag,
+                        mimeType = winner.mimeType,
+                        codecs = winner.codecs,
+                        bitrate = winner.bitrate,
+                        sampleRate = winner.sampleRate,
+                        contentLength = winner.contentLength,
+                        loudnessDb = null,
+                        lengthSeconds = durationSec,
+                        playbackTrackingVideostatsPlaybackUrl = null,
+                        playbackTrackingAtrUrl = null,
+                        playbackTrackingVideostatsWatchtimeUrl = null,
+                        cpn = null,
+                        expiredTime = now().plusSeconds(winner.ttlSeconds),
+                        audioUrl = winner.url,
+                        videoUrl = null,
+                        bpm = null,
+                        musicKey = null,
+                        keyScale = null,
+                    )
+                // Synchronously publish into memory BEFORE emit() so mid-song chunks never re-run getStream().
+                putRecentFormat(rescuedFormat)
+                backgroundScope.launch {
+                    runCatching { localDataSource.insertNewFormat(rescuedFormat) }
+                }
+                return winner.url
+            }
+
             try {
                 val ytResult =
                     if (parallelHqDeferred != null && !isDownloading) {
@@ -461,8 +730,7 @@ internal class StreamRepositoryImpl(
                                     preferredAudioLanguage = preferredAudioLanguage,
                                 )
                             }
-                        var keepParallelHqInBackground = false
-            try {
+                        try {
                             val hqWinner =
                                 select<com.maxrave.kotlinytmusicscraper.VerifiedHighQualityStream?> {
                                     parallelHqDeferred.onAwait { it }
@@ -476,7 +744,7 @@ internal class StreamRepositoryImpl(
                                     "$videoId: instant parallel 320k win (${hqWinner.sourceName}, ${hqWinner.bitrateBps / 1000} kbps verified, ${hqWinner.contentLength} bytes)",
                                 )
                                 putCachedStreamUrl(streamCacheKey, hqWinner.url, 21_600L)
-                                val dur = localSong?.durationSeconds
+                                val dur = initialDurationSec
                                 val hqFormat =
                                     NewFormatEntity(
                                         videoId = videoId,
@@ -621,9 +889,28 @@ internal class StreamRepositoryImpl(
                                 url != null && youTube.isManifestUrl(url)
                             }.maxByOrNull { it.width ?: 0 } ?: formatList.find { it.itag == videoItag }
                     }
+                    val rawYtUrl =
+                        if (muxed) {
+                            response.streamingData?.hlsManifestUrl
+                        } else {
+                            format?.url?.takeIf { it.isNotBlank() }
+                        }
+                    if (rawYtUrl == null) {
+                        // YouTube returned a PlayerResponse with no playable stream URL (e.g. UNPLAYABLE,
+                        // region/age-gated, Premium-only, or SABR-only). Never emit null or cache a
+                        // null-URL NewFormatEntity — route straight into multi-service audio rescue!
+                        val rescuedUrl =
+                            rescueAudioStream(
+                                videoDetails = response.videoDetails,
+                                allowAnonymousYtRetry = true,
+                                failureCause = "YouTube returned no usable format (${response.playabilityStatus.status})",
+                            )
+                        emit(rescuedUrl)
+                        return@onSuccess
+                    }
                     val durationSecond =
                         response.videoDetails?.lengthSeconds?.toIntOrNull()?.takeIf { it > 0 }
-                            ?: localSong?.durationSeconds?.takeIf { it > 0 }
+                            ?: initialDurationSec
                     val ytBitrate = format?.bitrate ?: 0
                     // Zero-wait rule: if YouTube finished first, NEVER block playback for 650-900ms!
                     // Only adopt parallelHqDeferred when it ALREADY finished; otherwise emit YouTube
@@ -637,11 +924,11 @@ internal class StreamRepositoryImpl(
                             } else if (isDownloading) {
                                 if (parallelHqDeferred != null) {
                                     kotlinx.coroutines.withTimeoutOrNull(1_500L) { parallelHqDeferred.await() }
-                                } else if (durationSecond != null && durationSecond in 20..900) {
-                                    val trackTitle = response.videoDetails?.title?.takeIf { it.isNotBlank() } ?: localSong?.title.orEmpty()
+                                } else {
+                                    val trackTitle = response.videoDetails?.title?.takeIf { it.isNotBlank() } ?: initialTitle
                                     val trackAuthor =
                                         response.videoDetails?.author?.takeIf { it.isNotBlank() }
-                                            ?: localSong?.artistName?.joinToString(", ").orEmpty()
+                                            ?: initialAuthor
                                     if (trackTitle.isNotBlank()) {
                                         kotlinx.coroutines.withTimeoutOrNull(1_500L) {
                                             youTube.resolveHighQualityAudioStream(
@@ -653,15 +940,13 @@ internal class StreamRepositoryImpl(
                                     } else {
                                         null
                                     }
-                                } else {
-                                    null
                                 }
                             } else {
-                                val trackTitle = response.videoDetails?.title?.takeIf { it.isNotBlank() } ?: localSong?.title.orEmpty()
+                                val trackTitle = response.videoDetails?.title?.takeIf { it.isNotBlank() } ?: initialTitle
                                 val trackAuthor =
                                     response.videoDetails?.author?.takeIf { it.isNotBlank() }
-                                        ?: localSong?.artistName?.joinToString(", ").orEmpty()
-                                if (parallelHqDeferred != null || (durationSecond != null && durationSecond in 20..900 && trackTitle.isNotBlank())) {
+                                        ?: initialAuthor
+                                if (parallelHqDeferred != null || (trackTitle.isNotBlank() && (durationSecond == null || durationSecond in 20..900))) {
                                     val pendingHq = parallelHqDeferred
                                     if (pendingHq != null) {
                                         keepParallelHqInBackground = true
@@ -671,14 +956,12 @@ internal class StreamRepositoryImpl(
                                             try {
                                                 if (pendingHq != null) {
                                                     runCatching { kotlinx.coroutines.withTimeoutOrNull(2_500L) { pendingHq.await() } }.getOrNull()
-                                                } else if (durationSecond != null) {
+                                                } else {
                                                     youTube.resolveHighQualityAudioStream(
                                                         title = trackTitle,
                                                         author = trackAuthor,
                                                         durationSeconds = durationSecond,
                                                     )
-                                                } else {
-                                                    null
                                                 }
                                             } finally {
                                                 if (pendingHq?.isActive == true) pendingHq.cancel()
@@ -908,138 +1191,13 @@ internal class StreamRepositoryImpl(
                     }
                 }.onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
-                    val hqFallback =
-                        if (hqBlocked) {
-                            null
-                        } else if (parallelHqDeferred != null) {
-                            kotlinx.coroutines.withTimeoutOrNull(2_600L) { parallelHqDeferred.await() }
-                        } else if (!isVideo && !muxed && localSong != null && localSong.title.isNotBlank()) {
-                            kotlinx.coroutines.withTimeoutOrNull(2_600L) {
-                                youTube.resolveHighQualityAudioStream(
-                                    title = localSong.title,
-                                    author = localSong.artistName?.joinToString(", ").orEmpty(),
-                                    durationSeconds = localSong.durationSeconds.coerceAtLeast(180),
-                                )
-                            }
-                        } else {
-                            null
-                        }
-                    if (hqFallback != null) {
-                        markHqCheckedInSession(videoId)
-                        Logger.i(
-                            "Stream",
-                            "$videoId: fallback 320k win after YouTube failure (${hqFallback.sourceName}, ${hqFallback.bitrateBps / 1000} kbps verified, ${hqFallback.contentLength} bytes)",
+                    val rescuedUrl =
+                        rescueAudioStream(
+                            videoDetails = null,
+                            allowAnonymousYtRetry = preferredAudioLanguage != null,
+                            failureCause = it.message ?: it::class.simpleName ?: "Unknown error",
                         )
-                        if (!isDownloading && !isVideo && !muxed) {
-                            putCachedStreamUrl(streamCacheKey, hqFallback.url, 21_600L)
-                        }
-                        emit(hqFallback.url)
-                        val dur = localSong?.durationSeconds
-                        backgroundScope.launch {
-                            runCatching {
-                                insertNewFormat(
-                                    NewFormatEntity(
-                                        videoId = videoId,
-                                        itag = itag,
-                                        mimeType = hqFallback.mimeType,
-                                        codecs = hqFallback.codecs,
-                                        bitrate = hqFallback.bitrateBps,
-                                        sampleRate = hqFallback.sampleRateHz,
-                                        contentLength = hqFallback.contentLength,
-                                        loudnessDb = null,
-                                        lengthSeconds = dur,
-                                        playbackTrackingVideostatsPlaybackUrl = null,
-                                        playbackTrackingAtrUrl = null,
-                                        playbackTrackingVideostatsWatchtimeUrl = null,
-                                        cpn = null,
-                                        expiredTime = now().plusSeconds(21_600L),
-                                        audioUrl = hqFallback.url,
-                                        videoUrl = null,
-                                        bpm = null,
-                                        musicKey = null,
-                                        keyScale = null,
-                                    ),
-                                )
-                            }
-                        }
-                    } else {
-                        // Fallback B: anonymous retry without language filter (rescues cookie/region/language blocks).
-                        val anonUrl =
-                            if (!muxed) {
-                                runCatching {
-                                    val anonRes =
-                                        playerSingleFlight(
-                                            videoId = videoId,
-                                            noLogIn = true,
-                                            preferredAudioLanguage = null,
-                                        ).getOrNull()
-                                    val formats =
-                                        buildList {
-                                            anonRes?.second?.streamingData?.adaptiveFormats?.let(::addAll)
-                                            anonRes?.second?.streamingData?.formats?.let(::addAll)
-                                        }
-                                    formats
-                                        .filter { f -> !f.url.isNullOrBlank() && f.isAudio && !youTube.isManifestUrl(f.url.orEmpty()) }
-                                        .maxByOrNull { f -> f.bitrate }
-                                        ?.url
-                                }.getOrNull()
-                            } else {
-                                null
-                            }
-
-                        // Fallback C: search an alternate playable YouTube upload for the same song title + artist.
-                        val altUrl =
-                            if (anonUrl == null && !isVideo && !muxed && localSong != null && localSong.title.isNotBlank()) {
-                                runCatching {
-                                    val artist = localSong.artistName?.firstOrNull().orEmpty()
-                                    val query = "${localSong.title} $artist".trim()
-                                    val altId =
-                                        youTube
-                                            .search(query, YouTube.SearchFilter.FILTER_SONG)
-                                            .getOrNull()
-                                            ?.items
-                                            ?.filterIsInstance<SongItem>()
-                                            ?.firstOrNull { cand -> cand.id.isNotBlank() && cand.id != videoId }
-                                            ?.id
-                                    if (altId != null) {
-                                        val altRes =
-                                            playerSingleFlight(
-                                                videoId = altId,
-                                                noLogIn = true,
-                                                preferredAudioLanguage = null,
-                                            ).getOrNull()
-                                        val formats =
-                                            buildList {
-                                                altRes?.second?.streamingData?.adaptiveFormats?.let(::addAll)
-                                                altRes?.second?.streamingData?.formats?.let(::addAll)
-                                            }
-                                        formats
-                                            .filter { f -> !f.url.isNullOrBlank() && f.isAudio && !youTube.isManifestUrl(f.url.orEmpty()) }
-                                            .maxByOrNull { f -> f.bitrate }
-                                            ?.url
-                                    } else {
-                                        null
-                                    }
-                                }.getOrNull()
-                            } else {
-                                null
-                            }
-
-                        val rescuedUrl = anonUrl ?: altUrl
-                        if (rescuedUrl != null) {
-                            Logger.i(
-                                "Stream",
-                                "$videoId: rescued stream via ${if (anonUrl != null) "anonymous retry" else "alternate upload"}",
-                            )
-                            if (!isDownloading && !isVideo && !muxed) {
-                                putCachedStreamUrl(streamCacheKey, rescuedUrl, 3_600L)
-                            }
-                            emit(rescuedUrl)
-                        } else {
-                            Logger.w("Stream", "Stream unavailable: ${it.message ?: it::class.simpleName}")
-                            emit(null)
-                        }
-                    }
+                    emit(rescuedUrl)
                 }
             } finally {
                 if (!keepParallelHqInBackground && parallelHqDeferred?.isActive == true) {

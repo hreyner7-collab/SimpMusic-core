@@ -25,6 +25,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.PlaylistRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.isRadioMix
+import com.maxrave.domain.utils.isRadioQueueId
 import com.maxrave.domain.utils.toTrack
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.MusicShelfRenderer
@@ -141,9 +142,18 @@ internal class PlaylistRepositoryImpl(
             getRDATRadioData(radioId, viewString)
         } else {
             flow {
-                runCatching {
-                    youTube
-                        .next(endpoint = WatchEndpoint(playlistId = radioId))
+                val bareRadioId = radioId.removePrefix("VL")
+                try {
+                    val initialResult =
+                        youTube.next(endpoint = WatchEndpoint(playlistId = bareRadioId)).let { res ->
+                            val items = res.getOrNull()?.items.orEmpty()
+                            if (items.isNotEmpty()) {
+                                res
+                            } else {
+                                youTube.next(endpoint = WatchEndpoint(playlistId = bareRadioId, params = "wAEB"))
+                            }
+                        }
+                    initialResult
                         .onSuccess { next ->
                             Logger.w("Radio", "Title: ${next.title}")
                             val data: ArrayList<SongItem> = arrayListOf()
@@ -154,7 +164,7 @@ internal class PlaylistRepositoryImpl(
                             while (continuation != null && count < 3) {
                                 youTube
                                     .next(
-                                        endpoint = WatchEndpoint(playlistId = radioId),
+                                        endpoint = WatchEndpoint(playlistId = bareRadioId),
                                         continuation = continuation,
                                     ).onSuccess { nextContinue ->
                                         data.addAll(nextContinue.items)
@@ -172,25 +182,33 @@ internal class PlaylistRepositoryImpl(
                             if (originalTrack != null) {
                                 listTrackResult.add(0, originalTrack.toTrack())
                             }
+                            if (listTrackResult.isEmpty()) {
+                                emit(Resource.Error<Pair<PlaylistBrowse, String?>>("No playable tracks found"))
+                                return@onSuccess
+                            }
                             Logger.w("Repository", "data: ${data.size}")
+                            val resolvedTitle =
+                                when {
+                                    !originalTrack?.title.isNullOrBlank() -> "${originalTrack?.title} $radioString"
+                                    !artist?.name.isNullOrBlank() -> "${artist?.name} $radioString"
+                                    !next.title.isNullOrBlank() -> next.title!!
+                                    else -> "Mix"
+                                }
+                            val fallbackThumb =
+                                originalTrack?.thumbnails
+                                    ?: artist?.thumbnails
+                                    ?: listTrackResult.firstOrNull()?.thumbnails?.lastOrNull()?.url
+                                    ?: ""
                             val playlistBrowse =
                                 PlaylistBrowse(
                                     author = Author(id = "", name = "YouTube Music"),
-                                    description =
-                                    defaultDescription,
+                                    description = defaultDescription,
                                     duration = "",
                                     durationSeconds = 0,
-                                    id = radioId,
+                                    id = bareRadioId,
                                     privacy = "PRIVATE",
-                                    thumbnails =
-                                        listOf(
-                                            Thumbnail(
-                                                544,
-                                                originalTrack?.thumbnails ?: artist?.thumbnails ?: "",
-                                                544,
-                                            ),
-                                        ),
-                                    title = "${originalTrack?.title ?: artist?.name} $radioString",
+                                    thumbnails = listOf(Thumbnail(544, fallbackThumb, 544)),
+                                    title = resolvedTitle,
                                     trackCount = listTrackResult.size,
                                     tracks = listTrackResult,
                                     year = now().year.toString(),
@@ -198,9 +216,15 @@ internal class PlaylistRepositoryImpl(
                             Logger.w("Repository", "playlistBrowse: $playlistBrowse")
                             emit(Resource.Success<Pair<PlaylistBrowse, String?>>(Pair(playlistBrowse, continuation)))
                         }.onFailure { exception ->
+                            if (exception is kotlinx.coroutines.CancellationException) throw exception
                             exception.printStackTrace()
-                            emit(Resource.Error<Pair<PlaylistBrowse, String?>>(exception.message.toString()))
+                            emit(Resource.Error<Pair<PlaylistBrowse, String?>>(exception.message ?: "Failed to load mix"))
                         }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Logger.e("Radio", "getRadio failed for $radioId: ${e.message}")
+                    emit(Resource.Error<Pair<PlaylistBrowse, String?>>(e.message ?: "Failed to load mix"))
                 }
             }.flowOn(Dispatchers.IO)
         }
@@ -253,19 +277,63 @@ internal class PlaylistRepositoryImpl(
                 ?.header
                 ?.musicResponsiveHeaderRenderer
 
-    private suspend fun fallbackTracksFromNextEndpoint(playlistId: String): Pair<String?, Pair<List<Track>, String?>>? {
-        val bareId = playlistId.removePrefix("VL")
-        val next = youTube.next(endpoint = WatchEndpoint(playlistId = bareId)).getOrNull() ?: return null
-        if (next.items.isEmpty()) return null
-        return next.title to (next.items.toListTrack() to next.continuation)
+    private fun extractPlaylistShelfContents(
+        result: com.maxrave.kotlinytmusicscraper.models.response.BrowseResponse,
+    ): List<MusicShelfRenderer.Content>? {
+        val singleColumnSections =
+            result.contents
+                ?.singleColumnBrowseResultsRenderer
+                ?.tabs
+                ?.firstOrNull()
+                ?.tabRenderer
+                ?.content
+                ?.sectionListRenderer
+                ?.contents
+        val twoColumnSections =
+            result.contents
+                ?.twoColumnBrowseResultsRenderer
+                ?.secondaryContents
+                ?.sectionListRenderer
+                ?.contents
+        return singleColumnSections?.firstNotNullOfOrNull {
+            it.musicPlaylistShelfRenderer?.contents ?: it.musicShelfRenderer?.contents
+        } ?: twoColumnSections?.firstNotNullOfOrNull {
+            it.musicPlaylistShelfRenderer?.contents ?: it.musicShelfRenderer?.contents
+        }
     }
+
+    private suspend fun fallbackTracksFromNextEndpoint(
+        playlistId: String,
+        viewString: String = "",
+    ): Pair<String?, Pair<List<Track>, String?>>? =
+        kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+            val bareId = playlistId.removePrefix("VL")
+            val nextPrimary = youTube.next(endpoint = WatchEndpoint(playlistId = bareId)).getOrNull()
+            if (nextPrimary != null && nextPrimary.items.isNotEmpty()) {
+                return@withTimeoutOrNull nextPrimary.title to (nextPrimary.items.toListTrack() to nextPrimary.continuation)
+            }
+            val nextRadioParam = youTube.next(endpoint = WatchEndpoint(playlistId = bareId, params = "wAEB")).getOrNull()
+            if (nextRadioParam != null && nextRadioParam.items.isNotEmpty()) {
+                return@withTimeoutOrNull nextRadioParam.title to (nextRadioParam.items.toListTrack() to nextRadioParam.continuation)
+            }
+            val bareBrowse = youTube.customQuery(browseId = bareId, setLogin = true).getOrNull()
+            if (bareBrowse != null) {
+                val shelf = extractPlaylistShelfContents(bareBrowse).orEmpty()
+                val header = extractPlaylistHeader(bareBrowse)
+                val parsed = parsePlaylistData(header, shelf, bareId, viewString)
+                if (parsed != null && parsed.tracks.isNotEmpty()) {
+                    return@withTimeoutOrNull parsed.title to (parsed.tracks to bareBrowse.getPlaylistContinuation())
+                }
+            }
+            null
+        }
 
     override fun getRDATRadioData(
         radioId: String,
         viewString: String,
     ): Flow<Resource<Pair<PlaylistBrowse, String?>>> =
         flow<Resource<Pair<PlaylistBrowse, String?>>> {
-            runCatching {
+            try {
                 val id =
                     if (radioId.startsWith("VL")) {
                         radioId
@@ -276,26 +344,7 @@ internal class PlaylistRepositoryImpl(
                     .customQuery(browseId = id, setLogin = true)
                     .onSuccess { result ->
                         val listContent: ArrayList<MusicShelfRenderer.Content> = arrayListOf()
-                        val data: List<MusicShelfRenderer.Content>? =
-                            result.contents
-                                ?.singleColumnBrowseResultsRenderer
-                                ?.tabs
-                                ?.firstOrNull()
-                                ?.tabRenderer
-                                ?.content
-                                ?.sectionListRenderer
-                                ?.contents
-                                ?.firstOrNull()
-                                ?.musicPlaylistShelfRenderer
-                                ?.contents
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.secondaryContents
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicPlaylistShelfRenderer
-                                    ?.contents
+                        val data = extractPlaylistShelfContents(result)
                         if (data != null) {
                             listContent.addAll(data)
                         }
@@ -314,7 +363,7 @@ internal class PlaylistRepositoryImpl(
                                 ),
                             )
                         } else {
-                            val fallback = fallbackTracksFromNextEndpoint(radioId)
+                            val fallback = fallbackTracksFromNextEndpoint(radioId, viewString)
                             if (fallback != null) {
                                 val (nextTitle, tracksAndCont) = fallback
                                 val thumb = tracksAndCont.first.firstOrNull()?.thumbnails.orEmpty()
@@ -326,7 +375,7 @@ internal class PlaylistRepositoryImpl(
                                                 description = parsed?.description.orEmpty(),
                                                 duration = "",
                                                 durationSeconds = 0,
-                                                id = radioId,
+                                                id = radioId.removePrefix("VL"),
                                                 privacy = "PUBLIC",
                                                 thumbnails = parsed?.thumbnails?.takeIf { it.isNotEmpty() } ?: thumb,
                                                 title = parsed?.title?.takeIf { it.isNotBlank() } ?: nextTitle ?: "Mix",
@@ -339,12 +388,12 @@ internal class PlaylistRepositoryImpl(
                                     ),
                                 )
                             } else {
-                                emit(Resource.Error("Can't parse data"))
+                                emit(Resource.Error("Can't load mix tracks"))
                             }
                         }
                     }.onFailure { e ->
                         if (e is kotlinx.coroutines.CancellationException) throw e
-                        val fallback = fallbackTracksFromNextEndpoint(radioId)
+                        val fallback = fallbackTracksFromNextEndpoint(radioId, viewString)
                         if (fallback != null) {
                             val (nextTitle, tracksAndCont) = fallback
                             emit(
@@ -355,7 +404,7 @@ internal class PlaylistRepositoryImpl(
                                             description = "",
                                             duration = "",
                                             durationSeconds = 0,
-                                            id = radioId,
+                                            id = radioId.removePrefix("VL"),
                                             privacy = "PUBLIC",
                                             thumbnails = tracksAndCont.first.firstOrNull()?.thumbnails.orEmpty(),
                                             title = nextTitle ?: "Mix",
@@ -369,9 +418,14 @@ internal class PlaylistRepositoryImpl(
                             )
                         } else {
                             Logger.e("Playlist Data", e.message ?: e::class.simpleName ?: "Error")
-                            emit(Resource.Error(e.message.toString()))
+                            emit(Resource.Error(e.message ?: "Failed to load mix"))
                         }
                     }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Logger.e("Playlist Data", "getRDATRadioData uncaught error for $radioId: ${e.message}")
+                emit(Resource.Error(e.message ?: "Failed to load mix"))
             }
         }.flowOn(Dispatchers.IO)
 
@@ -380,7 +434,7 @@ internal class PlaylistRepositoryImpl(
         viewString: String,
     ): Flow<Resource<PlaylistBrowse>> =
         flow {
-            runCatching {
+            try {
                 var id = ""
                 id +=
                     if (!playlistId.startsWith("VL")) {
@@ -393,26 +447,7 @@ internal class PlaylistRepositoryImpl(
                     .customQuery(browseId = id, setLogin = true)
                     .onSuccess { result ->
                         val listContent: ArrayList<Track> = arrayListOf()
-                        val data: List<MusicShelfRenderer.Content>? =
-                            result.contents
-                                ?.singleColumnBrowseResultsRenderer
-                                ?.tabs
-                                ?.firstOrNull()
-                                ?.tabRenderer
-                                ?.content
-                                ?.sectionListRenderer
-                                ?.contents
-                                ?.firstOrNull()
-                                ?.musicPlaylistShelfRenderer
-                                ?.contents
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.secondaryContents
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicPlaylistShelfRenderer
-                                    ?.contents
+                        val data = extractPlaylistShelfContents(result)
                         if (data != null) {
                             Logger.d("getPlaylistData", "data: $data")
                             Logger.d("getPlaylistData", "data size: ${data.size}")
@@ -421,12 +456,11 @@ internal class PlaylistRepositoryImpl(
                         Logger.d("getPlaylistData", "header: $header")
                         var continueParam =
                             result.getPlaylistContinuation()
+                        val maxPages = if (playlistId.isRadioQueueId()) 3 else 20
                         var count = 0
                         Logger.d("getPlaylistData", "playlist data: ${listContent.size}")
                         Logger.d("getPlaylistData", "continueParam: $continueParam")
-//                        else {
-//                            var listTrack = playlistBrowse.tracks.toMutableList()
-                        while (continueParam != null) {
+                        while (continueParam != null && count < maxPages) {
                             youTube
                                 .customQuery(
                                     browseId = null,
@@ -475,9 +509,15 @@ internal class PlaylistRepositoryImpl(
                             )
                         } ?: emit(Resource.Error<PlaylistBrowse>("Error"))
                     }.onFailure { e ->
+                        if (e is kotlinx.coroutines.CancellationException) throw e
                         Logger.e("getPlaylistData", e.message ?: "Error")
-                        emit(Resource.Error<PlaylistBrowse>(e.message.toString()))
+                        emit(Resource.Error<PlaylistBrowse>(e.message ?: "Failed to load playlist"))
                     }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Logger.e("getPlaylistData", "getFullPlaylistData uncaught error for $playlistId: ${e.message}")
+                emit(Resource.Error<PlaylistBrowse>(e.message ?: "Failed to load playlist"))
             }
         }.flowOn(Dispatchers.IO)
 
@@ -486,7 +526,7 @@ internal class PlaylistRepositoryImpl(
         viewString: String,
     ): Flow<Resource<Pair<PlaylistBrowse, String?>>> =
         flow {
-            runCatching {
+            try {
                 var id = ""
                 id +=
                     if (!playlistId.startsWith("VL")) {
@@ -499,26 +539,7 @@ internal class PlaylistRepositoryImpl(
                     .customQuery(browseId = id, setLogin = true)
                     .onSuccess { result ->
                         val listContent: ArrayList<Track> = arrayListOf()
-                        val data: List<MusicShelfRenderer.Content>? =
-                            result.contents
-                                ?.singleColumnBrowseResultsRenderer
-                                ?.tabs
-                                ?.firstOrNull()
-                                ?.tabRenderer
-                                ?.content
-                                ?.sectionListRenderer
-                                ?.contents
-                                ?.firstOrNull()
-                                ?.musicPlaylistShelfRenderer
-                                ?.contents
-                                ?: result.contents
-                                    ?.twoColumnBrowseResultsRenderer
-                                    ?.secondaryContents
-                                    ?.sectionListRenderer
-                                    ?.contents
-                                    ?.firstOrNull()
-                                    ?.musicPlaylistShelfRenderer
-                                    ?.contents
+                        val data = extractPlaylistShelfContents(result)
                         if (data != null) {
                             Logger.d("getPlaylistData", "data: $data")
                             Logger.d("getPlaylistData", "data size: ${data.size}")
@@ -554,7 +575,7 @@ internal class PlaylistRepositoryImpl(
                             } else {
                                 // Fallback for YouTube playlists / mixes whose browse page carries no shelf items
                                 // (e.g. WatchEndpoint-backed playlists, private mixes, or RD* playlists).
-                                val fallback = fallbackTracksFromNextEndpoint(playlistId)
+                                val fallback = fallbackTracksFromNextEndpoint(playlistId, viewString)
                                 if (fallback != null) {
                                     val (nextTitle, tracksAndCont) = fallback
                                     emit(
@@ -565,7 +586,7 @@ internal class PlaylistRepositoryImpl(
                                                     description = parsed?.description.orEmpty(),
                                                     duration = parsed?.duration.orEmpty(),
                                                     durationSeconds = 0,
-                                                    id = playlistId,
+                                                    id = playlistId.removePrefix("VL"),
                                                     privacy = parsed?.privacy ?: "PUBLIC",
                                                     thumbnails =
                                                         parsed?.thumbnails?.takeIf { it.isNotEmpty() }
@@ -581,7 +602,7 @@ internal class PlaylistRepositoryImpl(
                                             ),
                                         ),
                                     )
-                                } else if (parsed != null) {
+                                } else if (parsed != null && !playlistId.isRadioQueueId()) {
                                     emit(
                                         Resource.Success<Pair<PlaylistBrowse, String?>>(
                                             Pair(
@@ -597,21 +618,23 @@ internal class PlaylistRepositoryImpl(
                                     emit(
                                         Resource.Error<
                                             Pair<PlaylistBrowse, String?>,
-                                        >("Error"),
+                                        >("No playable tracks found"),
                                     )
                                 }
                             }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             e.printStackTrace()
                             emit(
                                 Resource.Error<
                                     Pair<PlaylistBrowse, String?>,
-                                >(e.message.toString()),
+                                >(e.message ?: "Failed to parse playlist"),
                             )
                         }
                     }.onFailure { e ->
                         if (e is kotlinx.coroutines.CancellationException) throw e
-                        val fallback = fallbackTracksFromNextEndpoint(playlistId)
+                        val fallback = fallbackTracksFromNextEndpoint(playlistId, viewString)
                         if (fallback != null) {
                             val (nextTitle, tracksAndCont) = fallback
                             emit(
@@ -622,7 +645,7 @@ internal class PlaylistRepositoryImpl(
                                             description = "",
                                             duration = "",
                                             durationSeconds = 0,
-                                            id = playlistId,
+                                            id = playlistId.removePrefix("VL"),
                                             privacy = "PUBLIC",
                                             thumbnails = tracksAndCont.first.firstOrNull()?.thumbnails.orEmpty(),
                                             title = nextTitle ?: "Playlist",
@@ -639,10 +662,15 @@ internal class PlaylistRepositoryImpl(
                             emit(
                                 Resource.Error<
                                     Pair<PlaylistBrowse, String?>,
-                                >(e.message.toString()),
+                                >(e.message ?: "Failed to load playlist"),
                             )
                         }
                     }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Logger.e("getPlaylistData", "Uncaught error for $playlistId: ${e.message}")
+                emit(Resource.Error<Pair<PlaylistBrowse, String?>>(e.message ?: "Failed to load playlist"))
             }
         }.flowOn(Dispatchers.IO)
 
@@ -829,6 +857,10 @@ internal class PlaylistRepositoryImpl(
                     } else {
                         emit(null)
                     }
+                }.onFailure { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    Logger.e("Mixed For You", "Error: ${e.message}")
+                    emit(null)
                 }
         }.flowOn(Dispatchers.IO)
 

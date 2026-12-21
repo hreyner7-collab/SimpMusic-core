@@ -25,6 +25,13 @@ class UnstableNetworkPolicyTest {
     }
 
     @Test
+    fun `stream resolution exhausted fails immediately without retry`() {
+        assertEquals(C.TIME_UNSET, policy.computeRetryDelayMs(StreamResolutionFailedException("dead123"), 1))
+        val wrapped = IOException("outer", StreamResolutionFailedException("dead123"))
+        assertEquals(C.TIME_UNSET, policy.computeRetryDelayMs(wrapped, 1))
+    }
+
+    @Test
     fun `transient network drops retry up to 8 times with capped exponential backoff`() {
         assertEquals(8, policy.getMinimumLoadableRetryCount(C.DATA_TYPE_MEDIA))
         assertEquals(1_000L, policy.computeRetryDelayMs(UnknownHostException("offline"), 1))

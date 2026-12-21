@@ -73,6 +73,7 @@ import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.MusicVideoType
+import com.maxrave.domain.utils.isRadioQueueId
 import com.maxrave.domain.utils.PlaybackBlocklistState
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.connectArtists
@@ -144,7 +145,7 @@ private const val SMOOTH_SNAP_MS = 1_000L
 // a second late), the watch-time pings, the 5 s position save and the scrobbler.
 private const val OFF_SCREEN_TICK_MS = 1_000L
 
-private const val MAX_CONSECUTIVE_ERROR_SKIPS = 3
+private const val MAX_CONSECUTIVE_ERROR_SKIPS = 5
 
 class JvmMediaPlayerHandlerImpl(
     private val dataStoreManager: DataStoreManager,
@@ -1219,6 +1220,7 @@ class JvmMediaPlayerHandlerImpl(
         index: Int? = null,
         notifyAvailability: Boolean = true,
     ) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putFromMediaItem(mediaItem)
         index?.let {
             player.addMediaItem(it, mediaItem)
         } ?: player.addMediaItem(mediaItem)
@@ -1293,6 +1295,10 @@ class JvmMediaPlayerHandlerImpl(
                     delay(intervalMs.milliseconds)
                     val rawPos = player.currentPosition
                     lastRawPositionMs = rawPos.coerceAtLeast(0L)
+                    if (rawPos >= 1_000L && player.duration > 0L && consecutiveErrorSkips.get() != 0) {
+                        consecutiveErrorSkips.set(0)
+                        lastErrorMediaId = null
+                    }
                     val uiState = _simpleMediaState.value
                     val keepBufferingUi =
                         rawPos <= 0L && (uiState is SimpleMediaState.Loading || uiState is SimpleMediaState.Buffering)
@@ -1731,6 +1737,7 @@ class JvmMediaPlayerHandlerImpl(
         mediaItem: GenericMediaItem,
         playWhenReady: Boolean,
     ) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putFromMediaItem(mediaItem)
         player.setMediaItem(mediaItem, playWhenReady)
     }
 
@@ -2101,7 +2108,11 @@ class JvmMediaPlayerHandlerImpl(
                             }
                             Logger.w(TAG, "Check loadMore continuation $continuation")
                     songRepository
-                        .getContinueTrack(playlistId, continuation)
+                        .getContinueTrack(
+                            playlistId,
+                            continuation,
+                            fromPlaylist = !playlistId.isRadioQueueId(),
+                        )
                         .lastOrNull()
                         .let { response ->
                             val list = response?.first
@@ -2239,6 +2250,8 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun setQueueData(queueData: QueueData.Data) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putAll(queueData.listTracks)
+        queueData.firstPlayedTrack?.let { com.maxrave.domain.data.player.TrackMetadataRegistry.put(it) }
         cancelQueueLoadingJobs(cancelToggleRadio = false)
         _queueData.update {
             it.copy(
@@ -2368,6 +2381,7 @@ class JvmMediaPlayerHandlerImpl(
         listTrack: ArrayList<Track>,
         isAddToQueue: Boolean,
     ) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putAll(listTrack)
         Logger.d("Queue", listTrack.map { it.title }.toString())
         val startEmptyPlayer =
             isAddToQueue &&
@@ -2525,6 +2539,7 @@ class JvmMediaPlayerHandlerImpl(
         }
         val tempQueue: ArrayList<Track> = arrayListOf()
         tempQueue.addAll(queueData.value.data.listTracks)
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putAll(tempQueue)
         val chunkedList = tempQueue.chunked(100)
         // Reset queue
         _queueData.update {
@@ -2536,13 +2551,15 @@ class JvmMediaPlayerHandlerImpl(
             )
         }
         val current = if (index != null) tempQueue.getOrNull(index) else null
+        var globalIdx = 0
         chunkedList.forEach { list ->
             val catalogMetadata: ArrayList<Track> = arrayListOf()
             Logger.w("SimpleMediaServiceHandler", "Catalog size: ${tempQueue.size}")
             Logger.w("SimpleMediaServiceHandler", "Skip index: $index")
             for (i in list.indices) {
                 val track = list[i]
-                if (track == current) continue
+                val thisIdx = globalIdx++
+                if (index != null && thisIdx == index) continue
                 var thumbUrl =
                     track.thumbnails?.lastOrNull()?.url
                         ?: "http://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
@@ -2892,12 +2909,16 @@ class JvmMediaPlayerHandlerImpl(
                 else -> return
             }
         val gen = loadMediaItemGeneration.incrementAndGet()
+        errorAutoSkipJob?.cancel()
+        consecutiveErrorSkips.set(0)
+        lastErrorMediaId = null
         cancelQueueLoadingJobs()
         if (track.isExplicit && !explicitContentAllowed) {
             showToast(ToastType.ExplicitContent)
             return
         }
         if (loadMediaItemGeneration.get() != gen) return
+        com.maxrave.domain.data.player.TrackMetadataRegistry.put(track)
         _queueData.update {
             it.copy(
                 queueState = QueueData.StateSource.STATE_CREATED,
@@ -3459,27 +3480,38 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun onPlayerError(error: PlayerError) {
+        stopBufferedUpdate()
+        stopProgressUpdate()
         when (error.errorCode) {
             PlayerConstants.ERROR_CODE_TIMEOUT -> {
-                Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
-//                if (isAppInForeground()) {
+                Logger.w("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
                 showToast(ToastType.PlayerError(error.errorCodeName))
-//                } else {
-//                    Logger.w("Player Error", "App is not in foreground, skipping toast")
-//                }
-                player.pause()
             }
 
             else -> {
                 Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
                 pushPlayerError(error)
-//                if (isAppInForeground()) {
                 showToast(ToastType.PlayerError(error.errorCodeName))
-//                } else {
-//                    Logger.w("Player Error", "App is not in foreground, skipping toast")
-//                }
-                player.pause()
             }
+        }
+        val failedMediaId = player.currentMediaItem?.mediaId
+        if (failedMediaId != null && failedMediaId == lastErrorMediaId) {
+            return
+        }
+        lastErrorMediaId = failedMediaId
+        errorAutoSkipJob?.cancel()
+        if (player.playWhenReady && player.hasNextMediaItem() && consecutiveErrorSkips.get() < MAX_CONSECUTIVE_ERROR_SKIPS) {
+            consecutiveErrorSkips.incrementAndGet()
+            errorAutoSkipJob =
+                coroutineScope.launch {
+                    delay(300L)
+                    if (player.playWhenReady && player.hasNextMediaItem()) {
+                        player.seekToNext()
+                    }
+                }
+        } else {
+            player.pause()
+            _controlState.update { it.copy(isPlaying = false) }
         }
     }
 

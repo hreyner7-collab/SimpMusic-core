@@ -1720,64 +1720,104 @@ class YouTube {
         }
     }
 
+    private suspend fun invidiousMirrorStreams(
+        videoId: String,
+        recordFailure: ((String) -> Unit)? = null,
+    ): RacedStreamResult? {
+        if (isPipedMirrorCoolingDown("invidious")) {
+            recordFailure?.invoke("Invidious=COOLDOWN")
+            return null
+        }
+        return try {
+            val result = ytMusic.fetchInvidiousStreams(videoId)
+            if (result != null && result.first.isNotEmpty()) {
+                recordPipedMirrorOutcome("invidious", succeeded = true)
+                RacedStreamResult(
+                    sourceLabel = "FastRace · Invidious",
+                    streams = result.first,
+                    videoDetails = result.second,
+                )
+            } else {
+                recordPipedMirrorOutcome("invidious", succeeded = false)
+                recordFailure?.invoke("Invidious=NO_STREAMS")
+                null
+            }
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (e: Throwable) {
+            recordPipedMirrorOutcome("invidious", succeeded = false)
+            recordFailure?.invoke("Invidious=ERR(${e.message ?: e::class.simpleName})")
+            null
+        }
+    }
+
     private suspend fun raceFastestYouTubeStreams(
         videoId: String,
         noLogIn: Boolean = false,
     ): RacedStreamResult? {
-        val failureReasons = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val failureFlow = kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList())
+        val recordFailure: (String) -> Unit = { msg ->
+            failureFlow.value = failureFlow.value + msg
+        }
         // Instant 0ms RAM read when warmUpFastStart() already populated cachedAnonVisitorData;
         // fetches once (~250ms) when completely cold so ANDROID_VR/VISIONOS/IOS never hit LOGIN_REQUIRED.
         val anonVisitor =
             try {
-                kotlinx.coroutines.withTimeoutOrNull(3_000L) { getCachedAnonymousVisitorData() }
+                kotlinx.coroutines.withTimeoutOrNull(2_500L) { getCachedAnonymousVisitorData() }
             } catch (c: kotlinx.coroutines.CancellationException) {
                 throw c
             } catch (_: Throwable) {
                 null
             }
         val winner =
-            raceFirstNonNull(
-                listOf(
-                    {
-                        innerTubeClientStreams(YouTubeClient.ANDROID_VR, "ANDROID_VR", videoId, anonVisitor, failureReasons)
-                    },
-                    {
-                        innerTubeClientStreams(YouTubeClient.VISIONOS, "VISIONOS", videoId, anonVisitor, failureReasons)
-                    },
-                    {
-                        innerTubeClientStreams(YouTubeClient.IOS, "IOS", videoId, anonVisitor, failureReasons)
-                    },
-                    {
-                        // Stagger heavy 4-request PipePipe/BravePipe extractor by 450ms so 99% of songs
-                        // resolve via ANDROID_VR/VISIONOS/IOS with zero JS/HTML CPU spike.
-                        delay(450L)
-                        val pipeStreams =
-                            kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                runCatching { ytMusic.getNewPipePlayer(videoId, noLogIn = noLogIn) }.getOrNull()
+            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                raceFirstNonNull(
+                    listOf(
+                        {
+                            val reasons = mutableListOf<String>()
+                            innerTubeClientStreams(YouTubeClient.ANDROID_VR, "ANDROID_VR", videoId, anonVisitor, reasons)
+                                .also { if (it == null) reasons.forEach(recordFailure) }
+                        },
+                        {
+                            val reasons = mutableListOf<String>()
+                            innerTubeClientStreams(YouTubeClient.VISIONOS, "VISIONOS", videoId, anonVisitor, reasons)
+                                .also { if (it == null) reasons.forEach(recordFailure) }
+                        },
+                        {
+                            val reasons = mutableListOf<String>()
+                            innerTubeClientStreams(YouTubeClient.IOS, "IOS", videoId, anonVisitor, reasons)
+                                .also { if (it == null) reasons.forEach(recordFailure) }
+                        },
+                        {
+                            // Stagger heavy 4-request PipePipe/BravePipe extractor by 450ms so 99% of songs
+                            // resolve via ANDROID_VR/VISIONOS/IOS with zero JS/HTML CPU spike.
+                            delay(450L)
+                            val pipeStreams =
+                                runBlockingIoInterruptible {
+                                    runCatching { ytMusic.getNewPipePlayer(videoId, noLogIn = noLogIn) }.getOrNull()
+                                }
+                            if (!pipeStreams.isNullOrEmpty()) {
+                                val src = getExtractSource(videoId) ?: "PipePipe"
+                                RacedStreamResult(sourceLabel = src, streams = pipeStreams, videoDetails = null)
+                            } else {
+                                recordFailure("PipePipe=EMPTY")
+                                null
                             }
-                        if (!pipeStreams.isNullOrEmpty()) {
-                            val src = getExtractSource(videoId) ?: "PipePipe"
-                            RacedStreamResult(sourceLabel = src, streams = pipeStreams, videoDetails = null)
-                        } else {
-                            failureReasons.add("PipePipe=EMPTY")
-                            null
-                        }
-                    },
-                    {
-                        delay(450L)
-                        pipedMirrorStreams("https://pipedapi.kavin.rocks", "Piped", videoId, failureReasons)
-                    },
-                    {
-                        delay(450L)
-                        pipedMirrorStreams("https://api.piped.private.coffee", "Piped-Mirror", videoId, failureReasons)
-                    },
-                ),
-            )
+                        },
+                        {
+                            // Live dynamic healthy Invidious instance (direct + &local=true IP-proxy fallback),
+                            // replacing dead public Piped mirrors.
+                            delay(500L)
+                            invidiousMirrorStreams(videoId, recordFailure)
+                        },
+                    ),
+                )
+            }
         if (winner != null) {
             com.maxrave.kotlinytmusicscraper.extractor.ExtractSource.record(videoId, winner.sourceLabel)
             Logger.i(TAG, "Stream race winner for $videoId: ${winner.sourceLabel} (${winner.streams.size} streams)")
         } else {
-            Logger.w(TAG, "All stream racers failed for $videoId: ${failureReasons.joinToString("; ")}")
+            Logger.w(TAG, "All stream racers failed for $videoId: ${failureFlow.value.joinToString("; ")}")
         }
         return winner
     }
@@ -2628,13 +2668,38 @@ class YouTube {
     suspend fun resolveHighQualityAudioStream(
         title: String,
         author: String,
-        durationSeconds: Int,
+        durationSeconds: Int?,
+        minBitrateBps: Int = 240_000,
     ): VerifiedHighQualityStream? =
         ytMusic.resolveHighQualityAudioStream(
             title = title,
             author = author,
             durationSeconds = durationSeconds,
+            minBitrateBps = minBitrateBps,
         )
+
+    suspend fun fetchOEmbedMetadata(videoId: String): Pair<String, String>? =
+        ytMusic.fetchOEmbedMetadata(videoId)
+
+    suspend fun resolveMultiServiceFallbackAudio(
+        videoId: String,
+        title: String,
+        author: String,
+        durationSeconds: Int?,
+        includeJioSaavn: Boolean = true,
+    ): VerifiedHighQualityStream? =
+        ytMusic.resolveMultiServiceFallbackAudio(
+            videoId = videoId,
+            title = title,
+            author = author,
+            durationSeconds = durationSeconds,
+            includeJioSaavn = includeJioSaavn,
+        )
+
+    fun hasVariantConflict(
+        originalTitle: String,
+        candidateTitle: String,
+    ): Boolean = HighQualityAudioResolver.hasVariantConflict(originalTitle, candidateTitle)
 
     suspend fun searchTidalMetadata(
         query: String,

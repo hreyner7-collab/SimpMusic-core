@@ -35,12 +35,9 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.flac.FlacExtractor
-import androidx.media3.extractor.mkv.MatroskaExtractor
-import androidx.media3.extractor.mp4.FragmentedMp4Extractor
-import androidx.media3.extractor.mp4.Mp4Extractor
-import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import com.maxrave.common.Config.CANVAS_CACHE
 import com.maxrave.common.Config.DOWNLOAD_CACHE
@@ -74,6 +71,7 @@ import com.maxrave.media3.service.callback.SimpleMediaSessionCallback
 import com.maxrave.media3.service.download.DownloadUtils
 import com.maxrave.media3.service.mediasourcefactory.LiveStreamAwareLoadErrorHandlingPolicy
 import com.maxrave.media3.service.mediasourcefactory.LiveStreamDetectedException
+import com.maxrave.media3.service.mediasourcefactory.StreamResolutionFailedException
 import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
 import com.maxrave.media3.service.mediasourcefactory.liveStreamDataSourceFactory
 import com.maxrave.media3.utils.CoilBitmapLoader
@@ -325,8 +323,10 @@ private fun provideResolvingDataSourceFactory(
         }
         var dataSpecReturn: DataSpec = dataSpec
         var resolved = false
-        runBlocking(Dispatchers.IO) {
-            kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+        var previousHostForMidStream: String? = null
+        val completedWithinTimeout =
+            runBlocking(Dispatchers.IO) {
+                kotlinx.coroutines.withTimeoutOrNull(25_000L) {
             if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
                 val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
                 streamRepository.getNewFormat(id).lastOrNull()?.let {
@@ -340,7 +340,7 @@ private fun provideResolvingDataSourceFactory(
                         if (!is403Url) {
                             dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(videoUrl).toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
                             resolved = true
-                            return@withTimeoutOrNull
+                            return@withTimeoutOrNull Unit
                         }
                     }
                 }
@@ -359,7 +359,7 @@ private fun provideResolvingDataSourceFactory(
                     }
             } else {
                 // Mid-song chunk (position > 0): ALWAYS stay on the exact same format/container
-                // that started the song — never switch container (WebM <-> MP4) mid-stream!
+                // that started the song — never switch container (WebM <-> MP4 <-> MP3) mid-stream!
                 val cachedFormat =
                     if (dataSpec.position > 0L) {
                         streamRepository.getNewFormat(mediaId).lastOrNull()
@@ -368,6 +368,9 @@ private fun provideResolvingDataSourceFactory(
                     }
                 cachedFormat?.let {
                     val audioUrl = it.audioUrl
+                    if (audioUrl != null) {
+                        previousHostForMidStream = runCatching { audioUrl.toUri().host?.lowercase() }.getOrNull()
+                    }
                     if (audioUrl != null && it.expiredTime > now()) {
                         Logger.d("Stream", audioUrl)
                         Logger.d("Stream", "Audio from format")
@@ -376,16 +379,17 @@ private fun provideResolvingDataSourceFactory(
                         Logger.d("Stream", "is 403 $is403Url (fresh=$formatFresh)")
                         if (!is403Url) {
                             val cleanUrl = stripConflictingRangeQuery(audioUrl)
-                            val isExternalCdn = cleanUrl.contains("saavncdn.com")
+                            val isExternalCdn = !cleanUrl.contains("googlevideo.com", ignoreCase = true)
                             dataSpecReturn =
                                 if (isExternalCdn) {
-                                    // Direct CDN MP4: stream cleanly without YouTube 512KB chunk chopping
+                                    // Direct external CDN (JioSaavn / Invidious proxy / Audius / SoundCloud):
+                                    // stream cleanly without YouTube 5 MiB chunk chopping.
                                     dataSpec.withUri(cleanUrl.toUri())
                                 } else {
                                     dataSpec.withUri(cleanUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
                                 }
                             resolved = true
-                            return@withTimeoutOrNull
+                            return@withTimeoutOrNull Unit
                         }
                     }
                 }
@@ -400,10 +404,21 @@ private fun provideResolvingDataSourceFactory(
                         Logger.d("Stream", it)
                         Logger.d("Stream", "Audio")
                         val cleanUrl = stripConflictingRangeQuery(it)
-                        val isExternalCdn = cleanUrl.contains("saavncdn.com")
+                        val isExternalCdn = !cleanUrl.contains("googlevideo.com", ignoreCase = true)
+                        if (dataSpec.position > 0L && previousHostForMidStream != null) {
+                            val freshHost = runCatching { cleanUrl.toUri().host?.lowercase() }.getOrNull()
+                            val prevWasYt = previousHostForMidStream?.contains("googlevideo.com") == true
+                            val freshIsYt = freshHost?.contains("googlevideo.com") == true
+                            if (prevWasYt != freshIsYt || (!freshIsYt && freshHost != previousHostForMidStream)) {
+                                // Mid-song fallback switched service/container (e.g. YouTube WebM -> JioSaavn MP4):
+                                // throw a retryable IOException so CrossfadeExoPlayerAdapter cleanly rebuilds
+                                // the extractor from scratch at resumePositionMs instead of splicing containers.
+                                throw java.io.IOException("Stream container changed mid-song for $mediaId")
+                            }
+                        }
                         if (dataSpec.position == 0L) {
                             // Clear any stale partial spans in playerCache whenever a fresh stream URL
-                            // is resolved at byte 0, preventing WebM <-> MP4 container splicing.
+                            // is resolved at byte 0, preventing WebM <-> MP4 <-> MP3 container splicing.
                             runCatching { playerCache.removeResource(mediaId) }
                         }
                         dataSpecReturn =
@@ -415,14 +430,19 @@ private fun provideResolvingDataSourceFactory(
                         resolved = true
                     }
             }
+            Unit
             }
         }
         // getStream above is where a live broadcast is first recognised. Its HLS playlist URL must
         // not be read as a file, so this source fails and the track is rebuilt as HLS.
         if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
         if (!resolved) {
+            if (completedWithinTimeout == null) {
+                Logger.w("Stream", "Stream resolution timed out for $mediaId")
+                throw java.net.SocketTimeoutException("Stream resolution timed out for $mediaId")
+            }
             Logger.w("Stream", "Failed to resolve stream URL for $mediaId")
-            throw java.io.IOException("Failed to resolve stream URL for $mediaId")
+            throw StreamResolutionFailedException(mediaId)
         }
         return@Factory dataSpecReturn
     }
@@ -430,22 +450,9 @@ private fun provideResolvingDataSourceFactory(
 
 @UnstableApi
 private fun provideExtractorFactory(): ExtractorsFactory =
-    ExtractorsFactory {
-        arrayOf(
-            FlacExtractor(
-                FlacExtractor.FLAG_DISABLE_ID3_METADATA,
-            ),
-            MatroskaExtractor(
-                DefaultSubtitleParserFactory(),
-            ),
-            FragmentedMp4Extractor(
-                DefaultSubtitleParserFactory(),
-            ),
-            Mp4Extractor(
-                DefaultSubtitleParserFactory(),
-            ),
-        )
-    }
+    DefaultExtractorsFactory()
+        .setFlacExtractorFlags(FlacExtractor.FLAG_DISABLE_ID3_METADATA)
+        .setConstantBitrateSeekingEnabled(true)
 
 @UnstableApi
 private fun provideMediaSourceFactory(
@@ -606,6 +613,9 @@ private fun stripConflictingRangeQuery(url: String): String {
 }
 
 private fun userAgentForStreamUrl(url: String): String {
+    if (!url.contains("googlevideo.com", ignoreCase = true)) {
+        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    }
     val client = Regex("[?&]c=([^&]+)").find(url)?.groupValues?.getOrNull(1)?.uppercase()
     return when (client) {
         "VISIONOS" -> "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)"

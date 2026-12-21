@@ -73,6 +73,7 @@ import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.DiscordRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.SongRepository
+import com.maxrave.domain.utils.isRadioQueueId
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.MusicVideoType
@@ -284,6 +285,7 @@ internal class MediaServiceHandlerImpl(
 
     @Volatile
     private var consecutiveErrorSkips = 0
+    private var errorAutoSkipJob: Job? = null
 
     private var getFormatJob: Job? = null
 
@@ -985,6 +987,7 @@ internal class MediaServiceHandlerImpl(
         mediaItem: GenericMediaItem,
         index: Int? = null,
     ) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putFromMediaItem(mediaItem)
         index?.let {
             player.addMediaItem(it, mediaItem)
         } ?: player.addMediaItem(mediaItem)
@@ -1146,6 +1149,7 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.PlayPause -> {
+                errorAutoSkipJob?.cancel()
                 if (player.isPlaying) {
                     player.pause()
                     stopProgressUpdate()
@@ -1156,6 +1160,7 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.Next -> {
+                errorAutoSkipJob?.cancel()
                 consecutiveErrorSkips = 0
                 resetCrossfade()
                 player.playWhenReady = true
@@ -1163,6 +1168,7 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.Previous -> {
+                errorAutoSkipJob?.cancel()
                 consecutiveErrorSkips = 0
                 resetCrossfade()
                 player.playWhenReady = true
@@ -1170,6 +1176,7 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.SkipToPrevious -> {
+                errorAutoSkipJob?.cancel()
                 consecutiveErrorSkips = 0
                 resetCrossfade()
                 player.playWhenReady = true
@@ -1177,6 +1184,7 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.Stop -> {
+                errorAutoSkipJob?.cancel()
                 stopProgressUpdate()
                 player.stop()
                 _nowPlayingState.value = NowPlayingTrackState.initial()
@@ -1472,6 +1480,7 @@ internal class MediaServiceHandlerImpl(
         mediaItem: GenericMediaItem,
         playWhenReady: Boolean,
     ) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putFromMediaItem(mediaItem)
         player.setMediaItem(mediaItem, playWhenReady)
         updateNextPreviousTrackAvailability()
     }
@@ -1481,6 +1490,8 @@ internal class MediaServiceHandlerImpl(
     }
 
     private fun clearMediaItemsInternal(cancelToggleRadio: Boolean) {
+        errorAutoSkipJob?.cancel()
+        consecutiveErrorSkips = 0
         loadGeneration.incrementAndGet()
         cancelQueueJobs(cancelToggleRadio = cancelToggleRadio)
         _queueData.update {
@@ -1500,6 +1511,7 @@ internal class MediaServiceHandlerImpl(
     override fun playMediaItemInMediaSource(index: Int) {
         val i = if (player.shuffleModeEnabled) player.getUnshuffledIndex(index) else index
         if (i !in 0 until player.mediaItemCount) return
+        errorAutoSkipJob?.cancel()
         consecutiveErrorSkips = 0
         player.playWhenReady = true
         player.seekTo(i, 0)
@@ -1811,7 +1823,11 @@ internal class MediaServiceHandlerImpl(
                             }
                             Logger.w(TAG, "Check loadMore continuation $continuation")
                     songRepository
-                        .getContinueTrack(playlistId, continuation)
+                        .getContinueTrack(
+                            playlistId,
+                            continuation,
+                            fromPlaylist = !playlistId.isRadioQueueId(),
+                        )
                         .lastOrNull()
                         .let { response ->
                             val list = response?.first
@@ -1951,6 +1967,8 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun setQueueData(queueData: QueueData.Data) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putAll(queueData.listTracks)
+        queueData.firstPlayedTrack?.let { com.maxrave.domain.data.player.TrackMetadataRegistry.put(it) }
         cancelQueueJobs(cancelToggleRadio = false)
         _queueData.update {
             it.copy(
@@ -2079,6 +2097,7 @@ internal class MediaServiceHandlerImpl(
         listTrack: ArrayList<Track>,
         isAddToQueue: Boolean,
     ) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putAll(listTrack)
         Logger.d("Queue", listTrack.map { it.title }.toString())
         val startEmptyPlayer =
             isAddToQueue &&
@@ -2234,6 +2253,7 @@ internal class MediaServiceHandlerImpl(
         }
         val tempQueue: ArrayList<Track> = arrayListOf()
         tempQueue.addAll(queueData.value.data.listTracks)
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putAll(tempQueue)
         val chunkedList = tempQueue.chunked(100)
         // Reset queue
         _queueData.update {
@@ -2245,13 +2265,15 @@ internal class MediaServiceHandlerImpl(
             )
         }
         val current = if (index != null) tempQueue.getOrNull(index) else null
+        var globalIdx = 0
         chunkedList.forEach { list ->
             val catalogMetadata: ArrayList<Track> = arrayListOf()
             Logger.w("SimpleMediaServiceHandler", "Catalog size: ${tempQueue.size}")
             Logger.w("SimpleMediaServiceHandler", "Skip index: $index")
             for (i in list.indices) {
                 val track = list[i]
-                if (track == current) continue
+                val thisIdx = globalIdx++
+                if (index != null && thisIdx == index) continue
                 var thumbUrl =
                     track.thumbnails?.lastOrNull()?.url
                         ?: "http://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
@@ -2476,6 +2498,7 @@ internal class MediaServiceHandlerImpl(
     }
 
     override suspend fun playNext(track: Track) {
+        com.maxrave.domain.data.player.TrackMetadataRegistry.put(track)
         _queueData.update {
             it.copy(
                 queueState = QueueData.StateSource.STATE_INITIALIZING,
@@ -2608,12 +2631,15 @@ internal class MediaServiceHandlerImpl(
                 else -> return
             }
         val gen = loadGeneration.incrementAndGet()
+        errorAutoSkipJob?.cancel()
+        consecutiveErrorSkips = 0
         cancelQueueJobs()
         if (track.isExplicit && !explicitContentAllowed) {
             showToast(ToastType.ExplicitContent)
             return
         }
         if (loadGeneration.get() != gen) return
+        com.maxrave.domain.data.player.TrackMetadataRegistry.put(track)
         _queueData.update {
             it.copy(
                 queueState = QueueData.StateSource.STATE_CREATED,
@@ -3267,14 +3293,16 @@ internal class MediaServiceHandlerImpl(
             }
         }
         // Do NOT call player.pause() here — that poisons playWhenReady=false and races user Next presses.
-        if (player.playWhenReady && player.hasNextMediaItem() && consecutiveErrorSkips < 3) {
+        errorAutoSkipJob?.cancel()
+        if (player.playWhenReady && player.hasNextMediaItem() && consecutiveErrorSkips < 5) {
             consecutiveErrorSkips++
-            coroutineScope.launch {
-                delay(300L)
-                if (player.playWhenReady && player.hasNextMediaItem()) {
-                    player.seekToNext()
+            errorAutoSkipJob =
+                coroutineScope.launch {
+                    delay(300L)
+                    if (player.playWhenReady && player.hasNextMediaItem()) {
+                        player.seekToNext()
+                    }
                 }
-            }
         } else {
             _controlState.update { it.copy(isPlaying = false) }
         }

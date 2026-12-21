@@ -2384,7 +2384,7 @@ class MpvPlayerAdapter internal constructor(
                         } else {
                             var source =
                                 withContext(Dispatchers.IO) {
-                                    withTimeoutOrNull(22_000L) { extractPlayableUrl(mediaItem) }
+                                    withTimeoutOrNull(25_000L) { extractPlayableUrl(mediaItem) }
                                 }
                             // Only retry immediately when attempt 1 served a cached format (avoid
                             // doubling extraction storms when getStream() already ran and returned null).
@@ -2397,7 +2397,7 @@ class MpvPlayerAdapter internal constructor(
                                 delay(400L)
                                 source =
                                     withContext(Dispatchers.IO) {
-                                        withTimeoutOrNull(22_000L) { extractPlayableUrl(mediaItem) }
+                                        withTimeoutOrNull(25_000L) { extractPlayableUrl(mediaItem) }
                                     }
                             }
                             if (source == null || source.url.isEmpty()) {
@@ -4580,7 +4580,7 @@ class MpvPlayerAdapter internal constructor(
                 )
             } else if (!shouldFindVideo && audioItagMatches && !audioUrl.isNullOrEmpty()) {
                 Logger.w("Stream", "Audio from fresh format")
-                if (!LiveStreamRegistry.isLive(videoId)) {
+                if (!LiveStreamRegistry.isLive(videoId) && !audioUrl.contains(".m3u8", ignoreCase = true)) {
                     rollingAudioCache?.cacheUrlInBackground(videoId, audioUrl)
                 }
                 return PlayableSource(isVideo = false, url = audioUrl, fromCachedFormat = true)

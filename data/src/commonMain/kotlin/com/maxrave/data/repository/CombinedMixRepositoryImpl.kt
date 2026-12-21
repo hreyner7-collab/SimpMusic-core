@@ -61,6 +61,7 @@ internal class CombinedMixRepositoryImpl(
             val now = Clock.System.now().toEpochMilliseconds()
             val cached = readCache()
             if (cached != null && cached.mixes.isNotEmpty()) {
+                registerMixTracks(cached.mixes)
                 emit(cached.mixes)
                 if (!forceRefresh && now - cached.generatedAtMs < CACHE_TTL_MS) {
                     return@flow
@@ -74,6 +75,7 @@ internal class CombinedMixRepositoryImpl(
                     .orEmpty()
 
             if (fresh.isNotEmpty()) {
+                registerMixTracks(fresh)
                 writeCache(CachedMixBundle(generatedAtMs = now, mixes = fresh))
                 emit(fresh)
             } else if (cached == null) {
@@ -82,7 +84,14 @@ internal class CombinedMixRepositoryImpl(
         }.flowOn(Dispatchers.IO)
 
     override suspend fun getMixById(id: String): CombinedMix? =
-        readCache()?.mixes?.firstOrNull { it.id == id }
+        readCache()?.mixes?.firstOrNull { it.id == id }?.also { mix ->
+            registerMixTracks(listOf(mix))
+        }
+
+    private fun registerMixTracks(mixes: List<CombinedMix>) {
+        val tracks = mixes.flatMap { mix -> mix.tracks.map { it.toTrack() } }
+        com.maxrave.domain.data.player.TrackMetadataRegistry.putAll(tracks)
+    }
 
     private suspend fun buildFreshMixes(nowMs: Long): List<CombinedMix> =
         coroutineScope {

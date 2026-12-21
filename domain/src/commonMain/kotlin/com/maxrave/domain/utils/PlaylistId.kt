@@ -20,7 +20,10 @@ private val RADIO_MIX_ID_PREFIXES = listOf("RDAT", "RDTM")
  * Whether this playlist id belongs to a radio. Anything paging through such a playlist must stop
  * on its own terms — waiting for YouTube to run out of continuations never happens.
  */
-fun String.isRadioPlaylistId(): Boolean = RADIO_PLAYLIST_ID_PREFIXES.any { startsWith(it) }
+fun String.isRadioPlaylistId(): Boolean {
+    val bare = removePrefix("VL")
+    return RADIO_PLAYLIST_ID_PREFIXES.any { bare.startsWith(it) }
+}
 
 /**
  * Whether this id is a queue YouTube put together rather than one the user picked: any radio, and
@@ -44,4 +47,7 @@ fun String.isRadioQueueId(): Boolean = removePrefix("VL").startsWith("RD")
  */
 fun String.isEndlessQueueId(): Boolean = isRadioQueueId() && !removePrefix("VL").startsWith("RDCLAK")
 
-fun String.isRadioMix(): Boolean = RADIO_MIX_ID_PREFIXES.any { startsWith(it) }
+fun String.isRadioMix(): Boolean {
+    val bare = removePrefix("VL")
+    return RADIO_MIX_ID_PREFIXES.any { bare.startsWith(it) }
+}

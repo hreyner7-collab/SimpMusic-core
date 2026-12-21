@@ -9,6 +9,7 @@ import com.maxrave.kotlinytmusicscraper.models.MusicTwoRowItemRenderer
 import com.maxrave.kotlinytmusicscraper.models.PlaylistItem
 import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.VideoItem
+import com.maxrave.kotlinytmusicscraper.models.WatchEndpoint
 import com.maxrave.kotlinytmusicscraper.models.YTItem
 import com.maxrave.kotlinytmusicscraper.models.oddElements
 import com.maxrave.kotlinytmusicscraper.models.splitBySeparator
@@ -183,14 +184,23 @@ data class RelatedPage(
                             } != null,
                     )
 
-                renderer.isPlaylist ->
+                renderer.isPlaylist -> {
+                    val playlistId =
+                        renderer.navigationEndpoint
+                            ?.browseEndpoint
+                            ?.browseId
+                            ?.removePrefix("VL")
+                            ?: return null
+                    val overlayPlayEndpoint =
+                        renderer.thumbnailOverlay
+                            ?.musicItemThumbnailOverlayRenderer
+                            ?.content
+                            ?.musicPlayButtonRenderer
+                            ?.playNavigationEndpoint
+                            ?.let { it.watchPlaylistEndpoint ?: it.watchEndpoint }
+                    val resolvedPlayEndpoint = overlayPlayEndpoint ?: WatchEndpoint(playlistId = playlistId)
                     PlaylistItem(
-                        id =
-                            renderer.navigationEndpoint
-                                ?.browseEndpoint
-                                ?.browseId
-                                ?.removePrefix("VL")
-                                ?: return null,
+                        id = playlistId,
                         title =
                             renderer.title
                                 ?.runs
@@ -211,13 +221,7 @@ data class RelatedPage(
                         thumbnail =
                             renderer.thumbnailRenderer?.musicThumbnailRenderer?.getThumbnailUrl()
                                 ?: return null,
-                        playEndpoint =
-                            renderer.thumbnailOverlay
-                                ?.musicItemThumbnailOverlayRenderer
-                                ?.content
-                                ?.musicPlayButtonRenderer
-                                ?.playNavigationEndpoint
-                                ?.watchPlaylistEndpoint ?: return null,
+                        playEndpoint = resolvedPlayEndpoint,
                         // If the playlist is radio, shuffle is not available
                         shuffleEndpoint =
                             renderer.menu
@@ -227,11 +231,8 @@ data class RelatedPage(
                                     it.menuNavigationItemRenderer?.icon?.iconType == "MUSIC_SHUFFLE"
                                 }?.menuNavigationItemRenderer
                                 ?.navigationEndpoint
-                                ?.watchPlaylistEndpoint
-                                ?: renderer.thumbnailOverlay
-                                    .musicItemThumbnailOverlayRenderer.content
-                                    .musicPlayButtonRenderer.playNavigationEndpoint
-                                    .watchPlaylistEndpoint,
+                                ?.let { it.watchPlaylistEndpoint ?: it.watchEndpoint }
+                                ?: resolvedPlayEndpoint,
                         radioEndpoint =
                             renderer.menu
                                 ?.menuRenderer
@@ -240,12 +241,10 @@ data class RelatedPage(
                                     it.menuNavigationItemRenderer?.icon?.iconType == "MIX"
                                 }?.menuNavigationItemRenderer
                                 ?.navigationEndpoint
-                                ?.watchPlaylistEndpoint
-                                ?: renderer.thumbnailOverlay
-                                    .musicItemThumbnailOverlayRenderer.content
-                                    .musicPlayButtonRenderer.playNavigationEndpoint
-                                    .watchPlaylistEndpoint,
+                                ?.let { it.watchPlaylistEndpoint ?: it.watchEndpoint }
+                                ?: resolvedPlayEndpoint,
                     )
+                }
 
                 renderer.isArtist -> {
                     ArtistItem(

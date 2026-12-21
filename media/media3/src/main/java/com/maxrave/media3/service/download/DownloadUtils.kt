@@ -122,6 +122,7 @@ internal class DownloadUtils(
                             isDownloading = true,
                             true,
                         ).lastOrNull()
+                        ?.takeIf { !it.contains(".m3u8", ignoreCase = true) }
                         ?.let {
                             dataSpecReturn = dataSpec.withUri(it.toUri())
                             resolved = true
@@ -129,7 +130,7 @@ internal class DownloadUtils(
                 } else {
                     streamRepository.getMatchingNewFormat(mediaId, dataStoreManager, isDownloading = true)?.let {
                         val audioUrl = it.audioUrl
-                        if (audioUrl != null && it.expiredTime > now()) {
+                        if (audioUrl != null && !audioUrl.contains(".m3u8", ignoreCase = true) && it.expiredTime > now()) {
                             Logger.d("Stream", audioUrl)
                             Logger.d("Stream", "Audio from format")
                             val formatFresh = it.expiredTime > now().plusSeconds(120)
@@ -148,6 +149,7 @@ internal class DownloadUtils(
                             isDownloading = true,
                             isVideo = false,
                         ).lastOrNull()
+                        ?.takeIf { !it.contains(".m3u8", ignoreCase = true) }
                         ?.let {
                             if (it.contains("MPD")) {
                                 DashManifestParser().parse(

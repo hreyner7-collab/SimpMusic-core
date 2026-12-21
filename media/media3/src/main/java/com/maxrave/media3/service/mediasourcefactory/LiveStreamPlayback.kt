@@ -35,6 +35,22 @@ internal fun Throwable.isLiveStreamDetected(): Boolean =
     generateSequence(this) { it.cause }.take(8).any { it is LiveStreamDetectedException }
 
 /**
+ * Thrown by the stream resolver when `StreamRepository.getStream()` already exhausted every
+ * extraction client and multi-service fallback without finding a playable stream URL.
+ *
+ * Distinct from transient socket/DNS `IOException`s so [LiveStreamAwareLoadErrorHandlingPolicy]
+ * and [com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter] fail fast instead of spinning in
+ * multi-minute retry loops.
+ */
+class StreamResolutionFailedException(
+    val videoId: String,
+) : IOException("Failed to resolve stream URL for $videoId")
+
+/** Whether this error, or anything that led to it, is a [StreamResolutionFailedException]. */
+internal fun Throwable.isStreamResolutionFailed(): Boolean =
+    generateSequence(this) { it.cause }.take(8).any { it is StreamResolutionFailedException }
+
+/**
  * Android-only resilient load error policy for unstable Wi-Fi and mobile data:
  * - [LiveStreamDetectedException] and HTTP 4xx (e.g. expired YouTube 403/410) fail fast so the
  *   player immediately switches to HLS or resolves a fresh stream URL.
@@ -53,7 +69,7 @@ internal class LiveStreamAwareLoadErrorHandlingPolicy : DefaultLoadErrorHandling
         ex: Throwable,
         errorCount: Int,
     ): Long {
-        if (ex.isLiveStreamDetected()) return C.TIME_UNSET
+        if (ex.isLiveStreamDetected() || ex.isStreamResolutionFailed()) return C.TIME_UNSET
         val httpStatus = findHttpResponseCode(ex)
         if (httpStatus != null && httpStatus in 400..499) return C.TIME_UNSET
         if (errorCount > UNSTABLE_NETWORK_RETRIES) return C.TIME_UNSET

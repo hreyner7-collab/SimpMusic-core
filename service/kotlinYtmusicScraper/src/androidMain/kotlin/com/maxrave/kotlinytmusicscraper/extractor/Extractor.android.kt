@@ -13,6 +13,7 @@ import dev.maxrave.pipepipe.extractor.stream.StreamInfo
 import okio.FileSystem
 import okio.IOException
 import okio.Path.Companion.toPath
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import org.schabi.newpipe.extractor.NewPipe as BraveNewPipe
 import org.schabi.newpipe.extractor.ServiceList as BraveServiceList
@@ -33,6 +34,12 @@ actual class Extractor {
 
     @Volatile
     private var savedCookie: String = ""
+
+    @Volatile
+    private var remoteTierFailures: Int = 0
+
+    @Volatile
+    private var remoteTierCooldownUntilMs: Long = 0L
 
     private data class PipePipeAttempt(
         val streams: List<Pair<Int, String>>?,
@@ -71,12 +78,14 @@ actual class Extractor {
         videoId: String,
         noLogIn: Boolean,
     ): List<Pair<Int, String>> {
-        try {
-            extractorLock.lockInterruptibly()
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            return emptyList()
-        }
+        val acquired =
+            try {
+                extractorLock.tryLock(1_500L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return emptyList()
+            }
+        if (!acquired) return emptyList()
         try {
             if (Thread.currentThread().isInterrupted) return emptyList()
             val effectiveCookie = if (noLogIn) "" else savedCookie
@@ -97,16 +106,26 @@ actual class Extractor {
                 ServiceList.YouTube.tokens = ""
                 val anonVisionAttempt = pipePipeStreams(videoId, LOCAL_TIER, CLIENT_VISIONOS)
                 anonVisionAttempt.streams?.let { return it }
-            } else if (localAttempt.botBlocked) {
-                return emptyList()
             }
 
             if (Thread.currentThread().isInterrupted) return emptyList()
 
-            YoutubeApiDecoder.setLocalDecoder(null)
-            val remoteClient = if (ServiceList.YouTube.tokens.isNullOrBlank()) CLIENT_VISIONOS else primaryClient
-            val remoteAttempt = pipePipeStreams(videoId, REMOTE_TIER, remoteClient)
-            remoteAttempt.streams?.let { return it }
+            val now = System.currentTimeMillis()
+            if (now >= remoteTierCooldownUntilMs) {
+                YoutubeApiDecoder.setLocalDecoder(null)
+                val remoteClient = if (ServiceList.YouTube.tokens.isNullOrBlank()) CLIENT_VISIONOS else primaryClient
+                val remoteAttempt = pipePipeStreams(videoId, REMOTE_TIER, remoteClient)
+                if (remoteAttempt.streams != null) {
+                    remoteTierFailures = 0
+                    remoteTierCooldownUntilMs = 0L
+                    return remoteAttempt.streams
+                }
+                val fails = ++remoteTierFailures
+                if (fails >= 3) {
+                    remoteTierCooldownUntilMs = System.currentTimeMillis() + 2L * 60L * 1000L
+                    remoteTierFailures = 0
+                }
+            }
             if (Thread.currentThread().isInterrupted) return emptyList()
 
             return braveStreams(videoId)

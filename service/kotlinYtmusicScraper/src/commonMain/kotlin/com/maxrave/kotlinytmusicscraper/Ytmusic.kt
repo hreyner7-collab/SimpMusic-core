@@ -125,9 +125,9 @@ class Ytmusic {
             externalAudioClient ?: HttpClient(getEngine()) {
                 expectSuccess = false
                 install(HttpTimeout) {
-                    connectTimeoutMillis = 2_500L
-                    socketTimeoutMillis = 3_500L
-                    requestTimeoutMillis = 3_500L
+                    connectTimeoutMillis = 3_000L
+                    socketTimeoutMillis = 5_000L
+                    requestTimeoutMillis = 6_000L
                 }
                 install(HttpRedirect) {
                     checkHttpMethod = false
@@ -1582,13 +1582,46 @@ class Ytmusic {
     internal suspend fun resolveHighQualityAudioStream(
         title: String,
         author: String,
-        durationSeconds: Int,
+        durationSeconds: Int?,
+        minBitrateBps: Int = 240_000,
     ): VerifiedHighQualityStream? =
         HighQualityAudioResolver.resolve(
             httpClient = getExternalAudioClient(),
             title = title,
             author = author,
             durationSeconds = durationSeconds,
+            minBitrateBps = minBitrateBps,
+        )
+
+    internal suspend fun fetchOEmbedMetadata(videoId: String): Pair<String, String>? =
+        MultiServiceAudioResolver.fetchOEmbedMetadata(
+            httpClient = getExternalAudioClient(),
+            videoId = videoId,
+        )
+
+    internal suspend fun fetchInvidiousStreams(
+        videoId: String,
+    ): Pair<List<Pair<Int, String>>, com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse.VideoDetails?>? =
+        MultiServiceAudioResolver.fetchInvidiousStreams(
+            httpClient = getExternalAudioClient(),
+            videoId = videoId,
+            probeUrl = { url -> test403Error(url) },
+        )
+
+    internal suspend fun resolveMultiServiceFallbackAudio(
+        videoId: String,
+        title: String,
+        author: String,
+        durationSeconds: Int?,
+        includeJioSaavn: Boolean = true,
+    ): VerifiedHighQualityStream? =
+        MultiServiceAudioResolver.rescueAudio(
+            httpClient = getExternalAudioClient(),
+            videoId = videoId,
+            title = title,
+            author = author,
+            durationSeconds = durationSeconds,
+            includeJioSaavn = includeJioSaavn,
         )
 
     companion object {

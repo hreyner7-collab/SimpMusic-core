@@ -110,6 +110,7 @@ class RollingAudioCache(
         initialDelayMs: Long = 2_200L,
     ) {
         if (videoId.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://"))) return
+        if (url.contains(".m3u8", ignoreCase = true) || url.contains(".mpd", ignoreCase = true)) return
         // Cancel any lingering background downloads for older tracks so the active song keeps 100% bandwidth.
         for ((otherId, oldJob) in inFlightJobs) {
             if (otherId != videoId) {
@@ -145,6 +146,15 @@ class RollingAudioCache(
                         }
                         try {
                             if (conn.responseCode !in 200..299) return@launch
+                            val contentType = conn.contentType?.lowercase().orEmpty()
+                            if (contentType.contains("mpegurl") ||
+                                contentType.startsWith("text/") ||
+                                contentType.contains("xml") ||
+                                contentType.contains("html") ||
+                                contentType.contains("json")
+                            ) {
+                                return@launch
+                            }
                             val contentLength = conn.contentLengthLong
                             // Skip single files larger than half the configured rolling cache cap (e.g. multi-hour podcasts)
                             if (contentLength > 0L && contentLength > (limit / 2).coerceAtLeast(32L * 1024 * 1024)) {
@@ -155,9 +165,17 @@ class RollingAudioCache(
                             conn.inputStream.use { input ->
                                 FileOutputStream(tmp).use { output ->
                                     val buf = ByteArray(16 * 1024)
+                                    var checkedHeader = false
                                     while (true) {
                                         val read = input.read(buf)
                                         if (read <= 0) break
+                                        if (!checkedHeader) {
+                                            checkedHeader = true
+                                            val b0 = buf[0].toInt() and 0xFF
+                                            if (b0 == '<'.code || b0 == '{'.code || b0 == '#'.code) {
+                                                return@launch
+                                            }
+                                        }
                                         totalWritten += read
                                         if (totalWritten > maxSingleFile) {
                                             return@launch

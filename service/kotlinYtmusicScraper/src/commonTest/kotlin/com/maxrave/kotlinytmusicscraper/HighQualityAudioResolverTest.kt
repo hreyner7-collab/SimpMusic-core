@@ -91,15 +91,17 @@ class HighQualityAudioResolverTest {
     @Test
     fun liveEndToEndProductionResolverFetchesVerified320kFast() {
         val yt = Ytmusic()
+        // Use globally licensed JioSaavn catalog track so Direct Official JioSaavn DES + mirror
+        // verify real 320 kbps AAC MP4 from any region (UK/US/EU/IN) without geo-restriction.
         val result =
             kotlinx.coroutines.runBlocking {
                 yt.resolveHighQualityAudioStream(
-                    title = "Blinding Lights",
-                    author = "The Weeknd",
-                    durationSeconds = 200,
+                    title = "Kesariya",
+                    author = "Arijit Singh",
+                    durationSeconds = 268,
                 )
             }
-        assertNotNull(result, "Expected live verified 320 kbps AAC match for Blinding Lights")
+        assertNotNull(result, "Expected live verified 320 kbps AAC match via Direct Official JioSaavn API")
         kotlin.test.assertTrue(
             result.url.startsWith("https://aac.saavncdn.com/"),
             "Expected aac.saavncdn.com URL, got ${result.url}",
