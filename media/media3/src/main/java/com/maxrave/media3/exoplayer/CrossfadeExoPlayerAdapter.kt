@@ -1861,7 +1861,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
      * equalizer out for the duration.
      */
     @Volatile
-    private var internalStudioMasteringEnabled: Boolean = true
+    private var internalStudioMasteringEnabled: Boolean = false
 
     @Volatile
     private var internalDynamicLoudnessEnabled: Boolean = false

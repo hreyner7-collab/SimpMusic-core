@@ -1598,7 +1598,7 @@ class MpvPlayerAdapter internal constructor(
     private var internalEqualizerPreamp: Float = 0f
 
     @Volatile
-    private var internalStudioMasteringEnabled: Boolean = true
+    private var internalStudioMasteringEnabled: Boolean = false
 
     @Volatile
     private var internalDynamicLoudnessEnabled: Boolean = false

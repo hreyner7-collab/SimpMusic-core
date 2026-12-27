@@ -7,6 +7,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import com.maxrave.domain.data.player.HeadChunkCache
+import com.simpmusic.nativeaudio.RustAudioBridge
 import java.io.IOException
 import kotlin.math.min
 
@@ -46,22 +47,35 @@ class HeadChunkDataSource(
         currentUri = dataSpec.uri
 
         val urlStr = dataSpec.uri.toString()
+        val nativeHead =
+            if (dataSpec.position >= 0L && RustAudioBridge.isAvailable) {
+                RustAudioBridge.getHead(urlStr)
+            } else {
+                null
+            }
         val entry =
-            if (dataSpec.position >= 0L) {
-                HeadChunkCache.get(urlStr)
+            if (nativeHead == null && dataSpec.position >= 0L) {
+                HeadChunkCache.get(urlStr)?.also { cached ->
+                    if (RustAudioBridge.isAvailable) {
+                        RustAudioBridge.putHead(urlStr, cached.bytes, cached.totalLength)
+                    }
+                }
             } else {
                 null
             }
 
-        if (entry != null && dataSpec.position < entry.bytes.size) {
+        val resolvedHeadBytes = nativeHead?.first ?: entry?.bytes
+        val resolvedTotalLength = nativeHead?.second ?: entry?.totalLength
+
+        if (resolvedHeadBytes != null && dataSpec.position < resolvedHeadBytes.size) {
             transferInitializing(dataSpec)
-            headBytes = entry.bytes
+            headBytes = resolvedHeadBytes
             val window =
                 computeHeadChunkWindow(
                     position = dataSpec.position,
                     requestedLength = dataSpec.length,
-                    headSize = entry.bytes.size,
-                    totalLength = entry.totalLength,
+                    headSize = resolvedHeadBytes.size,
+                    totalLength = resolvedTotalLength,
                 )
             bytesRemaining = window.resolvedLength
             headEndPos = window.headEndPos
@@ -113,6 +127,7 @@ class HeadChunkDataSource(
                 created.open(tailSpec)
             } catch (e: IOException) {
                 HeadChunkCache.remove(spec.uri.toString())
+                RustAudioBridge.removeHead(spec.uri.toString())
                 throw e
             }
             activeUpstream = created

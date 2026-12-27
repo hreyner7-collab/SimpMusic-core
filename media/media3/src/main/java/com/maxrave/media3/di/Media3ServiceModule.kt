@@ -35,9 +35,13 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.flac.FlacExtractor
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp3.Mp3Extractor
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import com.maxrave.common.Config.CANVAS_CACHE
 import com.maxrave.common.Config.DOWNLOAD_CACHE
@@ -417,9 +421,13 @@ private fun provideResolvingDataSourceFactory(
                             }
                         }
                         if (dataSpec.position == 0L) {
-                            // Clear any stale partial spans in playerCache whenever a fresh stream URL
-                            // is resolved at byte 0, preventing WebM <-> MP4 <-> MP3 container splicing.
-                            runCatching { playerCache.removeResource(mediaId) }
+                            // Only evict stale partial spans when the cache actually holds spans
+                            // for this mediaId; avoids blocking cold starts on empty-cache disk locks.
+                            runCatching {
+                                if (playerCache.getCachedSpans(mediaId).isNotEmpty()) {
+                                    playerCache.removeResource(mediaId)
+                                }
+                            }
                         }
                         dataSpecReturn =
                             if (isExternalCdn) {
@@ -448,11 +456,19 @@ private fun provideResolvingDataSourceFactory(
     }
 }
 
+// Restored from v2.6.65 golden playback: explicit fast extractors avoid DefaultExtractorsFactory
+// probing 15+ unrelated container formats on byte 0 (adds Mp3Extractor for external fallbacks).
 @UnstableApi
 private fun provideExtractorFactory(): ExtractorsFactory =
-    DefaultExtractorsFactory()
-        .setFlacExtractorFlags(FlacExtractor.FLAG_DISABLE_ID3_METADATA)
-        .setConstantBitrateSeekingEnabled(true)
+    ExtractorsFactory {
+        arrayOf(
+            MatroskaExtractor(DefaultSubtitleParserFactory()),
+            FragmentedMp4Extractor(DefaultSubtitleParserFactory()),
+            Mp4Extractor(DefaultSubtitleParserFactory()),
+            FlacExtractor(FlacExtractor.FLAG_DISABLE_ID3_METADATA),
+            Mp3Extractor(Mp3Extractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING),
+        )
+    }
 
 @UnstableApi
 private fun provideMediaSourceFactory(

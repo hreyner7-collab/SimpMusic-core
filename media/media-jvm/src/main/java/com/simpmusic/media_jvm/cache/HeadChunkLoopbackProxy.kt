@@ -3,6 +3,7 @@ package com.simpmusic.media_jvm.cache
 import com.maxrave.domain.data.player.HeadChunkCache
 import com.maxrave.ktorext.FastOkHttpPool
 import com.maxrave.logger.Logger
+import com.simpmusic.nativeaudio.RustAudioBridge
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedInputStream
@@ -42,6 +43,7 @@ private const val TAG = "HeadChunkLoopbackProxy"
  */
 class HeadChunkLoopbackProxy(
     private val httpClient: OkHttpClient = FastOkHttpPool.sharedStreamClient,
+    private val preferNativeRust: Boolean = true,
 ) : Closeable {
     private data class Target(
         val upstreamUrl: String,
@@ -121,6 +123,14 @@ class HeadChunkLoopbackProxy(
             upstreamUrl.contains(".mpd", ignoreCase = true)
         ) {
             return upstreamUrl
+        }
+        if (preferNativeRust && RustAudioBridge.isAvailable) {
+            HeadChunkCache.get(upstreamUrl)?.let { entry ->
+                RustAudioBridge.putHead(upstreamUrl, entry.bytes, entry.totalLength)
+            }
+            RustAudioBridge.wrapUrl(upstreamUrl, userAgent)?.let { nativeUrl ->
+                return nativeUrl
+            }
         }
         val port = ensureStarted() ?: return upstreamUrl
         val id = seq.incrementAndGet().toString()

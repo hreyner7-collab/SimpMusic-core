@@ -1388,7 +1388,7 @@ class MpvPlayer private constructor(
      * speed change.
      */
     @Volatile
-    private var studioMasteringEnabled: Boolean = true
+    private var studioMasteringEnabled: Boolean = false
 
     @Volatile
     private var dynamicLoudnessEnabled: Boolean = false
@@ -1964,8 +1964,8 @@ internal fun buildMpvCreateOptions(
     opts["cache-pause"] = "no"
     opts["cache-pause-initial"] = "no"
     opts["demuxer-readahead-secs"] = aheadBufferSecs.toString()
-    opts["demuxer-lavf-probesize"] = if (liveStream) "32768" else "8192"
-    opts["demuxer-lavf-analyzeduration"] = if (liveStream) "0.05" else "0"
+    opts["demuxer-lavf-probesize"] = "32768"
+    opts["demuxer-lavf-analyzeduration"] = "0.05"
     opts["audio-buffer"] = if (mirrorMode) "0.75" else "0.50"
     opts["audio-exclusive"] = "no"
     opts["audio-format"] = "float"
@@ -1974,9 +1974,6 @@ internal fun buildMpvCreateOptions(
         opts["audio-pitch-correction"] = "no"
         opts["ad-lavc-threads"] = "1"
     } else {
-        opts["audio-resample-linear"] = "no"
-        opts["audio-swresample-o"] = "resampler=soxr,precision=24"
-        opts["dither-depth"] = "auto"
         opts["gapless-audio"] = "yes"
         opts["replaygain"] = "track"
         opts["replaygain-clip"] = "no"
