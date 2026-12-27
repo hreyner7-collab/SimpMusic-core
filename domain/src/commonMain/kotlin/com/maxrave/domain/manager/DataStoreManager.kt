@@ -95,6 +95,11 @@ interface DataStoreManager {
 
     suspend fun setDynamicLoudnessEnabled(enabled: Boolean)
 
+    /** 0 = Off, 1 = Heavy (+10 dB sub + harmonic enhancer), 2 = Nuclear (+15 dB sub-overdrive). */
+    val maxBassLevel: Flow<Int>
+
+    suspend fun setMaxBassLevel(level: Int)
+
     val skipSilent: Flow<String>
 
     suspend fun setSkipSilent(skip: Boolean)

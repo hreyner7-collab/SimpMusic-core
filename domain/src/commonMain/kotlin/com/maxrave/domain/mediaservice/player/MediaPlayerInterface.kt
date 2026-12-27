@@ -206,6 +206,9 @@ interface MediaPlayerInterface {
     /** Toggle volume-aware Fletcher-Munson dynamic loudness compensation (OFF by default). */
     fun setDynamicLoudnessEnabled(enabled: Boolean) = Unit
 
+    /** 0 = Off, 1 = Heavy, 2 = Nuclear bass overdrive. */
+    fun setMaxBassLevel(level: Int) = Unit
+
     /**
      * Apply the delay/echo and reverb effects, or remove them.
      *

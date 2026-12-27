@@ -298,6 +298,19 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val maxBassLevel: Flow<Int> =
+        settingsDataStore.data.map { preferences ->
+            (preferences[MAX_BASS_LEVEL] ?: 0).coerceIn(0, 2)
+        }
+
+    override suspend fun setMaxBassLevel(level: Int) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[MAX_BASS_LEVEL] = level.coerceIn(0, 2)
+            }
+        }
+    }
+
     override val skipSilent: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[SKIP_SILENT] ?: FALSE
@@ -564,7 +577,7 @@ internal class DataStoreManagerImpl(
 
     override val maxSongCacheSize =
         settingsDataStore.data.map { preferences ->
-            preferences[MAX_SONG_CACHE_SIZE] ?: -1
+            preferences[MAX_SONG_CACHE_SIZE] ?: 400
         }
 
     override suspend fun setMaxSongCacheSize(size: Int) {
@@ -2094,6 +2107,7 @@ internal class DataStoreManagerImpl(
         val STEREO_WIDEN_AMOUNT = stringPreferencesKey("stereo_widen_amount")
         val STUDIO_MASTERING_ENABLED = stringPreferencesKey("studio_mastering_enabled")
         val DYNAMIC_LOUDNESS_ENABLED = stringPreferencesKey("dynamic_loudness_enabled")
+        val MAX_BASS_LEVEL = intPreferencesKey("max_bass_level")
         val SPOTIFY_OAUTH_CLIENT_ID = stringPreferencesKey("spotify_oauth_client_id")
         val SPOTIFY_OAUTH_REFRESH_TOKEN = stringPreferencesKey("spotify_oauth_refresh_token")
         val SPOTIFY_OAUTH_ACCESS_TOKEN = stringPreferencesKey("spotify_oauth_access_token")

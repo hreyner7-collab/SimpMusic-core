@@ -523,6 +523,11 @@ internal class MediaServiceHandlerImpl(
                 player.setDynamicLoudnessEnabled(v == TRUE)
             }
         }
+        coroutineScope.launch {
+            dataStoreManager.maxBassLevel.distinctUntilChanged().collectLatest { level ->
+                player.setMaxBassLevel(level)
+            }
+        }
         _nowPlaying.value = player.currentMediaItem
         if (runBlocking { dataStoreManager.saveStateOfPlayback.first() } == TRUE) {
             Logger.d(TAG, "SaveStateOfPlayback TRUE")

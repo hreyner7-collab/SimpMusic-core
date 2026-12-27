@@ -231,6 +231,8 @@ interface MpvPlayerHandle {
 
     fun setDynamicLoudnessEnabled(enabled: Boolean) = Unit
 
+    fun setMaxBassLevel(level: Int) = Unit
+
     fun setLooping(loop: Boolean)
 
     fun release()
@@ -821,7 +823,7 @@ class MpvPlayer private constructor(
                 // own — it only marks "output has (re)started"; the pause flag decides the rest.
                 playbackRestarted = true
                 val needsStudioOrLoudness =
-                    studioMasteringEnabled || (dynamicLoudnessEnabled && masterPercent < 70)
+                    studioMasteringEnabled || (dynamicLoudnessEnabled && masterPercent < 70) || maxBassLevel > 0
                 if (!mirrorMode && needsStudioOrLoudness && !studioMasteringInstalled && !studioMasteringRejected) {
                     applyAudioFilters()
                 }
@@ -1393,6 +1395,9 @@ class MpvPlayer private constructor(
     @Volatile
     private var dynamicLoudnessEnabled: Boolean = false
 
+    @Volatile
+    private var maxBassLevel: Int = 0
+
     override fun setStudioMasteringEnabled(enabled: Boolean) {
         synchronized(afLock) {
             if (studioMasteringEnabled == enabled) return
@@ -1406,6 +1411,34 @@ class MpvPlayer private constructor(
             if (dynamicLoudnessEnabled == enabled) return
             dynamicLoudnessEnabled = enabled
             if (!mirrorMode && playbackRestarted) applyAudioFilters()
+        }
+    }
+
+    override fun setMaxBassLevel(level: Int) {
+        val clamped = level.coerceIn(0, 2)
+        synchronized(afLock) {
+            if (maxBassLevel == clamped) return
+            maxBassLevel = clamped
+            if (!mirrorMode && playbackRestarted) applyAudioFilters()
+        }
+    }
+
+    private fun maxBassEntry(): String? {
+        if (mirrorMode || maxBassLevel <= 0 || !playbackRestarted) return null
+        return if (maxBassLevel >= 2) {
+            // NUCLEAR MAX BASS: +15 dB sub-bass shelf + +6.5 dB punch + mud cut + 0.94 overdrive ceiling
+            "@maxbass:lavfi=[highpass=f=22:poles=2," +
+                "lowshelf=f=72:g=15.0:width_type=q:w=0.65," +
+                "equalizer=f=110:g=6.5:width_type=q:w=0.95," +
+                "equalizer=f=290:g=-2.8:width_type=q:w=1.1," +
+                "alimiter=limit=0.94:attack=1.5:release=35:level=disabled]"
+        } else {
+            // HEAVY MAX BASS: +10 dB sub-bass shelf + +4.5 dB punch + mud cut + 0.92 soft-knee ceiling
+            "@maxbass:lavfi=[highpass=f=24:poles=2," +
+                "lowshelf=f=68:g=10.0:width_type=q:w=0.68," +
+                "equalizer=f=105:g=4.5:width_type=q:w=1.0," +
+                "equalizer=f=280:g=-2.0:width_type=q:w=1.1," +
+                "alimiter=limit=0.92:attack=2:release=40:level=disabled]"
         }
     }
 
@@ -1437,7 +1470,7 @@ class MpvPlayer private constructor(
         synchronized(afLock) {
             if (isReleased) return false
             val base = listOfNotNull(eqEntry, karaokeEntry) + fxEntries
-            val studio = listOfNotNull(studioMasteringEntry(), dynamicLoudnessEntry())
+            val studio = listOfNotNull(studioMasteringEntry(), dynamicLoudnessEntry(), maxBassEntry())
             val others = base + studio + crossfadeEntries
             val eightD = eightDEntries()
             val desiredChain = (others + eightD).joinToString(",")

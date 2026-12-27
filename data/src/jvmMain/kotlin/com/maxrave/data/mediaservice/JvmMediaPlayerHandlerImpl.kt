@@ -629,6 +629,11 @@ class JvmMediaPlayerHandlerImpl(
                 player.setDynamicLoudnessEnabled(v == TRUE)
             }
         }
+        coroutineScope.launch {
+            dataStoreManager.maxBassLevel.distinctUntilChanged().collectLatest { level ->
+                player.setMaxBassLevel(level)
+            }
+        }
         _nowPlaying.value = player.currentMediaItem
         saveStateOfPlaybackEnabled = runBlocking { dataStoreManager.saveStateOfPlayback.first() } == TRUE
         backgroundScope.launch {

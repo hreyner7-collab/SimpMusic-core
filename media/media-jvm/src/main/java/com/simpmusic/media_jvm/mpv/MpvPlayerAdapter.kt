@@ -1542,6 +1542,7 @@ class MpvPlayerAdapter internal constructor(
             }
             setStudioMasteringEnabled(internalStudioMasteringEnabled)
             setDynamicLoudnessEnabled(internalDynamicLoudnessEnabled)
+            setMaxBassLevel(internalMaxBassLevel)
             // Same reasoning for the effects tier, and the same handle to miss: an empty chain means a
             // track started mid-session would play dry while the switches still read "on".
             val effects = internalAudioEffects
@@ -1603,6 +1604,9 @@ class MpvPlayerAdapter internal constructor(
     @Volatile
     private var internalDynamicLoudnessEnabled: Boolean = false
 
+    @Volatile
+    private var internalMaxBassLevel: Int = 0
+
     override fun setStudioMasteringEnabled(enabled: Boolean) {
         internalStudioMasteringEnabled = enabled
         coroutineScope.launch {
@@ -1614,6 +1618,14 @@ class MpvPlayerAdapter internal constructor(
         internalDynamicLoudnessEnabled = enabled
         coroutineScope.launch {
             forEachLiveHandle { it.setDynamicLoudnessEnabled(enabled) }
+        }
+    }
+
+    override fun setMaxBassLevel(level: Int) {
+        val clamped = level.coerceIn(0, 2)
+        internalMaxBassLevel = clamped
+        coroutineScope.launch {
+            forEachLiveHandle { it.setMaxBassLevel(clamped) }
         }
     }
 

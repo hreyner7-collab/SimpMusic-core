@@ -34,7 +34,7 @@ object OfflineCacheAndSyncSettings {
     const val KEY_WIFI_AUTO_SYNC_ENABLED = "wifi_playlist_auto_sync_enabled_v1"
     const val KEY_WIFI_AUTO_SYNC_PLAYLISTS = "wifi_playlist_auto_sync_list_v1"
 
-    const val DEFAULT_ROLLING_CACHE_MB = 1024
+    const val DEFAULT_ROLLING_CACHE_MB = 400
     val ROLLING_CACHE_PRESETS_MB = listOf(256, 512, 1024, 2048, 4096)
 
     private val json =
@@ -61,7 +61,7 @@ object OfflineCacheAndSyncSettings {
 
     fun DataStoreManager.rollingOfflineCacheLimitMbFlow(): Flow<Int> =
         getString(KEY_ROLLING_CACHE_LIMIT_MB).map {
-            it?.toIntOrNull()?.coerceIn(64, 10_240) ?: DEFAULT_ROLLING_CACHE_MB
+            it?.toIntOrNull()?.coerceIn(64, 2_048) ?: DEFAULT_ROLLING_CACHE_MB
         }
 
     suspend fun DataStoreManager.setRollingOfflineCacheLimitMb(limitMb: Int) {

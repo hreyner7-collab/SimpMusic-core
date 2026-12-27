@@ -804,6 +804,10 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 dynamicLoudnessEnabled = { internalDynamicLoudnessEnabled },
                 volumeFraction = { currentMediaVolumeFraction() },
             )
+        val maxBass =
+            com.maxrave.media3.audio.MaxBassAudioProcessor(
+                levelProvider = { internalMaxBassLevel },
+            )
         val eightD = EightDAudioProcessor(eightDOrbit)
         var ownerPlayer: ExoPlayer? = null
         val visualizer =
@@ -835,7 +839,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                 // before spatial effects spread them. Then the crossfade filter
                                 // sweeps the tails, and sleep fade is the master attenuation; only
                                 // the 8D pan and pass-through visualizer tap come after Sonic.
-                                arrayOf(equalizer, karaoke, echo, reverb, widen, studioMastering, crossfadeFilter, sleepFade),
+                                arrayOf(equalizer, karaoke, echo, reverb, widen, studioMastering, maxBass, crossfadeFilter, sleepFade),
                                 SilenceSkippingAudioProcessor(
                                     2_000_000,
                                     (20_000 / 2_000_000).toFloat(),
@@ -1867,6 +1871,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     private var internalDynamicLoudnessEnabled: Boolean = false
 
     @Volatile
+    private var internalMaxBassLevel: Int = 0
+
+    @Volatile
     private var cachedVolFraction: Float = 1f
 
     @Volatile
@@ -1891,6 +1898,10 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
     override fun setDynamicLoudnessEnabled(enabled: Boolean) {
         internalDynamicLoudnessEnabled = enabled
+    }
+
+    override fun setMaxBassLevel(level: Int) {
+        internalMaxBassLevel = level.coerceIn(0, 2)
     }
 
     override fun setEqualizer(
