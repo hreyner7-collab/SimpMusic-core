@@ -518,9 +518,16 @@ class Ytmusic {
         if (!anonymousVisitorData.isNullOrBlank()) {
             header("X-Goog-Visitor-Id", anonymousVisitorData)
         }
+        val baseContext = client.toContext(locale, anonymousVisitorData)
+        val requestContext =
+            if (client == TVHTML5_SIMPLY || client == WEB_EMBEDDED) {
+                baseContext.copy(thirdParty = Context.ThirdParty(embedUrl = "https://www.youtube.com/"))
+            } else {
+                baseContext
+            }
         setBody(
             PlayerBody(
-                context = client.toContext(locale, anonymousVisitorData),
+                context = requestContext,
                 videoId = videoId,
                 playlistId = null,
                 cpn = null,

@@ -1454,11 +1454,16 @@ class YouTube {
     }
 
     /**
-     * Warms anonymous `visitorData`, Faraday JS cipher runtime, and HTTP/2 + TLS keep-alive
-     * sockets in parallel on app launch so Song #1 never blocks on cold initialization.
+     * Warms native Rust visitorData + HTTP pool, anonymous `visitorData`, Faraday JS cipher runtime,
+     * and HTTP/2 + TLS keep-alive sockets in parallel on app launch so Song #1 never blocks on cold initialization.
      */
     suspend fun warmUpFastStart() {
         coroutineScope {
+            launch(Dispatchers.IO) {
+                if (RustYouTubeRacer.isAvailable) {
+                    runCatching { RustYouTubeRacer.warmUpVisitor() }
+                }
+            }
             launch(Dispatchers.Default) {
                 runCatching { getCachedAnonymousVisitorData() }
             }
@@ -1468,24 +1473,41 @@ class YouTube {
         }
     }
 
+    private val perVideoPlayabilityStatuses =
+        setOf(
+            "UNPLAYABLE",
+            "LOGIN_REQUIRED",
+            "AGE_RESTRICTED",
+            "CONTENT_CHECK_REQUIRED",
+            "ERROR",
+            "LIVE_STREAM_OFFLINE",
+        )
+
+    internal fun isPerVideoPlayabilityError(status: String?): Boolean =
+        status != null && status.uppercase() in perVideoPlayabilityStatuses
+
     @OptIn(ExperimentalTime::class)
     private suspend fun isInnerTubeClientCoolingDown(label: String): Boolean =
         innerTubeClientLock.withLock {
             val nowMs = Clock.System.now().toEpochMilliseconds()
             val until = innerTubeClientCooldownUntilMs[label] ?: 0L
             if (until <= nowMs) return@withLock false
-            // Never starve all clients simultaneously: keep ANDROID_VR open if ≥3 clients cooled down.
+            // Never starve all clients simultaneously: keep at least 2 of the 5 fallback clients open.
             val activeCooldowns = innerTubeClientCooldownUntilMs.values.count { it > nowMs }
             activeCooldowns < 3
         }
 
     @OptIn(ExperimentalTime::class)
-    private suspend fun recordInnerTubeClientOutcome(label: String, succeeded: Boolean) =
+    internal suspend fun recordInnerTubeClientOutcome(
+        label: String,
+        succeeded: Boolean,
+        playabilityStatus: String? = null,
+    ) =
         innerTubeClientLock.withLock {
             if (succeeded) {
                 innerTubeClientFailures.remove(label)
                 innerTubeClientCooldownUntilMs.remove(label)
-            } else {
+            } else if (!isPerVideoPlayabilityError(playabilityStatus)) {
                 val count = (innerTubeClientFailures[label] ?: 0) + 1
                 innerTubeClientFailures[label] = count
                 if (count >= 3) {
@@ -1494,6 +1516,9 @@ class YouTube {
                 }
             }
         }
+
+    internal suspend fun isInnerTubeClientCoolingDownForTest(label: String): Boolean =
+        isInnerTubeClientCoolingDown(label)
 
     @OptIn(ExperimentalTime::class)
     private suspend fun getCachedAnonymousVisitorData(forceRefresh: Boolean = false): String? {
@@ -1556,12 +1581,28 @@ class YouTube {
     )
 
     private fun selectPreferredProbeUrl(pairs: List<Pair<Int, String>>): String? =
-        pairs.firstOrNull { it.first == ITAG.AUDIO_OPUS_HIGH }?.second
-            ?: pairs.firstOrNull { it.first == ITAG.AUDIO_AAC_HIGH }?.second
-            ?: pairs.firstOrNull { it.first == ITAG.AUDIO_OPUS_MEDIUM }?.second
-            ?: pairs.firstOrNull { it.first == ITAG.AUDIO_AAC_MEDIUM }?.second
-            ?: pairs.firstOrNull { it.first in ITAG.AUDIO }?.second
-            ?: pairs.firstOrNull { it.first in ITAG.VIDEO }?.second
+        orderedAudioProbeCandidates(pairs).firstOrNull()?.second
+
+    internal fun orderedAudioProbeCandidates(pairs: List<Pair<Int, String>>): List<Pair<Int, String>> {
+        if (pairs.isEmpty()) return emptyList()
+        val seenUrls = LinkedHashSet<String>()
+        val ordered = mutableListOf<Pair<Int, String>>()
+        fun addMatching(predicate: (Pair<Int, String>) -> Boolean) {
+            for (pair in pairs) {
+                if (predicate(pair) && seenUrls.add(pair.second)) {
+                    ordered.add(pair)
+                }
+            }
+        }
+        addMatching { it.first == ITAG.AUDIO_OPUS_HIGH }
+        addMatching { it.first == ITAG.AUDIO_AAC_HIGH }
+        addMatching { it.first == ITAG.AUDIO_OPUS_MEDIUM }
+        addMatching { it.first == ITAG.AUDIO_AAC_MEDIUM }
+        addMatching { it.first in ITAG.AUDIO }
+        addMatching { it.first == ITAG.MUXED_360P }
+        addMatching { it.first in ITAG.VIDEO }
+        return ordered
+    }
 
     private suspend fun innerTubeClientStreams(
         client: YouTubeClient,
@@ -1580,10 +1621,10 @@ class YouTube {
             val status = statusObj?.get("status")?.jsonPrimitive?.contentOrNull
             if (status != "OK") {
                 val reason = statusObj?.get("reason")?.jsonPrimitive?.contentOrNull
-                if (status == "LOGIN_REQUIRED" && reason?.contains("bot", ignoreCase = true) == true) {
-                    invalidateAnonymousVisitorData(anonVisitorData)
-                }
-                recordInnerTubeClientOutcome(label, succeeded = false)
+                // Per-video playability errors (UNPLAYABLE, LOGIN_REQUIRED, AGE_RESTRICTED,
+                // CONTENT_CHECK_REQUIRED) must NEVER poison global client cooldown for other tracks,
+                // nor wipe cachedAnonVisitorData while sibling clients (VISIONOS/IOS) can still win.
+                recordInnerTubeClientOutcome(label, succeeded = false, playabilityStatus = status)
                 failureReasons?.add("$label=$status${reason?.let { "($it)" }.orEmpty()}")
                 Logger.d(TAG, "$label for $videoId answered $status")
                 return null
@@ -1605,19 +1646,33 @@ class YouTube {
             }
             val hls = streamingDataObj["hlsManifestUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             if (hls != null) pairs.add(96 to hls)
-            val audioCandidate =
-                selectPreferredProbeUrl(pairs)
-                    ?: run {
-                        recordInnerTubeClientOutcome(label, succeeded = false)
-                        failureReasons?.add("$label=NO_DIRECT_URLS")
-                        return null
-                    }
-            if (!ytMusic.test403Error(audioCandidate, client.userAgent)) {
+            val probeCandidates = orderedAudioProbeCandidates(pairs).take(4)
+            if (probeCandidates.isEmpty()) {
                 recordInnerTubeClientOutcome(label, succeeded = false)
-                failureReasons?.add("$label=PROBE_FAIL")
-                Logger.d(TAG, "$label stream probe returned non-2xx for $videoId")
+                failureReasons?.add("$label=NO_DIRECT_URLS")
                 return null
             }
+            val failedProbeUrls = HashSet<String>()
+            var verifiedCandidate: Pair<Int, String>? = null
+            for (candidate in probeCandidates) {
+                if (ytMusic.test403Error(candidate.second, client.userAgent)) {
+                    verifiedCandidate = candidate
+                    break
+                }
+                failedProbeUrls.add(candidate.second)
+            }
+            if (verifiedCandidate == null) {
+                recordInnerTubeClientOutcome(label, succeeded = false)
+                failureReasons?.add("$label=PROBE_FAIL(${probeCandidates.joinToString(",") { it.first.toString() }})")
+                Logger.d(TAG, "$label stream probes returned non-2xx for $videoId")
+                return null
+            }
+            val validPairs =
+                if (failedProbeUrls.isEmpty()) {
+                    pairs.toList()
+                } else {
+                    pairs.filterNot { it.second in failedProbeUrls }
+                }
             recordInnerTubeClientOutcome(label, succeeded = true)
             val vdObj = response["videoDetails"]?.jsonObject
             val details =
@@ -1637,7 +1692,7 @@ class YouTube {
                         description = vd["shortDescription"]?.jsonPrimitive?.contentOrNull,
                     )
                 }
-            RacedStreamResult(sourceLabel = "FastRace · $label", streams = pairs.toList(), videoDetails = details)
+            RacedStreamResult(sourceLabel = "FastRace · $label", streams = validPairs, videoDetails = details)
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (e: Throwable) {
@@ -1759,6 +1814,79 @@ class YouTube {
         val recordFailure: (String) -> Unit = { msg ->
             failureFlow.value = failureFlow.value + msg
         }
+
+        // Fast path: native Rust 6-client parallel InnerTube racer + byte-0 128 KiB head prewarm.
+        // Runs first on both Android (libsimpmusic_audio.so) and Desktop JVM (simpmusic_audio.dll).
+        if (RustYouTubeRacer.isAvailable) {
+            val rustResult =
+                kotlinx.coroutines.withTimeoutOrNull(6_500L) {
+                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        RustYouTubeRacer.racePlayer(
+                            videoId = videoId,
+                            gl = locale.gl,
+                            hl = locale.hl,
+                            timeoutMs = 5_500L,
+                        )
+                    }
+                }
+            if (rustResult != null && rustResult.ok) {
+                val pairs = mutableListOf<Pair<Int, String>>()
+                if (rustResult.bestAudioItag > 0 && rustResult.bestAudioUrl.isNotBlank()) {
+                    pairs.add(rustResult.bestAudioItag to rustResult.bestAudioUrl)
+                }
+                for (stream in rustResult.streams) {
+                    if (stream.itag > 0 && stream.url.isNotBlank() && stream.url != rustResult.bestAudioUrl) {
+                        pairs.add(stream.itag to stream.url)
+                    }
+                }
+                val hls = rustResult.hlsManifestUrl?.takeIf { it.isNotBlank() }
+                if (hls != null && pairs.none { it.second == hls }) {
+                    pairs.add(96 to hls)
+                }
+                if (pairs.isNotEmpty()) {
+                    val bestUrl = rustResult.bestAudioUrl
+                    if (bestUrl.isNotBlank() && !rustResult.isLive) {
+                        val nativeHead = RustYouTubeRacer.getHeadChunk(bestUrl)
+                        if (nativeHead != null) {
+                            com.maxrave.domain.data.player.HeadChunkCache.put(
+                                url = bestUrl,
+                                bytes = nativeHead.first,
+                                totalLength = nativeHead.second,
+                            )
+                        } else if (com.maxrave.domain.data.player.HeadChunkCache.get(bestUrl) == null) {
+                            // Safety net when running against an older native binary without nativeGetHead.
+                            ytMusic.probeAndCaptureHeadChunk(bestUrl, rustResult.userAgent.ifBlank { null })
+                        }
+                    }
+                    val details =
+                        PlayerResponse.VideoDetails(
+                            videoId = rustResult.videoId.ifBlank { videoId },
+                            title = rustResult.title,
+                            author = rustResult.author,
+                            channelId = "",
+                            authorAvatar = null,
+                            authorSubCount = null,
+                            lengthSeconds = rustResult.lengthSeconds?.takeIf { it.isNotBlank() } ?: "0",
+                            isLive = rustResult.isLive,
+                            musicVideoType = null,
+                            viewCount = null,
+                            thumbnail = com.maxrave.kotlinytmusicscraper.models.Thumbnails(emptyList()),
+                            description = null,
+                        )
+                    val label = "RustRace · ${rustResult.winnerClient.ifBlank { "NATIVE" }}"
+                    com.maxrave.kotlinytmusicscraper.extractor.ExtractSource.record(videoId, label)
+                    Logger.i(
+                        TAG,
+                        "Stream race winner for $videoId: $label (${pairs.size} streams, ${rustResult.elapsedMs}ms, head=${rustResult.headCachedBytes}B)",
+                    )
+                    return RacedStreamResult(sourceLabel = label, streams = pairs, videoDetails = details)
+                }
+            }
+            val rustDiag = rustResult?.diagnostics?.takeIf { it.isNotEmpty() }?.joinToString(",") ?: "UNAVAILABLE_OR_TIMEOUT"
+            recordFailure("RustRace=$rustDiag")
+            Logger.d(TAG, "Rust racer did not win for $videoId ($rustDiag); falling back to Kotlin racers")
+        }
+
         // Instant 0ms RAM read when warmUpFastStart() already populated cachedAnonVisitorData;
         // fetches once (~250ms) when completely cold so ANDROID_VR/VISIONOS/IOS never hit LOGIN_REQUIRED.
         val anonVisitor =
@@ -1789,8 +1917,18 @@ class YouTube {
                                 .also { if (it == null) reasons.forEach(recordFailure) }
                         },
                         {
+                            val reasons = mutableListOf<String>()
+                            innerTubeClientStreams(YouTubeClient.ANDROID_MUSIC, "ANDROID_MUSIC", videoId, anonVisitor, reasons)
+                                .also { if (it == null) reasons.forEach(recordFailure) }
+                        },
+                        {
+                            val reasons = mutableListOf<String>()
+                            innerTubeClientStreams(YouTubeClient.TVHTML5_SIMPLY, "TVHTML5_SIMPLY", videoId, anonVisitor, reasons)
+                                .also { if (it == null) reasons.forEach(recordFailure) }
+                        },
+                        {
                             // Stagger heavy 4-request PipePipe/BravePipe extractor by 450ms so 99% of songs
-                            // resolve via ANDROID_VR/VISIONOS/IOS with zero JS/HTML CPU spike.
+                            // resolve via native Rust or InnerTube clients with zero JS/HTML CPU spike.
                             delay(450L)
                             val pipeStreams =
                                 runBlockingIoInterruptible {
@@ -1817,7 +1955,11 @@ class YouTube {
             com.maxrave.kotlinytmusicscraper.extractor.ExtractSource.record(videoId, winner.sourceLabel)
             Logger.i(TAG, "Stream race winner for $videoId: ${winner.sourceLabel} (${winner.streams.size} streams)")
         } else {
-            Logger.w(TAG, "All stream racers failed for $videoId: ${failureFlow.value.joinToString("; ")}")
+            val failures = failureFlow.value
+            if (failures.any { it.contains("LOGIN_REQUIRED", ignoreCase = true) && it.contains("bot", ignoreCase = true) }) {
+                invalidateAnonymousVisitorData(anonVisitor)
+            }
+            Logger.w(TAG, "All stream racers failed for $videoId: ${failures.joinToString("; ")}")
         }
         return winner
     }

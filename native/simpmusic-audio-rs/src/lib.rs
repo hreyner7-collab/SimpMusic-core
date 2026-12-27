@@ -1,3 +1,5 @@
+pub mod youtube_race;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -88,6 +90,7 @@ impl HeadCache {
         }
     }
 
+    #[allow(dead_code)]
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
@@ -163,6 +166,10 @@ fn generate_token() -> String {
 }
 
 impl EngineState {
+    pub fn new_for_sim() -> Self {
+        Self::new()
+    }
+
     fn new() -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
@@ -792,6 +799,100 @@ pub extern "system" fn Java_com_simpmusic_nativeaudio_RustAudioBridge_nativeStat
     env.new_string(json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_simpmusic_nativeaudio_RustAudioBridge_nativeRaceYouTubePlayer(
+    mut env: JNIEnv,
+    _class: JClass,
+    video_id: JString,
+    gl: JString,
+    hl: JString,
+    timeout_ms: jlong,
+) -> jstring {
+    let vid = get_jstring(&mut env, video_id);
+    let gl_s = get_jstring(&mut env, gl);
+    let hl_s = get_jstring(&mut env, hl);
+    let gl_eff = if gl_s.is_empty() { "GB" } else { &gl_s };
+    let hl_eff = if hl_s.is_empty() { "en" } else { &hl_s };
+    let outcome = youtube_race::race_youtube_players(
+        &ENGINE,
+        &vid,
+        gl_eff,
+        hl_eff,
+        if timeout_ms > 0 { timeout_ms as u64 } else { 6000 },
+    );
+    let json = serde_json::to_string(&outcome).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maxrave_kotlinytmusicscraper_RustYouTubeRacer_nativeRacePlayer(
+    mut env: JNIEnv,
+    _class: JClass,
+    video_id: JString,
+    gl: JString,
+    hl: JString,
+    timeout_ms: jlong,
+) -> jstring {
+    let vid = get_jstring(&mut env, video_id);
+    let gl_s = get_jstring(&mut env, gl);
+    let hl_s = get_jstring(&mut env, hl);
+    let gl_eff = if gl_s.is_empty() { "GB" } else { &gl_s };
+    let hl_eff = if hl_s.is_empty() { "en" } else { &hl_s };
+    let outcome = youtube_race::race_youtube_players(
+        &ENGINE,
+        &vid,
+        gl_eff,
+        hl_eff,
+        if timeout_ms > 0 { timeout_ms as u64 } else { 6000 },
+    );
+    let json = serde_json::to_string(&outcome).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maxrave_kotlinytmusicscraper_RustYouTubeRacer_nativeWarmUpVisitor(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    if youtube_race::get_or_fetch_visitor_data().is_some() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maxrave_kotlinytmusicscraper_RustYouTubeRacer_nativeGetHead(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jbyteArray {
+    let url_s = get_jstring(&mut env, url);
+    let Some(entry) = ENGINE.get_head(&url_s) else {
+        return std::ptr::null_mut();
+    };
+    env.byte_array_from_slice(&entry.bytes)
+        .map(|arr| arr.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maxrave_kotlinytmusicscraper_RustYouTubeRacer_nativeGetHeadTotalLength(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jlong {
+    let url_s = get_jstring(&mut env, url);
+    match ENGINE.get_head(&url_s).and_then(|e| e.total_len) {
+        Some(len) => len as jlong,
+        None => -1,
+    }
 }
 
 // ======================= C ABI DIAGNOSTIC EXPORTS =======================
