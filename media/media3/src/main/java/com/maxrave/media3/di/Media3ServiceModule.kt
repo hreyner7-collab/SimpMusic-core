@@ -420,9 +420,9 @@ private fun provideResolvingDataSourceFactory(
                                 throw java.io.IOException("Stream container changed mid-song for $mediaId")
                             }
                         }
-                        if (dataSpec.position == 0L) {
-                            // Only evict stale partial spans when the cache actually holds spans
-                            // for this mediaId; avoids blocking cold starts on empty-cache disk locks.
+                        if (dataSpec.position == 0L || cachedFormat == null) {
+                            // Evict stale partial spans on fresh starts or post-invalidation retries
+                            // so a mid-song recovery never splices a new stream onto a poisoned 128 KiB span.
                             runCatching {
                                 if (playerCache.getCachedSpans(mediaId).isNotEmpty()) {
                                     playerCache.removeResource(mediaId)
@@ -599,6 +599,7 @@ private fun provideCacheDataSource(
             CacheDataSource
                 .Factory()
                 .setCache(playerCache)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
                 .setUpstreamDataSourceFactory(
                     com.maxrave.media3.datasource.HeadChunkDataSource.Factory(
                         provideHttpDataSourceFactory(context, proxy),
@@ -607,15 +608,15 @@ private fun provideCacheDataSource(
         ).setCacheWriteDataSinkFactory(null)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
-private val RANGE_QUERY_REGEX = Regex("([?&])range=0-\\d+(&?)")
+private val RANGE_QUERY_REGEX = Regex("([?&])range=[^&]*(&?)")
 
 /**
- * Removes `&range=0-...` from progressive `googlevideo.com` URLs before Media3 attaches its own
+ * Removes `&range=...` from progressive `googlevideo.com` URLs before Media3 attaches its own
  * `DataSpec.subrange(...)` (`Range: bytes=...` HTTP header), so chunk boundaries and seeks never
  * carry a conflicting URL `range=` parameter alongside the HTTP `Range` header.
  */
 private fun stripConflictingRangeQuery(url: String): String {
-    if (!url.contains("range=0-") || url.contains(".m3u8") || url.contains(".mpd")) return url
+    if (!url.contains("range=") || url.contains(".m3u8") || url.contains(".mpd")) return url
     return RANGE_QUERY_REGEX
         .replace(url) { match ->
             val leading = match.groupValues[1]

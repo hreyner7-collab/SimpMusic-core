@@ -29,6 +29,11 @@ pub struct YtClientProfile {
     pub is_tv_embed: bool,
     pub send_visitor_data: bool,
     pub origin: Option<&'static str>,
+    /// True for clients (like IOS) whose progressive googlevideo.com URLs pass byte-0
+    /// but hit YouTube's PO-token HTTP 403 cutoff mid-stream (~128-900 KiB). Such clients
+    /// must NOT race against healthy clients like VISIONOS and steal wins from them;
+    /// they are only used as a last-resort fallback if all primary clients fail.
+    pub fallback_only: bool,
 }
 
 /// 4 simultaneous YouTube InnerTube player clients raced in parallel.
@@ -50,6 +55,7 @@ pub const RACED_CLIENTS: &[YtClientProfile] = &[
         is_tv_embed: false,
         send_visitor_data: true,
         origin: None,
+        fallback_only: false,
     },
     YtClientProfile {
         label: "IOS",
@@ -66,6 +72,7 @@ pub const RACED_CLIENTS: &[YtClientProfile] = &[
         is_tv_embed: false,
         send_visitor_data: true,
         origin: None,
+        fallback_only: true,
     },
     YtClientProfile {
         label: "ANDROID_VR",
@@ -82,6 +89,7 @@ pub const RACED_CLIENTS: &[YtClientProfile] = &[
         is_tv_embed: false,
         send_visitor_data: true,
         origin: None,
+        fallback_only: false,
     },
     YtClientProfile {
         label: "WEB_EMBEDDED",
@@ -98,6 +106,7 @@ pub const RACED_CLIENTS: &[YtClientProfile] = &[
         is_tv_embed: false,
         send_visitor_data: true,
         origin: Some("https://www.youtube.com"),
+        fallback_only: false,
     },
 ];
 
@@ -318,7 +327,13 @@ fn verify_and_prewarm_head(
         return Err(format!("SHORT_BODY({})", buf.len()));
     }
     let n = buf.len();
-    engine.put_head(url.to_string(), buf, total_len, content_type);
+    engine.put_head_with_ua(
+        url.to_string(),
+        buf,
+        total_len,
+        content_type,
+        Some(user_agent.to_string()),
+    );
     Ok(n)
 }
 
@@ -576,28 +591,30 @@ fn try_single_client(
     ))
 }
 
-/// Races all 6 YouTube InnerTube player clients simultaneously in native Rust OS threads.
-/// The FIRST client whose audio stream passes real byte-0 HTTP 200/206 verification (and caches
-/// its 128 KiB head chunk into native Rust RAM) immediately wins and returns!
-pub fn race_youtube_players(
+fn race_client_slice(
     engine: &Arc<EngineState>,
+    clients: &[YtClientProfile],
     video_id: &str,
+    visitor: Option<&str>,
     gl: &str,
     hl: &str,
-    timeout_ms: u64,
-) -> RacedRaceOutcome {
-    let t0 = Instant::now();
-    let visitor = get_or_fetch_visitor_data();
+    t0: Instant,
+    deadline: Instant,
+    diagnostics: &mut Vec<String>,
+) -> Option<RacedRaceOutcome> {
+    if clients.is_empty() {
+        return None;
+    }
     let won = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Result<RacedRaceOutcome, String>>();
 
-    let total_racers = RACED_CLIENTS.len();
-    for &client in RACED_CLIENTS {
+    let total_racers = clients.len();
+    for &client in clients {
         let tx_i = tx.clone();
         let eng = Arc::clone(engine);
         let won_i = Arc::clone(&won);
         let vid = video_id.to_string();
-        let vis = visitor.clone();
+        let vis = visitor.map(|s| s.to_string());
         let gl_s = gl.to_string();
         let hl_s = hl.to_string();
         let _ = thread::Builder::new()
@@ -618,22 +635,19 @@ pub fn race_youtube_players(
     }
     drop(tx);
 
-    let deadline = t0 + Duration::from_millis(timeout_ms.max(1500));
-    let mut diagnostics = Vec::with_capacity(total_racers);
     let mut finished = 0usize;
-
     while finished < total_racers {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            diagnostics.push(format!("RACE_TIMEOUT({}ms)", timeout_ms));
+            diagnostics.push(format!("RACE_TIMEOUT({}ms)", t0.elapsed().as_millis()));
             break;
         }
         match rx.recv_timeout(remaining) {
             Ok(Ok(mut winner)) => {
                 won.store(true, Ordering::Release);
                 winner.elapsed_ms = t0.elapsed().as_millis() as u64;
-                winner.diagnostics = diagnostics;
-                return winner;
+                winner.diagnostics = diagnostics.clone();
+                return Some(winner);
             }
             Ok(Err(diag)) => {
                 finished += 1;
@@ -643,6 +657,65 @@ pub fn race_youtube_players(
                 diagnostics.push("CHANNEL_CLOSED_OR_TIMEOUT".to_string());
                 break;
             }
+        }
+    }
+    None
+}
+
+/// Races primary YouTube InnerTube player clients simultaneously in native Rust OS threads.
+/// The FIRST primary client whose audio stream passes real byte-0 HTTP 200/206 verification
+/// (and caches its 128 KiB head chunk into native Rust RAM) immediately wins and returns!
+/// Clients marked `fallback_only` (e.g. IOS, which hits PO-token 403 cutoffs mid-stream) are
+/// only tried if all primary clients fail.
+pub fn race_youtube_players(
+    engine: &Arc<EngineState>,
+    video_id: &str,
+    gl: &str,
+    hl: &str,
+    timeout_ms: u64,
+) -> RacedRaceOutcome {
+    let t0 = Instant::now();
+    let visitor = get_or_fetch_visitor_data();
+    let deadline = t0 + Duration::from_millis(timeout_ms.max(1500));
+    let mut diagnostics = Vec::with_capacity(RACED_CLIENTS.len());
+
+    let primary: Vec<YtClientProfile> = RACED_CLIENTS
+        .iter()
+        .copied()
+        .filter(|c| !c.fallback_only)
+        .collect();
+    if let Some(winner) = race_client_slice(
+        engine,
+        &primary,
+        video_id,
+        visitor.as_deref(),
+        gl,
+        hl,
+        t0,
+        deadline,
+        &mut diagnostics,
+    ) {
+        return winner;
+    }
+
+    let fallback: Vec<YtClientProfile> = RACED_CLIENTS
+        .iter()
+        .copied()
+        .filter(|c| c.fallback_only)
+        .collect();
+    if !fallback.is_empty() && Instant::now() < deadline {
+        if let Some(winner) = race_client_slice(
+            engine,
+            &fallback,
+            video_id,
+            visitor.as_deref(),
+            gl,
+            hl,
+            t0,
+            deadline,
+            &mut diagnostics,
+        ) {
+            return winner;
         }
     }
 
@@ -739,6 +812,14 @@ mod tests {
         assert!(is_audio_or_muxed(251, "audio/webm; codecs=\"opus\""));
         assert!(is_audio_or_muxed(18, "video/mp4"));
         assert!(!is_audio_or_muxed(137, "video/mp4"));
+    }
+
+    #[test]
+    fn ios_client_is_fallback_only_so_it_never_steals_wins_from_visionos() {
+        let visionos = RACED_CLIENTS.iter().find(|c| c.label == "VISIONOS").unwrap();
+        let ios = RACED_CLIENTS.iter().find(|c| c.label == "IOS").unwrap();
+        assert!(!visionos.fallback_only);
+        assert!(ios.fallback_only);
     }
 
     #[test]

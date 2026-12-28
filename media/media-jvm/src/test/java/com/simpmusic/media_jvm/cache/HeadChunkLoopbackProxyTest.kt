@@ -100,4 +100,88 @@ class HeadChunkLoopbackProxyTest {
             upstream.stop(0)
         }
     }
+
+    @Test
+    fun tailHandoffAt128KiBRetriesTransient503AndCompletesFullPayload() {
+        val fullPayload = ByteArray(262_144) { idx -> ((idx * 19 + 5) and 0xFF).toByte() }
+        val upstreamRequests = AtomicInteger(0)
+
+        val upstream = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
+        upstream.createContext("/track.m4a") { ex ->
+            val attempt = upstreamRequests.incrementAndGet()
+            if (attempt == 1) {
+                // Simulate transient 503 on first tail request at byte 131,072
+                ex.sendResponseHeaders(503, 0)
+                ex.responseBody.close()
+                return@createContext
+            }
+            val parsed = HeadChunkLoopbackProxy.parseByteRange(ex.requestHeaders.getFirst("Range"))
+            val start = parsed?.first?.toInt() ?: 0
+            val end = (parsed?.second?.toInt() ?: (fullPayload.size - 1)).coerceAtMost(fullPayload.size - 1)
+            val slice = fullPayload.copyOfRange(start, end + 1)
+            ex.responseHeaders.add("Content-Range", "bytes $start-$end/${fullPayload.size}")
+            ex.responseHeaders.add("Accept-Ranges", "bytes")
+            ex.sendResponseHeaders(206, slice.size.toLong())
+            ex.responseBody.use { it.write(slice) }
+        }
+        upstream.start()
+
+        val proxy = HeadChunkLoopbackProxy(preferNativeRust = false)
+        try {
+            val upstreamUrl = "http://127.0.0.1:${upstream.address.port}/track.m4a?c=VISIONOS&itag=140"
+            HeadChunkCache.put(
+                upstreamUrl,
+                fullPayload.copyOfRange(0, HeadChunkCache.MAX_CHUNK_BYTES),
+                totalLength = fullPayload.size.toLong(),
+            )
+
+            val proxiedUrl = proxy.wrapUrl(upstreamUrl, "com.google.visionos.youtube/1.04")
+            val conn = URL(proxiedUrl).openConnection() as HttpURLConnection
+            assertEquals(200, conn.responseCode)
+            val received = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+
+            assertArrayEquals(fullPayload, received)
+            assertEquals(2, upstreamRequests.get())
+        } finally {
+            proxy.close()
+            upstream.stop(0)
+        }
+    }
+
+    @Test
+    fun bogus128KiBTotalLengthStillStreamsTailPast128KiB() {
+        val fullPayload = ByteArray(220_000) { idx -> ((idx * 13 + 1) and 0xFF).toByte() }
+        val upstream = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
+        upstream.createContext("/bogus.m4a") { ex ->
+            val parsed = HeadChunkLoopbackProxy.parseByteRange(ex.requestHeaders.getFirst("Range"))
+            val start = parsed?.first?.toInt() ?: 0
+            val end = (parsed?.second?.toInt() ?: (fullPayload.size - 1)).coerceAtMost(fullPayload.size - 1)
+            val slice = fullPayload.copyOfRange(start, end + 1)
+            ex.responseHeaders.add("Content-Range", "bytes $start-$end/${fullPayload.size}")
+            ex.sendResponseHeaders(206, slice.size.toLong())
+            ex.responseBody.use { it.write(slice) }
+        }
+        upstream.start()
+
+        val proxy = HeadChunkLoopbackProxy(preferNativeRust = false)
+        try {
+            val upstreamUrl = "http://127.0.0.1:${upstream.address.port}/bogus.m4a?c=IOS&itag=140"
+            // Simulate broken probe that stored 131_072 as totalLength
+            HeadChunkCache.put(
+                upstreamUrl,
+                fullPayload.copyOfRange(0, HeadChunkCache.MAX_CHUNK_BYTES),
+                totalLength = HeadChunkCache.MAX_CHUNK_BYTES.toLong(),
+            )
+            val proxiedUrl = proxy.wrapUrl(upstreamUrl, "com.google.ios.youtube/20.10.4")
+            val conn = URL(proxiedUrl).openConnection() as HttpURLConnection
+            assertEquals(200, conn.responseCode)
+            val received = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+            assertArrayEquals(fullPayload, received)
+        } finally {
+            proxy.close()
+            upstream.stop(0)
+        }
+    }
 }

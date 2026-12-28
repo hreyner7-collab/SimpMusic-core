@@ -373,6 +373,10 @@ class MpvPlayerAdapter internal constructor(
     private var retryVideoId: String? = null
     private val maxRetryCount = 3
 
+    /** Set on repeated retry/ERROR recovery for a track so playback bypasses the fast loopback proxy if needed. */
+    @Volatile
+    private var bypassFastProxyForVideoId: String? = null
+
     /** mpv's own reason for the last failed file; the ERROR state reports it instead of a guess. */
     @Volatile
     private var lastPlaybackErrorDetail: String? = null
@@ -479,13 +483,24 @@ class MpvPlayerAdapter internal constructor(
 
             InternalState.ERROR -> {
                 val idx = synchronized(playlistLock) { localCurrentMediaItemIndex }
-                val valid = synchronized(playlistLock) { idx in playlist.indices }
-                if (valid) {
-                    Logger.d(TAG, "Play: retrying from ERROR state at index $idx")
+                val videoId = synchronized(playlistLock) { playlist.getOrNull(idx)?.mediaId }
+                if (videoId != null) {
+                    Logger.d(TAG, "Play: retrying from ERROR state at index $idx (invalidating stale caches)")
                     internalPlayWhenReady = true
                     retryCount = 0
+                    bypassFastProxyForVideoId = videoId
                     val seq = loadSeq.incrementAndGet()
-                    loadAndPlayTrackInternal(idx, 0L, true, seq)
+                    coroutineScope.launch {
+                        withContext(Dispatchers.IO) {
+                            streamRepository.invalidateFormat(videoId)
+                            streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
+                        }
+                        com.maxrave.domain.data.player.HeadChunkCache.clear()
+                        precachedPlayers.remove(videoId)?.player?.release()
+                        if (loadSeq.get() == seq) {
+                            loadAndPlayTrackInternal(idx, 0L, true, seq)
+                        }
+                    }
                 } else {
                     Logger.w(TAG, "Play: Called in ERROR state with invalid index $idx")
                 }
@@ -2342,6 +2357,9 @@ class MpvPlayerAdapter internal constructor(
     ) {
         val mediaItem = synchronized(playlistLock) { playlist.getOrNull(index) } ?: return
         val videoId = mediaItem.mediaId
+        if (bypassFastProxyForVideoId != null && bypassFastProxyForVideoId != videoId) {
+            bypassFastProxyForVideoId = null
+        }
 
         currentLoadJob?.cancel()
         cancelPrecaching()
@@ -2526,10 +2544,12 @@ class MpvPlayerAdapter internal constructor(
         if (audioSlave != null) return buildEdlUrl(cleanPrimary, audioSlave)
         // Route progressive HTTP audio on real Desktop playback through our localhost loopback proxy
         // so libmpv starts from HeadChunkCache RAM in <1ms and reuses the warmed HTTP/2 pool.
+        val currentVideoId = synchronized(playlistLock) { playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId }
         val canUseFastProxy =
             playerFactory == null &&
                 !source.isVideo &&
                 !source.isLive &&
+                (currentVideoId == null || bypassFastProxyForVideoId != currentVideoId) &&
                 dataStoreManager.getJVMProxy() == null &&
                 (cleanPrimary.startsWith("http://", ignoreCase = true) || cleanPrimary.startsWith("https://", ignoreCase = true)) &&
                 !cleanPrimary.contains(".m3u8", ignoreCase = true) &&
@@ -2607,8 +2627,8 @@ class MpvPlayerAdapter internal constructor(
                         }
                         // Premature EOF mid-song (e.g. dropped HTTP stream) retries from cachedPosition
                         // instead of silently skipping the track.
-                        val dur = cachedDuration
-                        val pos = cachedPosition
+                        val dur = maxOf(cachedDuration, player.length)
+                        val pos = maxOf(cachedPosition, player.time)
                         if (!isCurrentTrackLive() && dur > 15_000L && pos in 1L..(dur - 5_000L)) {
                             val currentVideoId = synchronized(playlistLock) { playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId }
                             if (currentVideoId != null) {
@@ -2620,6 +2640,9 @@ class MpvPlayerAdapter internal constructor(
                                     retryCount++
                                     val attempt = retryCount
                                     val retrySeq = loadSeq.get()
+                                    if (attempt >= 2) {
+                                        bypassFastProxyForVideoId = currentVideoId
+                                    }
                                     Logger.w(TAG, "Premature EOF at ${pos}ms/${dur}ms for $currentVideoId; retrying ($attempt/$maxRetryCount)")
                                     delay(400L * attempt)
                                     val targetIndex =
@@ -2637,6 +2660,8 @@ class MpvPlayerAdapter internal constructor(
                                             streamRepository.invalidateFormat(currentVideoId)
                                             streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
                                         }
+                                        com.maxrave.domain.data.player.HeadChunkCache.clear()
+                                        precachedPlayers.remove(currentVideoId)?.player?.release()
                                         loadAndPlayTrackInternal(targetIndex, pos, shouldPlay = true, expectedSeq = retrySeq)
                                         return@launch
                                     }
@@ -2698,11 +2723,15 @@ class MpvPlayerAdapter internal constructor(
                                             }
                                         }
                                     if (targetIndex < 0) return@launch
+                                    if (attempt >= 2) {
+                                        bypassFastProxyForVideoId = currentVideoId
+                                    }
                                     // Invalidate cached format so fresh URL is fetched
                                     withContext(Dispatchers.IO) {
                                         streamRepository.invalidateFormat(currentVideoId)
                                         streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
                                     }
+                                    com.maxrave.domain.data.player.HeadChunkCache.clear()
                                     // Evict stale precache
                                     precachedPlayers.remove(currentVideoId)?.player?.release()
                                     // Reload the track

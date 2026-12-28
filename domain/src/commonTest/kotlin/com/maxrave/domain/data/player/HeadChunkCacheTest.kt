@@ -13,6 +13,7 @@ import kotlin.time.TestTimeSource
 class HeadChunkCacheTest {
     @AfterTest
     fun tearDown() {
+        HeadChunkCache.onEvict = null
         HeadChunkCache.clear()
     }
 
@@ -69,5 +70,30 @@ class HeadChunkCacheTest {
 
         clock += 91.seconds
         assertNull(HeadChunkCache.get(url))
+    }
+
+    @Test
+    fun invokesOnEvictHookOnRemoveAndClear() {
+        val evicted = mutableListOf<String>()
+        HeadChunkCache.onEvict = { evicted.add(it) }
+
+        val rawUrl = "https://rr2---sn-abc.googlevideo.com/videoplayback?expire=1800000000&itag=251"
+        val withParams = "$rawUrl&cpn=TestCpn&range=0-131071"
+        HeadChunkCache.put(rawUrl, ByteArray(128) { 7 }, totalLength = 1_000_000L)
+
+        HeadChunkCache.remove(withParams)
+        assertEquals(listOf(rawUrl), evicted)
+        assertNull(HeadChunkCache.get(rawUrl))
+
+        // Removing a URL not present in Kotlin cache still notifies the hook (e.g. native cache eviction)
+        val nativeOnlyUrl = "https://aac.saavncdn.com/999/native_only.mp4"
+        HeadChunkCache.remove(nativeOnlyUrl)
+        assertEquals(listOf(rawUrl, nativeOnlyUrl), evicted)
+
+        // clear() notifies for remaining entries
+        evicted.clear()
+        HeadChunkCache.put(rawUrl, ByteArray(128) { 9 }, totalLength = 1_000_000L)
+        HeadChunkCache.clear()
+        assertEquals(listOf(rawUrl), evicted)
     }
 }

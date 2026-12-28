@@ -312,4 +312,132 @@ class MpvPlayerPlaybackFixesTest {
         val hlsManifest = "https://manifest.googlevideo.com/api/manifest/hls_playlist/range=0-100/index.m3u8"
         assertEquals(hlsManifest, stripConflictingMpvRangeQuery(hlsManifest))
     }
+
+    @Test
+    fun prematureEofAt8SecondsInvalidatesCachesAndRetriesFromResumePosition() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val createdHandles = CopyOnWriteArrayList<FakeHandle>()
+            val invalidatedIds = CopyOnWriteArrayList<String>()
+            val resolveCount = AtomicInteger(0)
+            val repo =
+                Proxy.newProxyInstance(
+                    StreamRepository::class.java.classLoader,
+                    arrayOf(StreamRepository::class.java),
+                ) { _, method, args ->
+                    when (method.name) {
+                        "getNewFormat" -> flowOf(null)
+                        "getStream" -> {
+                            val n = resolveCount.incrementAndGet()
+                            flowOf("https://rr1---sn-test.googlevideo.com/videoplayback?c=VISIONOS&itag=140&attempt=$n")
+                        }
+                        "invalidateFormat" -> {
+                            (args?.getOrNull(0) as? String)?.let { invalidatedIds += it }
+                            Unit
+                        }
+                        "is403Url" -> flowOf(false)
+                        else -> if (method.returnType == Flow::class.java) flowOf(null) else Unit
+                    }
+                } as StreamRepository
+
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository = repo,
+                    playerFactory = { _, _, _ -> FakeHandle().also { createdHandles += it } },
+                )
+            try {
+                com.maxrave.domain.data.player.HeadChunkCache.put(
+                    "https://rr1---sn-test.googlevideo.com/videoplayback?c=VISIONOS&itag=140&attempt=1",
+                    ByteArray(1024) { 1 },
+                    totalLength = 3_000_000L,
+                )
+                adapter.setMediaItem(track("track8s"), playWhenReady = true)
+                delay(300L)
+                val firstHandle = createdHandles.first()
+                firstHandle.length = 180_000L
+                firstHandle.time = 8_500L
+                firstHandle.listener?.lengthChanged(firstHandle, 180_000L)
+                firstHandle.listener?.timeChanged(firstHandle, 8_500L)
+                delay(100L)
+                // Simulate premature EOF right at the 128 KiB (~8.5s) boundary
+                firstHandle.listener?.finished(firstHandle)
+                delay(800L)
+
+                assertTrue("Expected format invalidation on premature EOF", invalidatedIds.contains("track8s"))
+                assertEquals(
+                    "Expected HeadChunkCache to be cleared on premature EOF",
+                    0,
+                    com.maxrave.domain.data.player.HeadChunkCache.totalBufferedBytes(),
+                )
+                assertTrue("Expected retry handle to be created", createdHandles.size >= 2)
+                assertEquals("Expected retry to resume at 8500ms", 8_500L, createdHandles.last().time)
+            } finally {
+                com.maxrave.domain.data.player.HeadChunkCache.clear()
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
+
+    @Test
+    fun playFromErrorStateInvalidatesStaleFormatAndRecoversWithoutRestart() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val createdHandles = CopyOnWriteArrayList<FakeHandle>()
+            val invalidatedIds = CopyOnWriteArrayList<String>()
+            val attempt = AtomicInteger(0)
+            val repo =
+                Proxy.newProxyInstance(
+                    StreamRepository::class.java.classLoader,
+                    arrayOf(StreamRepository::class.java),
+                ) { _, method, args ->
+                    when (method.name) {
+                        "getNewFormat" -> flowOf(null)
+                        "getStream" -> {
+                            val n = attempt.incrementAndGet()
+                            flowOf(if (n == 1) null else "https://example.com/recovered-$n.m4a")
+                        }
+                        "invalidateFormat" -> {
+                            (args?.getOrNull(0) as? String)?.let { invalidatedIds += it }
+                            Unit
+                        }
+                        "is403Url" -> flowOf(false)
+                        else -> if (method.returnType == Flow::class.java) flowOf(null) else Unit
+                    }
+                } as StreamRepository
+
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository = repo,
+                    playerFactory = { _, _, _ -> FakeHandle().also { createdHandles += it } },
+                )
+            try {
+                adapter.setMediaItem(track("recoverMe"), playWhenReady = true)
+                delay(400L)
+                // Track entered ERROR state on attempt 1
+                assertTrue("Expected no handle on initial extract failure", createdHandles.isEmpty())
+
+                // User taps Play to recover without restarting the app
+                adapter.play()
+                delay(500L)
+
+                assertTrue("Expected invalidateFormat on play() from ERROR", invalidatedIds.contains("recoverMe"))
+                assertTrue("Expected recovered handle to be created", createdHandles.isNotEmpty())
+                assertTrue(
+                    "Expected recovered handle to load unpaused",
+                    createdHandles.last().loadedCalls.any { it.first.contains("recovered") && !it.second },
+                )
+            } finally {
+                com.maxrave.domain.data.player.HeadChunkCache.clear()
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
 }

@@ -1848,10 +1848,25 @@ class YouTube {
                     if (bestUrl.isNotBlank() && !rustResult.isLive) {
                         val nativeHead = RustYouTubeRacer.getHeadChunk(bestUrl)
                         if (nativeHead != null) {
+                            val streamDeclaredLen =
+                                rustResult.streams
+                                    .firstOrNull { it.url == bestUrl }
+                                    ?.contentLength
+                                    ?.takeIf { it > 0L }
+                            val rawTotalLen = nativeHead.second ?: streamDeclaredLen
+                            val safeTotalLen =
+                                if (rawTotalLen != null &&
+                                    nativeHead.first.size >= com.maxrave.domain.data.player.HeadChunkCache.MAX_CHUNK_BYTES &&
+                                    rawTotalLen <= nativeHead.first.size.toLong()
+                                ) {
+                                    streamDeclaredLen?.takeIf { it > nativeHead.first.size.toLong() }
+                                } else {
+                                    rawTotalLen
+                                }
                             com.maxrave.domain.data.player.HeadChunkCache.put(
                                 url = bestUrl,
                                 bytes = nativeHead.first,
-                                totalLength = nativeHead.second,
+                                totalLength = safeTotalLen,
                             )
                         } else if (com.maxrave.domain.data.player.HeadChunkCache.get(bestUrl) == null) {
                             // Safety net when running against an older native binary without nativeGetHead.

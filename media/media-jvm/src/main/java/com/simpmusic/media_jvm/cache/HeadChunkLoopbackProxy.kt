@@ -244,23 +244,33 @@ class HeadChunkLoopbackProxy(
         reqEnd: Long?,
         output: OutputStream,
     ) {
-        if (totalLength != null) {
-            if (reqStart >= totalLength) {
+        // Guard against a broken probe that recorded the 128 KiB head cap as the file's totalLength.
+        val safeTotalLength =
+            if (totalLength != null &&
+                headBytes.size >= HeadChunkCache.MAX_CHUNK_BYTES &&
+                totalLength <= headBytes.size.toLong()
+            ) {
+                null
+            } else {
+                totalLength
+            }
+        if (safeTotalLength != null) {
+            if (reqStart >= safeTotalLength) {
                 writeStatusAndHeaders(
                     output,
                     416,
                     "Range Not Satisfiable",
-                    listOf("Content-Range" to "bytes */$totalLength", "Connection" to "close"),
+                    listOf("Content-Range" to "bytes */$safeTotalLength", "Connection" to "close"),
                 )
                 return
             }
-            val effectiveEnd = (reqEnd ?: (totalLength - 1L)).coerceAtMost(totalLength - 1L)
+            val effectiveEnd = (reqEnd ?: (safeTotalLength - 1L)).coerceAtMost(safeTotalLength - 1L)
             if (reqStart > effectiveEnd) {
                 writeStatusAndHeaders(
                     output,
                     416,
                     "Range Not Satisfiable",
-                    listOf("Content-Range" to "bytes */$totalLength", "Connection" to "close"),
+                    listOf("Content-Range" to "bytes */$safeTotalLength", "Connection" to "close"),
                 )
                 return
             }
@@ -272,7 +282,7 @@ class HeadChunkLoopbackProxy(
                     "Partial Content",
                     listOf(
                         "Content-Type" to "application/octet-stream",
-                        "Content-Range" to "bytes $reqStart-$effectiveEnd/$totalLength",
+                        "Content-Range" to "bytes $reqStart-$effectiveEnd/$safeTotalLength",
                         "Content-Length" to respLen.toString(),
                         "Accept-Ranges" to "bytes",
                         "Connection" to "close",
@@ -346,6 +356,15 @@ class HeadChunkLoopbackProxy(
         )
     }
 
+    private class ClientSocketWriteException(
+        cause: IOException,
+    ) : IOException(cause.message, cause)
+
+    private fun evictHead(url: String) {
+        HeadChunkCache.remove(url)
+        RustAudioBridge.removeHead(url)
+    }
+
     private fun streamUpstreamRange(
         target: Target,
         startByte: Long,
@@ -353,28 +372,74 @@ class HeadChunkLoopbackProxy(
         expectedMaxBytes: Long?,
         output: OutputStream,
     ) {
-        val rangeVal = if (endByte != null) "bytes=$startByte-$endByte" else "bytes=$startByte-"
-        val req =
-            Request
-                .Builder()
-                .url(target.upstreamUrl)
-                .header("User-Agent", target.userAgent)
-                .header("Range", rangeVal)
-                .get()
-                .build()
-        httpClient.newCall(req).execute().use { resp ->
-            val code = resp.code
-            if (code == 416) return
-            if (code !in 200..299) {
-                HeadChunkCache.remove(target.upstreamUrl)
-                throw IOException("Upstream tail HTTP $code")
+        var cursor = startByte
+        var remaining = expectedMaxBytes
+        var attempt = 0
+        var lastError: IOException? = null
+
+        while (attempt < MAX_TAIL_RETRIES) {
+            if (remaining != null && remaining <= 0L) return
+            if (endByte != null && cursor > endByte) return
+            attempt++
+            val rangeVal = if (endByte != null) "bytes=$cursor-$endByte" else "bytes=$cursor-"
+            val reqBuilder =
+                Request
+                    .Builder()
+                    .url(target.upstreamUrl)
+                    .header("User-Agent", target.userAgent)
+                    .header("Range", rangeVal)
+                    .get()
+            if (attempt > 1) {
+                // Force a fresh connection on retry in case the pooled keep-alive socket went stale.
+                reqBuilder.header("Connection", "close")
             }
-            val bodyStream = resp.body?.byteStream() ?: return
-            if (code == 200 && startByte > 0L) {
-                skipExactBytes(bodyStream, startByte)
+            try {
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val code = resp.code
+                    if (code == 416) return
+                    if (code in 400..499) {
+                        evictHead(target.upstreamUrl)
+                        throw IOException("Upstream tail HTTP $code")
+                    }
+                    if (code !in 200..299) {
+                        throw IOException("Upstream tail HTTP $code")
+                    }
+                    val bodyStream = resp.body?.byteStream() ?: throw IOException("Empty upstream tail body")
+                    if (code == 200 && cursor > 0L) {
+                        skipExactBytes(bodyStream, cursor)
+                    }
+                    val written = pipeStream(bodyStream, output, remaining)
+                    cursor += written
+                    if (remaining != null) {
+                        remaining -= written
+                        if (remaining <= 0L) return
+                        // Upstream closed early before delivering all expected tail bytes: retry from cursor.
+                        lastError = EOFException("Upstream tail ended prematurely at byte $cursor ($remaining bytes remaining)")
+                    } else {
+                        return
+                    }
+                }
+            } catch (e: ClientSocketWriteException) {
+                // Downstream client (libmpv) closed the loopback socket (skip/seek/stop) — stop immediately.
+                throw e
+            } catch (e: IOException) {
+                if (e.message?.startsWith("Upstream tail HTTP 4") == true) {
+                    throw e
+                }
+                lastError = e
             }
-            pipeStream(bodyStream, output, expectedMaxBytes)
+            if (attempt < MAX_TAIL_RETRIES) {
+                try {
+                    Thread.sleep(150L * attempt)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
         }
+
+        evictHead(target.upstreamUrl)
+        throw lastError ?: IOException("Upstream tail failed after $MAX_TAIL_RETRIES attempts")
     }
 
     private fun serveUpstreamDirectly(
@@ -410,9 +475,10 @@ class HeadChunkLoopbackProxy(
         input: InputStream,
         output: OutputStream,
         maxBytes: Long?,
-    ) {
+    ): Long {
         val buf = ByteArray(16 * 1024)
         var remaining = maxBytes
+        var totalWritten = 0L
         while (true) {
             val toRead =
                 if (remaining != null) {
@@ -423,10 +489,20 @@ class HeadChunkLoopbackProxy(
                 }
             val n = input.read(buf, 0, toRead)
             if (n <= 0) break
-            output.write(buf, 0, n)
+            try {
+                output.write(buf, 0, n)
+            } catch (e: IOException) {
+                throw ClientSocketWriteException(e)
+            }
+            totalWritten += n
             if (remaining != null) remaining -= n
         }
-        output.flush()
+        try {
+            output.flush()
+        } catch (e: IOException) {
+            throw ClientSocketWriteException(e)
+        }
+        return totalWritten
     }
 
     private fun skipExactBytes(
@@ -493,7 +569,12 @@ class HeadChunkLoopbackProxy(
     }
 
     companion object {
+        private const val MAX_TAIL_RETRIES = 3
         private val RANGE_REGEX = Regex("""bytes=(\d+)-(\d*)""", RegexOption.IGNORE_CASE)
+
+        init {
+            HeadChunkCache.onEvict = { url -> RustAudioBridge.removeHead(url) }
+        }
 
         val shared: HeadChunkLoopbackProxy by lazy { HeadChunkLoopbackProxy() }
 

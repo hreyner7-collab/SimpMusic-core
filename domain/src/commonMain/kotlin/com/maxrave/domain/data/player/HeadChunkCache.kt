@@ -30,6 +30,9 @@ object HeadChunkCache {
         fun isExpired(): Boolean = capturedAt.elapsedNow() >= ttl
     }
 
+    @kotlin.concurrent.Volatile
+    var onEvict: ((String) -> Unit)? = null
+
     private val entries = MutableStateFlow<List<Entry>>(emptyList())
 
     private val dynamicParamRegex = Regex("([?&])(?:cpn|range)=[^&]*(&?)")
@@ -105,10 +108,14 @@ object HeadChunkCache {
         val key = normalizeUrlKey(url)
         if (key.isEmpty()) return
         entries.update { current -> current.filter { it.key != key && !it.isExpired() } }
+        runCatching { onEvict?.invoke(key) }
     }
 
     fun clear() {
+        val evicted = entries.value
         entries.value = emptyList()
+        val hook = onEvict ?: return
+        evicted.forEach { entry -> runCatching { hook(entry.key) } }
     }
 
     fun totalBufferedBytes(): Int = entries.value.filter { !it.isExpired() }.sumOf { it.bytes.size }

@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use simpmusic_audio::youtube_race::{
-    diagnose_all_clients, get_or_fetch_visitor_data, race_youtube_players,
+    diagnose_all_clients, get_or_fetch_visitor_data, race_youtube_players, RacedRaceOutcome,
 };
 use simpmusic_audio::EngineState;
 
@@ -83,6 +84,9 @@ fn fetch_real_ytm_playlist(browse_id: &str, max_tracks: usize) -> Vec<(String, S
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let tail_only = args.iter().any(|a| a == "--tail-only");
+
     let engine = Arc::new(EngineState::new_for_sim());
     let t_warm = Instant::now();
     let visitor = get_or_fetch_visitor_data();
@@ -92,6 +96,11 @@ fn main() {
         t_warm.elapsed().as_millis()
     );
 
+    let mut passed = 0usize;
+    let mut total_tracks_p2 = 0usize;
+    let mut raced_cache: HashMap<String, RacedRaceOutcome> = HashMap::new();
+
+    if !tail_only {
     // Phase 1: Per-client diagnostic breakdown across 6 distinct track categories
     let diag_tracks: &[(&str, &str)] = &[
         ("4NRXx6U8ABQ", "Official MV (The Weeknd - Blinding Lights)"),
@@ -167,7 +176,7 @@ fn main() {
         }
     }
 
-    let mut passed = 0usize;
+    total_tracks_p2 = all_tracks.len();
     let mut total_ms = 0u64;
     let mut min_ms = u64::MAX;
     let mut max_ms = 0u64;
@@ -196,6 +205,7 @@ fn main() {
                 label,
                 vid
             );
+            raced_cache.insert(vid.clone(), out);
         } else {
             println!(
                 "  [{:02}/{}] FAIL  {:>4} ms | {} ({}) | diags: {}",
@@ -218,7 +228,195 @@ fn main() {
         if passed > 0 { min_ms } else { 0 },
         max_ms
     );
-    if passed < all_tracks.len() {
+    } // end if !tail_only
+
+    // Phase 3: Live multi-MB head-to-tail streaming through engine.wrap_url(...) localhost proxy
+    // Proves byte 0..128 KiB (RAM head) AND byte 128 KiB..1 MiB (upstream tail) stream continuously
+    // with ZERO stalls, ZERO premature EOF, and ZERO 403s.
+    let tail_tracks: &[(&str, &str)] = &[
+        ("4NRXx6U8ABQ", "The Weeknd - Blinding Lights (Official Video)"),
+        ("fHI8X4OXluQ", "The Weeknd - Blinding Lights (Topic/Audio)"),
+        ("dQw4w9WgXcQ", "Rick Astley - Never Gonna Give You Up"),
+        ("kTJczUoc26U", "The Kid LAROI, Justin Bieber - STAY"),
+        ("JGwWNGJdvx8", "Ed Sheeran - Shape of You"),
+        ("OPf0YbXqDm0", "Mark Ronson - Uptown Funk ft. Bruno Mars"),
+        ("YQHsXMglC9A", "Adele - Hello (Vevo)"),
+        ("09R8_2nJtjg", "Maroon 5 - Sugar (Vevo)"),
+        ("RgKAFK5djSk", "Wiz Khalifa - See You Again"),
+        ("DyDfgMOUjCI", "Billie Eilish - bad guy"),
+        ("XbGs_qK2PQA", "Eminem - Rap God (Explicit/Vevo)"),
+        ("hTWKbfoikeg", "Nirvana - Smells Like Teen Spirit (Vevo)"),
+    ];
+    let target_stream_bytes: usize = 1024 * 1024; // 1 MiB (~50-65s of 128-160 kbps Opus/AAC)
+    let local_agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(20))
+        .build();
+
+    println!(
+        "\n=== PHASE 3: LIVE HEAD+TAIL PROXY STREAMING ({} tracks, target={} KiB each) ===",
+        tail_tracks.len(),
+        target_stream_bytes / 1024
+    );
+    let mut tail_passed = 0usize;
+    for (idx, (vid, label)) in tail_tracks.iter().enumerate() {
+        let out = match raced_cache.get(*vid) {
+            Some(cached) => cached.clone(),
+            None => race_youtube_players(&engine, vid, "GB", "en", 7000),
+        };
+        if !out.ok || out.is_live {
+            println!(
+                "  [{:02}/{}] FAIL (race) | {} ({}) | diags: {}",
+                idx + 1,
+                tail_tracks.len(),
+                label,
+                vid,
+                out.diagnostics.join(" ; ")
+            );
+            continue;
+        }
+        let proxy_url = engine.wrap_url(&out.best_audio_url, &out.user_agent);
+        let t_req = Instant::now();
+        let resp = match local_agent.get(&proxy_url).call() {
+            Ok(r) => r,
+            Err(e) => {
+                println!(
+                    "  [{:02}/{}] FAIL (GET proxy) | {} ({}) | err={}",
+                    idx + 1,
+                    tail_tracks.len(),
+                    label,
+                    vid,
+                    e
+                );
+                continue;
+            }
+        };
+        let status = resp.status();
+        let content_len = resp
+            .header("Content-Length")
+            .and_then(|v| v.parse::<usize>().ok());
+        let expected_min = content_len
+            .map(|cl| cl.min(target_stream_bytes))
+            .unwrap_or(target_stream_bytes);
+
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 32 * 1024];
+        let mut total_read = 0usize;
+        let mut first_byte_ms = None;
+        let mut head_done_ms = None;
+        let mut read_err: Option<String> = None;
+
+        while total_read < expected_min {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    read_err = Some(format!(
+                        "PREMATURE_EOF at {} B (expected >= {} B, content_len={:?})",
+                        total_read, expected_min, content_len
+                    ));
+                    break;
+                }
+                Ok(n) => {
+                    if first_byte_ms.is_none() {
+                        first_byte_ms = Some(t_req.elapsed().as_millis());
+                    }
+                    total_read += n;
+                    if head_done_ms.is_none() && total_read >= 131_072 {
+                        head_done_ms = Some(t_req.elapsed().as_millis());
+                    }
+                }
+                Err(e) => {
+                    read_err = Some(format!("READ_ERR at {} B: {}", total_read, e));
+                    break;
+                }
+            }
+        }
+        let elapsed_ms = t_req.elapsed().as_millis();
+
+        // Also verify mid-track range seek (bytes=262144-524287) through proxy
+        let seek_ok = match local_agent
+            .get(&proxy_url)
+            .set("Range", "bytes=262144-524287")
+            .call()
+        {
+            Ok(r) if r.status() == 206 => {
+                let mut seek_buf = Vec::new();
+                r.into_reader().read_to_end(&mut seek_buf).is_ok() && seek_buf.len() == 262_144
+            }
+            _ => false,
+        };
+
+        if status == 200 && read_err.is_none() && total_read >= expected_min && seek_ok {
+            tail_passed += 1;
+            println!(
+                "  [{:02}/{}] PASS | first={:>3} ms | 128KiB={:>3} ms | {} KiB in {:>4} ms | seek=OK | winner={:<8} | {} ({})",
+                idx + 1,
+                tail_tracks.len(),
+                first_byte_ms.unwrap_or(0),
+                head_done_ms.unwrap_or(0),
+                total_read / 1024,
+                elapsed_ms,
+                out.winner_client,
+                label,
+                vid
+            );
+        } else {
+            println!(
+                "  [{:02}/{}] FAIL | status={} | read={} B / {} B | seek={} | err={:?} | winner={:<8} | {} ({})",
+                idx + 1,
+                tail_tracks.len(),
+                status,
+                total_read,
+                expected_min,
+                seek_ok,
+                read_err,
+                out.winner_client,
+                label,
+                vid
+            );
+            // Probe direct googlevideo.com behavior on failure
+            let probe_agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(5))
+                .timeout_read(Duration::from_secs(10))
+                .max_idle_connections(0)
+                .build();
+            for (pname, rng) in [
+                ("hdr-256k", "bytes=131072-393215"),
+                ("hdr-512k", "bytes=131072-655359"),
+                ("hdr-2m", "bytes=131072-2228223"),
+                ("hdr-open", "bytes=131072-"),
+            ] {
+                let res = probe_agent
+                    .get(&out.best_audio_url)
+                    .set("User-Agent", &out.user_agent)
+                    .set("Range", rng)
+                    .call();
+                let summary = match res {
+                    Ok(r) => format!("HTTP {} cr={:?}", r.status(), r.header("Content-Range")),
+                    Err(e) => format!("ERR {}", e),
+                };
+                println!("      [PROBE {}] {}", pname, summary);
+            }
+            let sep = if out.best_audio_url.contains('?') { '&' } else { '?' };
+            let qurl = format!("{}{}range=131072-655359", out.best_audio_url, sep);
+            let qres = probe_agent
+                .get(&qurl)
+                .set("User-Agent", &out.user_agent)
+                .call();
+            let qsum = match qres {
+                Ok(r) => format!("HTTP {} cl={:?}", r.status(), r.header("Content-Length")),
+                Err(e) => format!("ERR {}", e),
+            };
+            println!("      [PROBE query-512k] {}", qsum);
+        }
+    }
+    println!(
+        "=== PHASE 3 SUMMARY: {}/{} PASSED | stats={} ===",
+        tail_passed,
+        tail_tracks.len(),
+        engine.stats_json()
+    );
+
+    if (!tail_only && passed < total_tracks_p2) || tail_passed < tail_tracks.len() {
         std::process::exit(1);
     }
 }

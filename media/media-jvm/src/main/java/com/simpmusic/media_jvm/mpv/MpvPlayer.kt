@@ -2024,11 +2024,11 @@ internal fun buildMpvCreateOptions(
 private const val DEFAULT_MPV_STREAM_USER_AGENT =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 
-private val MPV_RANGE_QUERY_REGEX = Regex("([?&])range=0-\\d+(&?)")
+private val MPV_RANGE_QUERY_REGEX = Regex("([?&])range=[^&]*(&?)")
 private val MPV_CLIENT_PARAM_REGEX = Regex("[?&]c=([^&;]+)")
 
 internal fun stripConflictingMpvRangeQuery(url: String): String {
-    if (!url.contains("range=0-") || url.contains(".m3u8") || url.contains(".mpd")) return url
+    if (!url.contains("range=") || url.contains(".m3u8") || url.contains(".mpd")) return url
     return MPV_RANGE_QUERY_REGEX
         .replace(url) { match ->
             val leading = match.groupValues[1]

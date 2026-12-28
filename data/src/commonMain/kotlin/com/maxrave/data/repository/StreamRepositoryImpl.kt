@@ -200,7 +200,7 @@ internal class StreamRepositoryImpl(
     private suspend fun getRecentFormat(videoId: String): NewFormatEntity? =
         recentFormatMutex.withLock {
             val fmt = recentFormats[videoId] ?: return@withLock null
-            if (fmt.expiredTime.isBefore(now())) {
+            if (fmt.expiredTime.isBefore(now().plusSeconds(120))) {
                 recentFormats.remove(videoId)
                 null
             } else {
@@ -218,12 +218,19 @@ internal class StreamRepositoryImpl(
         }
     }
 
-    private suspend fun consumeNextPlayHqFormat(videoId: String): NewFormatEntity? =
+    private suspend fun consumeNextPlayHqFormat(
+        videoId: String,
+        targetItag: Int,
+    ): NewFormatEntity? =
         recentFormatMutex.withLock {
-            val fmt = nextPlayHqFormats.remove(videoId) ?: return@withLock null
+            val fmt = nextPlayHqFormats[videoId] ?: return@withLock null
             if (fmt.expiredTime.isBefore(now().plusSeconds(120))) {
+                nextPlayHqFormats.remove(videoId)
+                null
+            } else if (targetItag == ITAG.AUDIO_OPUS_LOW || fmt.itag != targetItag) {
                 null
             } else {
+                nextPlayHqFormats.remove(videoId)
                 if (recentFormats.size >= 160) {
                     val oldestKey = recentFormats.keys.firstOrNull()
                     if (oldestKey != null) recentFormats.remove(oldestKey)
@@ -243,13 +250,21 @@ internal class StreamRepositoryImpl(
         dataStoreManager: DataStoreManager,
         isDownloading: Boolean,
     ): NewFormatEntity? {
-        if (!isDownloading && !isHqBlockedInSession(videoId)) {
-            consumeNextPlayHqFormat(videoId)?.let { return it }
+        ensureSettingsSubscribed(dataStoreManager)
+        val qualityStr =
+            if (isDownloading) {
+                cachedDownloadQuality ?: dataStoreManager.downloadQuality.first().also { cachedDownloadQuality = it }
+            } else {
+                cachedQuality ?: dataStoreManager.quality.first().also { cachedQuality = it }
+            }
+        val targetItag = QUALITY.itagOf(qualityStr)
+        if (!isDownloading && targetItag != ITAG.AUDIO_OPUS_LOW && !isHqBlockedInSession(videoId)) {
+            consumeNextPlayHqFormat(videoId, targetItag)?.let { return it }
         }
         val cached = super.getMatchingNewFormat(videoId, dataStoreManager, isDownloading) ?: return null
         // Play cached unexpired stream immediately in 0ms; upgrade <240 kbps entries asynchronously
         // in the background for the next play without blocking current playback!
-        if (!isDownloading && (cached.bitrate ?: 0) < 240_000 && !isHqCheckedInSession(videoId)) {
+        if (!isDownloading && targetItag != ITAG.AUDIO_OPUS_LOW && (cached.bitrate ?: 0) < 240_000 && !isHqCheckedInSession(videoId)) {
             markHqCheckedInSession(videoId)
             val targetItag = cached.itag
             backgroundScope.launch {
@@ -341,10 +356,11 @@ internal class StreamRepositoryImpl(
 
     override suspend fun updateFormat(videoId: String) {
         localDataSource.getNewFormat(videoId)?.let { oldFormat ->
+            val expiryThreshold = now().plusSeconds(120)
             Logger.d("Stream", "oldFormatExpired: ${oldFormat.expiredTime}")
             Logger.d("Stream", "now: ${now()}")
-            Logger.d("Stream", "isExpired: ${oldFormat.expiredTime.isBefore(now())}")
-            if (oldFormat.expiredTime.isBefore(now())) {
+            Logger.d("Stream", "isExpired: ${oldFormat.expiredTime.isBefore(expiryThreshold)}")
+            if (oldFormat.expiredTime.isBefore(expiryThreshold)) {
                 playerSingleFlight(
                     videoId = videoId,
                     noLogIn = false,
@@ -375,7 +391,7 @@ internal class StreamRepositoryImpl(
                         Logger.w("UpdateFormat", "Skipped format refresh for $videoId: invalid expiresInSeconds")
                         return@onSuccess
                     }
-                    localDataSource.updateNewFormat(
+                    val updated =
                         oldFormat.copy(
                             itag = freshAudioFormat.itag,
                             audioUrl = freshAudioUrl,
@@ -397,8 +413,18 @@ internal class StreamRepositoryImpl(
                                     "https://music.youtube.com",
                                 ),
                             cpn = triple.first,
-                        ),
-                    )
+                        )
+                    localDataSource.updateNewFormat(updated)
+                    putRecentFormat(updated)
+                    val evictedStreamUrls = mutableListOf<String>()
+                    streamCacheMutex.withLock {
+                        val prefix = "$videoId|"
+                        val keysToRemove = streamUrlCache.keys.filter { it.startsWith(prefix) }
+                        keysToRemove.forEach { key ->
+                            streamUrlCache.remove(key)?.let { evictedStreamUrls.add(it.url) }
+                        }
+                    }
+                    evictedStreamUrls.forEach { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
                     Logger.w("UpdateFormat", "Updated format for $videoId")
                 }.onFailure { throwable ->
                     if (throwable is kotlinx.coroutines.CancellationException) throw throwable
@@ -428,8 +454,8 @@ internal class StreamRepositoryImpl(
                 cachedAudioLang ?: dataStoreManager.preferredAudioLanguage.first().also { cachedAudioLang = it }
             val streamCacheKey = "$videoId|$itag|$preferredAudioLanguage"
             if (!isDownloading && !isVideo && !muxed) {
-                if (!isHqBlockedInSession(videoId)) {
-                    consumeNextPlayHqFormat(videoId)?.audioUrl?.takeIf { it.isNotBlank() }?.let { hqUrl ->
+                if (itag != ITAG.AUDIO_OPUS_LOW && !isHqBlockedInSession(videoId)) {
+                    consumeNextPlayHqFormat(videoId, itag)?.audioUrl?.takeIf { it.isNotBlank() }?.let { hqUrl ->
                         putCachedStreamUrl(streamCacheKey, hqUrl, 21_600L)
                         emit(hqUrl)
                         return@flow
@@ -997,7 +1023,7 @@ internal class StreamRepositoryImpl(
                                             } finally {
                                                 if (pendingHq?.isActive == true) pendingHq.cancel()
                                             }
-                                        if (bgHq != null && !isHqBlockedInSession(videoId)) {
+                                        if (itag != ITAG.AUDIO_OPUS_LOW && bgHq != null && !isHqBlockedInSession(videoId)) {
                                             putNextPlayHqFormat(
                                                 NewFormatEntity(
                                                     videoId = videoId,
@@ -1327,12 +1353,14 @@ internal class StreamRepositoryImpl(
         withContext(Dispatchers.IO) {
             var cachedYoutubeUrl: String? = null
             var hadExternalUrl = false
+            val removedStreamUrls = mutableListOf<String>()
             streamCacheMutex.withLock {
                 val prefix = "$videoId|"
                 val keysToRemove = streamUrlCache.keys.filter { it.startsWith(prefix) }
                 keysToRemove.forEach { key ->
                     val removed = streamUrlCache.remove(key)
                     if (removed != null) {
+                        removedStreamUrls.add(removed.url)
                         if (isYouTubeStreamUrl(removed.url)) {
                             if (cachedYoutubeUrl == null) cachedYoutubeUrl = removed.url
                         } else {
@@ -1341,16 +1369,18 @@ internal class StreamRepositoryImpl(
                     }
                 }
             }
-            val removedRecent =
+            removedStreamUrls.forEach { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
+            val (removedNextPlay, removedRecent) =
                 recentFormatMutex.withLock {
-                    nextPlayHqFormats.remove(videoId)?.audioUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
-                    recentFormats.remove(videoId)
+                    nextPlayHqFormats.remove(videoId) to recentFormats.remove(videoId)
                 }
+            removedNextPlay?.audioUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
             removedRecent?.audioUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
             if (removedRecent?.audioUrl?.let { !isYouTubeStreamUrl(it) } == true) {
                 hadExternalUrl = true
             }
             val existingFormat = localDataSource.getNewFormat(videoId)
+            existingFormat?.audioUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
             if (existingFormat?.audioUrl?.let { !isYouTubeStreamUrl(it) } == true) {
                 hadExternalUrl = true
             }

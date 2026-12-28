@@ -377,12 +377,6 @@ class JvmMediaPlayerHandlerImpl(
     @Volatile
     private var lastRawPositionMs: Long = 0L
 
-    @Volatile
-    private var pendingRestoreSeekMediaId: String? = null
-
-    @Volatile
-    private var pendingRestoreSeekMs: Long = 0L
-
     private val consecutiveErrorSkips = AtomicInteger(0)
 
     @Volatile
@@ -1333,8 +1327,6 @@ class JvmMediaPlayerHandlerImpl(
             coroutineScope.launch {
                 while (true) {
                     delay(500)
-                    _simpleMediaState.value =
-                        SimpleMediaState.Loading(player.bufferedPercentage, player.duration)
                     // Tracks whose catalog metadata carries no duration would otherwise stay at
                     // 0:00 forever on desktop; VLC only knows the real length once the media is
                     // parsed, so backfill it here (parity with Android).
@@ -1349,6 +1341,12 @@ class JvmMediaPlayerHandlerImpl(
                             )
                         }
                     }
+                    if (player.bufferedPosition > player.currentPosition) {
+                        _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
+                        break
+                    }
+                    _simpleMediaState.value =
+                        SimpleMediaState.Loading(player.bufferedPercentage, player.duration)
                 }
             }
     }
@@ -1435,8 +1433,6 @@ class JvmMediaPlayerHandlerImpl(
                 errorAutoSkipJob?.cancel()
                 consecutiveErrorSkips.set(0)
                 lastErrorMediaId = null
-                pendingRestoreSeekMs = 0L
-                pendingRestoreSeekMediaId = null
                 stopProgressUpdate()
                 stopBufferedUpdate()
                 player.stop()
@@ -1448,8 +1444,6 @@ class JvmMediaPlayerHandlerImpl(
             is PlayerEvent.UpdateProgress -> {
                 val duration = player.duration
                 if (duration > 0L && playerEvent.newProgress.isFinite()) {
-                    pendingRestoreSeekMs = 0L
-                    pendingRestoreSeekMediaId = null
                     resetPositionSmoothing()
                     val targetMs =
                         ((duration.toDouble() * playerEvent.newProgress.coerceIn(0f, 100f)) / 100.0)
@@ -1593,8 +1587,6 @@ class JvmMediaPlayerHandlerImpl(
         errorAutoSkipJob?.cancel()
         consecutiveErrorSkips.set(0)
         lastErrorMediaId = null
-        pendingRestoreSeekMs = 0L
-        pendingRestoreSeekMediaId = null
         loadMediaItemGeneration.incrementAndGet()
         cancelQueueLoadingJobs()
         player.clearMediaItems()
@@ -1758,8 +1750,6 @@ class JvmMediaPlayerHandlerImpl(
         errorAutoSkipJob?.cancel()
         consecutiveErrorSkips.set(0)
         lastErrorMediaId = null
-        pendingRestoreSeekMs = 0L
-        pendingRestoreSeekMediaId = null
         if (bumpGeneration) {
             loadMediaItemGeneration.incrementAndGet()
         }
@@ -3165,16 +3155,19 @@ class JvmMediaPlayerHandlerImpl(
             // BUFFERING) right here, before the queue behind it, and the seek below then lands
             // it on the saved index and position.
             addMediaItem(currentPlayingTrack.toGenericMediaItem(), playWhenReady = playWhenReady)
+            if (playWhenReady && savedPosition > 0L) {
+                player.seekTo(0, savedPosition)
+            }
             loadPlaylistOrAlbum(index = index)
             loadJob?.join()
             resetCrossfade()
-            player.seekTo(index, savedPosition)
-            // Announce the restored position once. Nothing plays after a restore
-            // (playWhenReady = false above), and startProgressUpdate only runs while
-            // isPlaying — so no state is ever published and the UI sits at 0:00 on a
-            // queue the user left half-finished, until they press play.
-            _simpleMediaState.value = SimpleMediaState.Progress(savedPosition)
             if (!playWhenReady) {
+                player.seekTo(index, savedPosition)
+                // Announce the restored position once. Nothing plays after a restore
+                // (playWhenReady = false above), and startProgressUpdate only runs while
+                // isPlaying — so no state is ever published and the UI sits at 0:00 on a
+                // queue the user left half-finished, until they press play.
+                _simpleMediaState.value = SimpleMediaState.Progress(savedPosition)
                 val warmVideoId = currentPlayingTrack.videoId
                 backgroundScope.launch {
                     delay(250)
@@ -3293,16 +3286,19 @@ class JvmMediaPlayerHandlerImpl(
             }
         when (playbackState) {
             PlayerConstants.STATE_IDLE -> {
+                stopBufferedUpdate()
                 _simpleMediaState.value = SimpleMediaState.Initial
                 Logger.d(TAG, "onPlaybackStateChanged: Idle")
             }
 
             PlayerConstants.STATE_ENDED -> {
+                stopBufferedUpdate()
                 _simpleMediaState.value = SimpleMediaState.Ended
                 Logger.d(TAG, "onPlaybackStateChanged: Ended")
             }
 
             PlayerConstants.STATE_READY -> {
+                stopBufferedUpdate()
                 Logger.d(TAG, "onPlaybackStateChanged: Ready")
                 _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
             }
@@ -3319,6 +3315,7 @@ class JvmMediaPlayerHandlerImpl(
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
+            lastErrorMediaId = null
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
@@ -3346,6 +3343,7 @@ class JvmMediaPlayerHandlerImpl(
         mediaItem: GenericMediaItem?,
         reason: Int,
     ) {
+        lastErrorMediaId = null
         resetPositionSmoothing()
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
         if (mediaItem != null) {
@@ -3515,7 +3513,7 @@ class JvmMediaPlayerHandlerImpl(
                     }
                 }
         } else {
-            player.pause()
+            // Do NOT call player.pause() here — that poisons playWhenReady=false and races user Next presses.
             _controlState.update { it.copy(isPlaying = false) }
         }
     }
@@ -3603,12 +3601,13 @@ class JvmMediaPlayerHandlerImpl(
                 "position=${player.currentPosition}ms, duration=${player.duration}ms)",
         )
         if (isLoading) {
-            startBufferedUpdate()
             // Already holding more than the playhead needs: the stall is nominal, so do not put a
             // spinner over playback that is about to continue.
             if (player.bufferedPosition > player.currentPosition) {
+                stopBufferedUpdate()
                 _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
             } else {
+                startBufferedUpdate()
                 _simpleMediaState.value =
                     SimpleMediaState.Loading(player.bufferedPercentage, player.duration)
             }

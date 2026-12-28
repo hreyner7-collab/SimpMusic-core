@@ -946,9 +946,16 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 InternalState.ERROR -> {
                     val idx = localCurrentMediaItemIndex
                     if (idx in playlist.indices) {
-                        Logger.d(TAG, "Play: retrying from ERROR state at index $idx")
+                        val videoId = synchronized(playlistLock) { playlist.getOrNull(idx)?.mediaId }
+                        Logger.d(TAG, "Play: retrying from ERROR state at index $idx (invalidating stale caches)")
                         internalPlayWhenReady = true
                         retryCount = 0
+                        if (videoId != null) {
+                            streamRepository.invalidateFormat(videoId)
+                            streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
+                            precachedPlayers.remove(videoId)?.player?.release()
+                        }
+                        com.maxrave.domain.data.player.HeadChunkCache.clear()
                         loadAndPlayTrackInternal(idx, 0L, true)
                     } else {
                         Logger.w(TAG, "Play: Called in ERROR state with invalid index $idx")
@@ -2285,6 +2292,57 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                     when (playbackState) {
                         Player.STATE_ENDED -> {
                             Logger.d(TAG, "End of stream reached")
+                            // Premature EOF mid-song (e.g. truncated tail after 128 KiB head chunk):
+                            // invalidate stale stream/head caches and resume from cachedPosition
+                            // instead of silently stopping or skipping the track.
+                            val dur = maxOf(cachedDuration, player.duration.coerceAtLeast(0L))
+                            val pos = maxOf(cachedPosition, player.currentPosition.coerceAtLeast(0L))
+                            val currentVideoId =
+                                synchronized(playlistLock) { playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId }
+                            if (!isCurrentTrackLive() &&
+                                currentVideoId != null &&
+                                dur > 15_000L &&
+                                pos in 1L..(dur - 5_000L)
+                            ) {
+                                if (retryVideoId != currentVideoId) {
+                                    retryVideoId = currentVideoId
+                                    retryCount = 0
+                                }
+                                if (retryCount < maxRetryCount) {
+                                    retryCount++
+                                    val attempt = retryCount
+                                    val retrySeq = loadSeq.get()
+                                    Logger.w(
+                                        TAG,
+                                        "Premature STATE_ENDED at ${pos}ms/${dur}ms for $currentVideoId; retrying ($attempt/$maxRetryCount)",
+                                    )
+                                    coroutineScope.launch {
+                                        try {
+                                            delay(400L * attempt)
+                                            val targetIndex =
+                                                synchronized(playlistLock) {
+                                                    if (loadSeq.get() == retrySeq &&
+                                                        playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId == currentVideoId
+                                                    ) {
+                                                        localCurrentMediaItemIndex
+                                                    } else {
+                                                        -1
+                                                    }
+                                                }
+                                            if (targetIndex < 0) return@launch
+                                            streamRepository.invalidateFormat(currentVideoId)
+                                            streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                            com.maxrave.domain.data.player.HeadChunkCache.clear()
+                                            precachedPlayers.remove(currentVideoId)?.player?.release()
+                                            loadAndPlayTrackInternal(targetIndex, pos, shouldPlay = true)
+                                        } catch (e: Exception) {
+                                            if (e is CancellationException) throw e
+                                            Logger.e(TAG, "Premature EOF retry failed: ${e.message}", e)
+                                        }
+                                    }
+                                    return
+                                }
+                            }
                             // Repeat One replays this track, so its end is not the end of playback.
                             if (hasNextMediaItem() || internalRepeatMode == PlayerConstants.REPEAT_MODE_ONE) {
                                 forwardingPlayer.suppressPlaybackEnded = true
@@ -2422,6 +2480,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                     // Invalidate cached format so ResolvingDataSource fetches a fresh URL
                                     streamRepository.invalidateFormat(currentVideoId)
                                     streamRepository.invalidateFormat("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                    com.maxrave.domain.data.player.HeadChunkCache.clear()
                                     // Evict from precache (it may hold a stale player)
                                     precachedPlayers.remove(currentVideoId)?.player?.release()
                                     // Reload the track at the saved position

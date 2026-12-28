@@ -1113,8 +1113,6 @@ internal class MediaServiceHandlerImpl(
             coroutineScope.launch {
                 while (true) {
                     delay(500)
-                    _simpleMediaState.value =
-                        SimpleMediaState.Loading(player.bufferedPercentage, player.duration)
                     val current = nowPlayingState.value.songEntity
                     if (current?.durationSeconds == 0 && player.duration > 0L) {
                         _nowPlayingState.update {
@@ -1126,6 +1124,12 @@ internal class MediaServiceHandlerImpl(
                             )
                         }
                     }
+                    if (player.bufferedPosition > player.currentPosition) {
+                        _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
+                        break
+                    }
+                    _simpleMediaState.value =
+                        SimpleMediaState.Loading(player.bufferedPercentage, player.duration)
                 }
             }
     }
@@ -1155,7 +1159,7 @@ internal class MediaServiceHandlerImpl(
 
             PlayerEvent.PlayPause -> {
                 errorAutoSkipJob?.cancel()
-                if (player.isPlaying) {
+                if (player.isPlaying || (player.playWhenReady && player.playbackState == PlayerConstants.STATE_BUFFERING)) {
                     player.pause()
                     stopProgressUpdate()
                 } else {
@@ -1191,6 +1195,7 @@ internal class MediaServiceHandlerImpl(
             PlayerEvent.Stop -> {
                 errorAutoSkipJob?.cancel()
                 stopProgressUpdate()
+                stopBufferedUpdate()
                 player.stop()
                 _nowPlayingState.value = NowPlayingTrackState.initial()
             }
@@ -3074,16 +3079,19 @@ internal class MediaServiceHandlerImpl(
             }
         when (playbackState) {
             PlayerConstants.STATE_IDLE -> {
+                stopBufferedUpdate()
                 _simpleMediaState.value = SimpleMediaState.Initial
                 Logger.d(TAG, "onPlaybackStateChanged: Idle")
             }
 
             PlayerConstants.STATE_ENDED -> {
+                stopBufferedUpdate()
                 _simpleMediaState.value = SimpleMediaState.Ended
                 Logger.d(TAG, "onPlaybackStateChanged: Ended")
             }
 
             PlayerConstants.STATE_READY -> {
+                stopBufferedUpdate()
                 Logger.d(TAG, "onPlaybackStateChanged: Ready")
                 _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
                 updateNextPreviousTrackAvailability()
@@ -3363,12 +3371,13 @@ internal class MediaServiceHandlerImpl(
      */
     override fun onIsLoadingChanged(isLoading: Boolean) {
         if (isLoading) {
-            startBufferedUpdate()
             // Already holding more than the playhead needs: the stall is nominal, so do not put a
             // spinner over playback that is about to continue.
             if (player.bufferedPosition > player.currentPosition) {
+                stopBufferedUpdate()
                 _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
             } else {
+                startBufferedUpdate()
                 _simpleMediaState.value =
                     SimpleMediaState.Loading(player.bufferedPercentage, player.duration)
             }
