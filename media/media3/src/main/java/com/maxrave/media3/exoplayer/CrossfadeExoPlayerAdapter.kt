@@ -15,6 +15,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -110,6 +111,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     private val audioAttributes: AudioAttributes?,
     private val streamRepository: StreamRepository,
     private val waveformReader: WaveformReader?,
+    private val playerCache: SimpleCache? = null,
     private val playerFactoryOverride: ((mediaId: String?) -> PlayerWithFilter)? = null,
     private val outputBridgeOverride: AudioOutputBridge? = null,
     private val focusBridgeOverride: AudioFocusBridge? = null,
@@ -123,6 +125,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         audioAttributes: AudioAttributes,
         streamRepository: StreamRepository,
         waveformReader: WaveformReader,
+        playerCache: SimpleCache? = null,
     ) : this(
         context = context,
         coroutineScope = coroutineScope,
@@ -131,6 +134,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         audioAttributes = audioAttributes,
         streamRepository = streamRepository,
         waveformReader = waveformReader,
+        playerCache = playerCache,
         playerFactoryOverride = null,
         outputBridgeOverride = null,
         focusBridgeOverride = null,
@@ -497,6 +501,22 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     private var retryCount = 0
     private var retryVideoId: String? = null
     private val maxRetryCount = 3
+
+    // Mid-song buffering stall watchdog (> 8 s stuck in STATE_BUFFERING with 0 progress while online)
+    private val bufferingStallWatchdog = BufferingStallWatchdog()
+
+    private fun evictPartialPlayerCacheSpans(videoId: String) {
+        val cache = playerCache ?: return
+        runCatching {
+            if (cache.getCachedSpans(videoId).isNotEmpty()) {
+                cache.removeResource(videoId)
+            }
+            val videoKey = "${MERGING_DATA_TYPE.VIDEO}$videoId"
+            if (cache.getCachedSpans(videoKey).isNotEmpty()) {
+                cache.removeResource(videoKey)
+            }
+        }
+    }
 
     private data class PendingNetworkResume(
         val videoId: String,
@@ -1531,6 +1551,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     }
 
     override fun clearMediaItems() {
+        bufferingStallWatchdog.reset()
         loadSeq.incrementAndGet()
         currentLoadJob?.cancel()
         currentLoadJob = null
@@ -1964,6 +1985,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     // ========== Release Resources ==========
 
     override fun release() {
+        bufferingStallWatchdog.reset()
         clearPendingNetworkResume()
         eightDOrbit.setPlaying(false)
         AudioVisualizerBus.reset()
@@ -3794,6 +3816,68 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                         if (hasNextMediaItem()) {
                                             val nextIndex = getNextMediaItemIndex()
                                             triggerCrossfadeTransition(nextIndex)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Mid-song buffering stall watchdog: recover automatically if playback
+                            // freezes in STATE_BUFFERING for > 8s with zero position progress while online.
+                            if (!isCrossfading && !isCastActive) {
+                                val currentVideoId =
+                                    synchronized(playlistLock) {
+                                        playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
+                                    }
+                                val isEligibleState =
+                                    internalState == InternalState.PLAYING ||
+                                        (internalState == InternalState.PREPARING && cachedPosition > 0L)
+                                val posForWatchdog =
+                                    player.currentPosition.takeIf { it >= 0L } ?: cachedPosition
+                                val recovery =
+                                    bufferingStallWatchdog.check(
+                                        videoId = currentVideoId,
+                                        isEligibleState = isEligibleState,
+                                        isBuffering = player.playbackState == Player.STATE_BUFFERING,
+                                        playWhenReady = player.playWhenReady && internalPlayWhenReady,
+                                        isOnline = isDeviceOnline(),
+                                        positionMs = posForWatchdog,
+                                        nowElapsedMs = System.nanoTime() / 1_000_000L,
+                                    )
+                                if (recovery != null) {
+                                    val expectedSeq = loadSeq.get()
+                                    val resumePos = maxOf(recovery.resumePositionMs, cachedPosition).coerceAtLeast(0L)
+                                    Logger.w(
+                                        TAG,
+                                        "Mid-song buffering stall watchdog triggered " +
+                                            "(${recovery.attempt}/${BufferingStallWatchdog.DEFAULT_MAX_RECOVERIES_PER_TRACK}) " +
+                                            "for ${recovery.videoId} at ${resumePos}ms; reloading",
+                                    )
+                                    coroutineScope.launch {
+                                        try {
+                                            val targetIndex =
+                                                synchronized(playlistLock) {
+                                                    if (shouldProceedWithDelayedRetry(
+                                                            capturedLoadSeq = expectedSeq,
+                                                            currentLoadSeq = loadSeq.get(),
+                                                            expectedVideoId = recovery.videoId,
+                                                            currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId,
+                                                        )
+                                                    ) {
+                                                        localCurrentMediaItemIndex
+                                                    } else {
+                                                        -1
+                                                    }
+                                                }
+                                            if (targetIndex < 0) return@launch
+                                            streamRepository.invalidateFormat(recovery.videoId)
+                                            streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}${recovery.videoId}")
+                                            com.maxrave.domain.data.player.HeadChunkCache.clear()
+                                            evictPartialPlayerCacheSpans(recovery.videoId)
+                                            precachedPlayers.remove(recovery.videoId)?.player?.release()
+                                            loadAndPlayTrackInternal(targetIndex, resumePos, shouldPlay = true)
+                                        } catch (e: Exception) {
+                                            if (e is CancellationException) throw e
+                                            Logger.e(TAG, "Stall watchdog recovery failed: ${e.message}", e)
                                         }
                                     }
                                 }

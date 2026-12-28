@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::EngineState;
 
 const VISITOR_TTL_SECS: u64 = 1800; // 30 min
-const HEAD_PREWARM_BYTES: usize = 128 * 1024; // 128 KiB byte-0 verified head chunk
+pub const DEFAULT_HEAD_PREWARM_BYTES: usize = 256 * 1024; // 256 KiB byte-0 verified head chunk (SIM 03 winner: 7043 KiB/s)
 
 #[derive(Clone, Copy)]
 pub struct YtClientProfile {
@@ -280,15 +280,17 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     }
 }
 
-/// Verifies byte 0 of `url` with an HTTP Range request (`bytes=0-131071`) and immediately caches
+/// Verifies byte 0 of `url` with an HTTP Range request (`bytes=0-(head_bytes-1)`) and immediately caches
 /// the verified head bytes into the native Rust RAM cache (`EngineState`) so playback starts in <1ms!
 fn verify_and_prewarm_head(
     engine: &EngineState,
     url: &str,
     user_agent: &str,
     known_total: Option<u64>,
+    head_bytes: usize,
 ) -> Result<usize, String> {
-    let range_hdr = format!("bytes=0-{}", HEAD_PREWARM_BYTES - 1);
+    let cap = head_bytes.max(16 * 1024).min(1024 * 1024);
+    let range_hdr = format!("bytes=0-{}", cap - 1);
     let resp = YT_AGENT
         .get(url)
         .set("User-Agent", user_agent)
@@ -318,9 +320,9 @@ fn verify_and_prewarm_head(
                 None
             }
         });
-    let mut buf = Vec::with_capacity(HEAD_PREWARM_BYTES);
+    let mut buf = Vec::with_capacity(cap);
     resp.into_reader()
-        .take(HEAD_PREWARM_BYTES as u64)
+        .take(cap as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("READ_ERR({})", e))?;
     if buf.len() < 512 {
@@ -337,6 +339,7 @@ fn verify_and_prewarm_head(
     Ok(n)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_single_client(
     engine: &EngineState,
     client: &YtClientProfile,
@@ -346,6 +349,7 @@ fn try_single_client(
     hl: &str,
     won_flag: &AtomicBool,
     t0: Instant,
+    head_bytes: usize,
 ) -> Result<RacedRaceOutcome, String> {
     if won_flag.load(Ordering::Acquire) {
         return Err(format!("{}=CANCELLED", client.label));
@@ -558,7 +562,13 @@ fn try_single_client(
         if won_flag.load(Ordering::Acquire) {
             return Err(format!("{}=CANCELLED", client.label));
         }
-        match verify_and_prewarm_head(engine, &cand.url, client.user_agent, cand.content_length) {
+        match verify_and_prewarm_head(
+            engine,
+            &cand.url,
+            client.user_agent,
+            cand.content_length,
+            head_bytes,
+        ) {
             Ok(cached_bytes) => {
                 return Ok(RacedRaceOutcome {
                     ok: true,
@@ -591,6 +601,7 @@ fn try_single_client(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn race_client_slice(
     engine: &Arc<EngineState>,
     clients: &[YtClientProfile],
@@ -600,6 +611,7 @@ fn race_client_slice(
     hl: &str,
     t0: Instant,
     deadline: Instant,
+    head_bytes: usize,
     diagnostics: &mut Vec<String>,
 ) -> Option<RacedRaceOutcome> {
     if clients.is_empty() {
@@ -629,6 +641,7 @@ fn race_client_slice(
                     &hl_s,
                     &won_i,
                     t0,
+                    head_bytes,
                 );
                 let _ = tx_i.send(res);
             });
@@ -664,7 +677,7 @@ fn race_client_slice(
 
 /// Races primary YouTube InnerTube player clients simultaneously in native Rust OS threads.
 /// The FIRST primary client whose audio stream passes real byte-0 HTTP 200/206 verification
-/// (and caches its 128 KiB head chunk into native Rust RAM) immediately wins and returns!
+/// (and caches its head chunk into native Rust RAM) immediately wins and returns!
 /// Clients marked `fallback_only` (e.g. IOS, which hits PO-token 403 cutoffs mid-stream) are
 /// only tried if all primary clients fail.
 pub fn race_youtube_players(
@@ -673,6 +686,24 @@ pub fn race_youtube_players(
     gl: &str,
     hl: &str,
     timeout_ms: u64,
+) -> RacedRaceOutcome {
+    race_youtube_players_with_head_bytes(
+        engine,
+        video_id,
+        gl,
+        hl,
+        timeout_ms,
+        DEFAULT_HEAD_PREWARM_BYTES,
+    )
+}
+
+pub fn race_youtube_players_with_head_bytes(
+    engine: &Arc<EngineState>,
+    video_id: &str,
+    gl: &str,
+    hl: &str,
+    timeout_ms: u64,
+    head_bytes: usize,
 ) -> RacedRaceOutcome {
     let t0 = Instant::now();
     let visitor = get_or_fetch_visitor_data();
@@ -693,6 +724,7 @@ pub fn race_youtube_players(
         hl,
         t0,
         deadline,
+        head_bytes,
         &mut diagnostics,
     ) {
         return winner;
@@ -713,6 +745,7 @@ pub fn race_youtube_players(
             hl,
             t0,
             deadline,
+            head_bytes,
             &mut diagnostics,
         ) {
             return winner;
@@ -782,6 +815,7 @@ pub fn diagnose_all_clients(
                 &hl_s,
                 &flag,
                 t0,
+                DEFAULT_HEAD_PREWARM_BYTES,
             );
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let mapped = res.map(|o| (o.best_audio_itag, o.head_cached_bytes, o.streams.len(), o.is_live));
@@ -797,6 +831,86 @@ pub fn diagnose_all_clients(
         .into_iter()
         .filter_map(|h| h.join().ok())
         .collect()
+}
+
+/// Diagnostic helper: tests a single client for full multi-MB tail streaming (up to `target_bytes`).
+pub fn probe_client_tail(
+    engine: &Arc<EngineState>,
+    client: &YtClientProfile,
+    video_id: &str,
+    visitor: Option<&str>,
+    gl: &str,
+    hl: &str,
+    target_bytes: usize,
+) -> String {
+    let t0 = Instant::now();
+    let flag = AtomicBool::new(false);
+    let out = match try_single_client(
+        engine,
+        client,
+        video_id,
+        visitor,
+        gl,
+        hl,
+        &flag,
+        t0,
+        DEFAULT_HEAD_PREWARM_BYTES,
+    ) {
+        Ok(o) => o,
+        Err(e) => return format!("RACE_ERR: {}", e),
+    };
+    let mut cursor: u64 = out.head_cached_bytes as u64;
+    let total_goal = out
+        .streams
+        .iter()
+        .find(|s| s.itag == out.best_audio_itag)
+        .and_then(|s| s.content_length)
+        .map(|cl| cl.min(target_bytes as u64))
+        .unwrap_or(target_bytes as u64);
+    let mut chunks = 0usize;
+    while cursor < total_goal {
+        let end = (cursor + 512 * 1024 - 1).min(total_goal - 1);
+        let rng = format!("bytes={}-{}", cursor, end);
+        match YT_AGENT
+            .get(&out.best_audio_url)
+            .set("User-Agent", &out.user_agent)
+            .set("Range", &rng)
+            .call()
+        {
+            Ok(r) => {
+                let st = r.status();
+                let mut buf = Vec::new();
+                let read_res = r.into_reader().read_to_end(&mut buf);
+                chunks += 1;
+                cursor += buf.len() as u64;
+                if read_res.is_err() || buf.is_empty() {
+                    return format!(
+                        "itag={} STOPPED at {} B / {} B after {} chunks (HTTP {}, read={:?})",
+                        out.best_audio_itag, cursor, total_goal, chunks, st, read_res
+                    );
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return format!(
+                    "itag={} HTTP {} at byte {} / {} B (chunks={})",
+                    out.best_audio_itag, code, cursor, total_goal, chunks
+                );
+            }
+            Err(e) => {
+                return format!(
+                    "itag={} NET_ERR at byte {}: {}",
+                    out.best_audio_itag, cursor, e
+                );
+            }
+        }
+    }
+    format!(
+        "OK itag={} streamed {} KiB in {} ms ({} chunks)",
+        out.best_audio_itag,
+        cursor / 1024,
+        t0.elapsed().as_millis(),
+        chunks
+    )
 }
 
 #[cfg(test)]

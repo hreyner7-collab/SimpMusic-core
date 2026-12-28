@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,8 @@ const MAX_TARGETS: usize = 128;
 const MAX_INFLIGHT_PREWARMS: usize = 6;
 const DEFAULT_PREWARM_BYTES: usize = 256 * 1024; // 256 KiB head chunk
 const STREAM_BUF_SIZE: usize = 32 * 1024;
-const TAIL_CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MiB windowed upstream tail chunks
+const DEFAULT_TAIL_CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MiB windowed upstream tail chunks (SIM 02 winner: 6240 KiB/s)
+const DEFAULT_PREFETCH_QUEUE_CHUNKS: usize = 32; // 32 * 32 KiB = 1 MiB bounded lookahead (SIM 04 winner: 6927 KiB/s)
 const MAX_TAIL_RETRIES: u32 = 5;
 
 #[derive(Clone)]
@@ -113,6 +114,7 @@ impl HeadCache {
 struct ProxyTarget {
     upstream_url: String,
     user_agent: String,
+    video_id: Option<String>,
 }
 
 struct TargetTable {
@@ -143,6 +145,15 @@ impl TargetTable {
     fn get(&self, id: &str) -> Option<ProxyTarget> {
         self.map.get(id).cloned()
     }
+
+    fn update_url(&mut self, id: &str, new_url: String, new_ua: String) {
+        if let Some(entry) = self.map.get_mut(id) {
+            entry.upstream_url = new_url;
+            if !new_ua.is_empty() {
+                entry.user_agent = new_ua;
+            }
+        }
+    }
 }
 
 pub struct EngineState {
@@ -156,11 +167,16 @@ pub struct EngineState {
     port: AtomicU64,
     started: AtomicBool,
     start_lock: Mutex<()>,
+    tail_chunk_size: AtomicU64,
+    eager_prefetch: AtomicBool,
+    prefetch_queue_chunks: AtomicUsize,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     requests_served: AtomicU64,
     tail_retries: AtomicU64,
     tail_errors: AtomicU64,
+    url_reraces: AtomicU64,
+    last_tail_error: Mutex<String>,
 }
 
 static ENGINE: Lazy<Arc<EngineState>> = Lazy::new(|| Arc::new(EngineState::new()));
@@ -201,12 +217,68 @@ impl EngineState {
             port: AtomicU64::new(0),
             started: AtomicBool::new(false),
             start_lock: Mutex::new(()),
+            tail_chunk_size: AtomicU64::new(DEFAULT_TAIL_CHUNK_SIZE),
+            eager_prefetch: AtomicBool::new(true),
+            prefetch_queue_chunks: AtomicUsize::new(DEFAULT_PREFETCH_QUEUE_CHUNKS),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             requests_served: AtomicU64::new(0),
             tail_retries: AtomicU64::new(0),
             tail_errors: AtomicU64::new(0),
+            url_reraces: AtomicU64::new(0),
+            last_tail_error: Mutex::new(String::new()),
         }
+    }
+
+    pub fn last_tail_error(&self) -> String {
+        self.last_tail_error
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    fn record_tail_error(&self, msg: String) {
+        self.tail_errors.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.last_tail_error.lock() {
+            *guard = msg;
+        }
+    }
+
+    pub fn set_tail_chunk_size(&self, bytes: u64) {
+        self.tail_chunk_size
+            .store(bytes.clamp(64 * 1024, 4 * 1024 * 1024), Ordering::Release);
+    }
+
+    pub fn tail_chunk_size(&self) -> u64 {
+        self.tail_chunk_size.load(Ordering::Acquire)
+    }
+
+    pub fn set_eager_prefetch(&self, enabled: bool) {
+        self.eager_prefetch.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_prefetch_queue_chunks(&self, chunks: usize) {
+        self.prefetch_queue_chunks
+            .store(chunks.clamp(4, 64), Ordering::Release);
+    }
+
+    pub fn tail_retries_count(&self) -> u64 {
+        self.tail_retries.load(Ordering::Acquire)
+    }
+
+    pub fn tail_errors_count(&self) -> u64 {
+        self.tail_errors.load(Ordering::Acquire)
+    }
+
+    pub fn url_reraces_count(&self) -> u64 {
+        self.url_reraces.load(Ordering::Acquire)
+    }
+
+    pub fn cache_usage(&self) -> (usize, usize) {
+        self.cache
+            .read()
+            .map(|c| (c.map.len(), c.total_bytes))
+            .unwrap_or((0, 0))
     }
 
     pub fn ensure_proxy_started(self: &Arc<Self>) -> Result<u16, String> {
@@ -249,6 +321,15 @@ impl EngineState {
     }
 
     pub fn wrap_url(self: &Arc<Self>, upstream_url: &str, user_agent: &str) -> String {
+        self.wrap_url_with_video_id(upstream_url, user_agent, None)
+    }
+
+    pub fn wrap_url_with_video_id(
+        self: &Arc<Self>,
+        upstream_url: &str,
+        user_agent: &str,
+        video_id: Option<&str>,
+    ) -> String {
         let lower = upstream_url.to_ascii_lowercase();
         if (!lower.starts_with("http://") && !lower.starts_with("https://"))
             || lower.contains(".m3u8")
@@ -269,6 +350,10 @@ impl EngineState {
                 .or_else(|| infer_user_agent_from_url(&clean_url).map(|s| s.to_string()))
                 .unwrap_or_default()
         };
+        let clean_vid = video_id
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string());
         let id = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1).to_string();
         if let Ok(mut table) = self.targets.write() {
             table.insert(
@@ -276,6 +361,7 @@ impl EngineState {
                 ProxyTarget {
                     upstream_url: clean_url,
                     user_agent: eff_ua,
+                    video_id: clean_vid,
                 },
             );
         } else {
@@ -375,7 +461,7 @@ impl EngineState {
             .map(|c| (c.map.len(), c.total_bytes))
             .unwrap_or((0, 0));
         format!(
-            "{{\"port\":{},\"entries\":{},\"cachedBytes\":{},\"hits\":{},\"misses\":{},\"requests\":{},\"tailRetries\":{},\"tailErrors\":{}}}",
+            "{{\"port\":{},\"entries\":{},\"cachedBytes\":{},\"hits\":{},\"misses\":{},\"requests\":{},\"tailRetries\":{},\"tailErrors\":{},\"urlReraces\":{}}}",
             self.port.load(Ordering::Acquire),
             entries,
             total_bytes,
@@ -383,7 +469,8 @@ impl EngineState {
             self.cache_misses.load(Ordering::Acquire),
             self.requests_served.load(Ordering::Acquire),
             self.tail_retries.load(Ordering::Acquire),
-            self.tail_errors.load(Ordering::Acquire)
+            self.tail_errors.load(Ordering::Acquire),
+            self.url_reraces.load(Ordering::Acquire)
         )
     }
 }
@@ -505,6 +592,52 @@ pub fn infer_user_agent_from_url(url: &str) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// Extracts the `itag=` query parameter from a YouTube/googlevideo stream URL.
+pub fn extract_itag_from_url(url: &str) -> Option<i32> {
+    let (_, query) = url.split_once('?')?;
+    let query_part = query.split('#').next().unwrap_or(query);
+    for pair in query_part.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case("itag") {
+                return v.parse::<i32>().ok();
+            }
+        }
+    }
+    None
+}
+
+/// Re-races YouTube InnerTube players for `video_id` when a cached stream URL expires (403/410)
+/// or hits a PO-token mid-stream cutoff, invalidating any poisoned `visitorData` first and
+/// selecting the matching `orig_itag` (or best compatible audio stream).
+fn rerace_expired_url(
+    engine: &Arc<EngineState>,
+    target_id: &str,
+    video_id: &str,
+    orig_itag: Option<i32>,
+) -> Option<(String, String)> {
+    engine.url_reraces.fetch_add(1, Ordering::Relaxed);
+    youtube_race::invalidate_visitor_data();
+    let outcome = youtube_race::race_youtube_players(engine, video_id, "GB", "en", 5000);
+    if !outcome.ok || outcome.best_audio_url.is_empty() {
+        return None;
+    }
+    let chosen_url = orig_itag
+        .and_then(|want| {
+            outcome
+                .streams
+                .iter()
+                .find(|s| s.itag == want && !s.url.is_empty())
+                .map(|s| s.url.clone())
+        })
+        .unwrap_or(outcome.best_audio_url);
+    let clean = strip_range_query_param(&chosen_url);
+    let ua = outcome.user_agent;
+    if let Ok(mut table) = engine.targets.write() {
+        table.update_url(target_id, clean.clone(), ua.clone());
+    }
+    Some((clean, ua))
 }
 
 fn build_fresh_agent() -> ureq::Agent {
@@ -636,6 +769,7 @@ fn handle_client(engine: Arc<EngineState>, mut stream: TcpStream) {
             let _ = serve_from_head_and_upstream(
                 &engine,
                 &method,
+                target_id,
                 &target,
                 &head,
                 parsed_range.is_some(),
@@ -648,27 +782,42 @@ fn handle_client(engine: Arc<EngineState>, mut stream: TcpStream) {
     }
 
     engine.cache_misses.fetch_add(1, Ordering::Relaxed);
-    let _ = serve_upstream_direct(&engine, &method, &target, range_header.as_deref(), &mut stream);
+    let _ = serve_upstream_direct(
+        &engine,
+        &method,
+        target_id,
+        &target,
+        range_header.as_deref(),
+        &mut stream,
+    );
 }
 
-/// Streams bytes `[start_offset ..= end_offset]` (or `[start_offset .. EOF]` when `end_offset` is `None`)
-/// from upstream to `stream` with:
-/// - 2 MiB windowed Range requests (avoids YouTube/googlevideo long-range throttling)
+/// Core resumable upstream range fetcher that streams bytes `[start_offset ..= end_offset]`
+/// (or `[start_offset .. EOF]` when `end_offset` is `None`) into `emit`.
+/// - Windowed Range requests (configurable via `engine.tail_chunk_size()`)
 /// - Automatic resume from exact `cursor` on stale pooled connections, transport errors, 5xx, or premature EOF
 /// - Fresh unpooled TLS connection on any retry so dead keep-alive sockets are never reused
-/// - Client-matched `User-Agent` fallback on HTTP 403
+/// - Client-matched `User-Agent` fallback + chunk shrink + `&range=` fallback on HTTP 403
+/// - Self-healing expired-URL re-race via `youtube_race::race_youtube_players` on unrecoverable 403/410 when `video_id` is set
 /// - Safe byte-skip alignment if upstream responds with HTTP 200 instead of 206
-/// - Immediate abort (no retry) if writing to the local player socket fails (skip/seek/stop)
-fn stream_upstream_range(
-    engine: &EngineState,
+/// - Immediate abort (no retry) if `cancel` is set or `emit` fails (e.g. player disconnected/skipped)
+#[allow(clippy::too_many_arguments)]
+fn stream_upstream_to_sink<F>(
+    engine: &Arc<EngineState>,
+    target_id: &str,
     target: &ProxyTarget,
     head_ua: Option<&str>,
     start_offset: u64,
     end_offset: Option<u64>,
-    stream: &mut TcpStream,
-) -> std::io::Result<()> {
-    let clean_url = strip_range_query_param(&target.upstream_url);
-    let inferred_ua = infer_user_agent_from_url(&clean_url);
+    cancel: Option<&AtomicBool>,
+    mut emit: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&[u8]) -> std::io::Result<()>,
+{
+    let mut clean_url = strip_range_query_param(&target.upstream_url);
+    let orig_itag = extract_itag_from_url(&clean_url);
+    let mut inferred_ua = infer_user_agent_from_url(&clean_url);
     let mut active_ua = if !target.user_agent.is_empty() {
         target.user_agent.clone()
     } else if let Some(hua) = head_ua.filter(|s| !s.is_empty()) {
@@ -677,14 +826,21 @@ fn stream_upstream_range(
         inferred_ua.unwrap_or("").to_string()
     };
     let mut tried_fallback_ua = false;
+    let mut url_rerace_attempts: u32 = 0;
+    const MAX_URL_RERACES: u32 = 3;
 
     let mut cursor = start_offset;
     let mut consecutive_failures: u32 = 0;
-    let mut chunk_size: u64 = TAIL_CHUNK_SIZE;
+    let mut chunk_size: u64 = engine.tail_chunk_size();
     let mut use_query_range = false;
-    let is_googlevideo = clean_url.to_ascii_lowercase().contains("googlevideo.com");
+    let mut is_googlevideo = clean_url.to_ascii_lowercase().contains("googlevideo.com");
+
+    let is_cancelled = || cancel.map_or(false, |c| c.load(Ordering::Acquire));
 
     while end_offset.map_or(true, |end| cursor <= end) {
+        if is_cancelled() {
+            return Ok(());
+        }
         let chunk_start = cursor;
         let chunk_end = match end_offset {
             Some(end) => end.min(cursor.saturating_add(chunk_size - 1)),
@@ -716,8 +872,36 @@ fn stream_upstream_range(
         let resp = match req.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(416, _)) if end_offset.is_none() => {
-                stream.flush()?;
                 return Ok(());
+            }
+            Err(ureq::Error::Status(410, _)) => {
+                if url_rerace_attempts < MAX_URL_RERACES {
+                    if let Some(ref vid) = target.video_id {
+                        url_rerace_attempts += 1;
+                        if let Some((new_url, new_ua)) =
+                            rerace_expired_url(engine, target_id, vid, orig_itag)
+                        {
+                            clean_url = new_url;
+                            inferred_ua = infer_user_agent_from_url(&clean_url);
+                            active_ua = new_ua;
+                            tried_fallback_ua = false;
+                            use_query_range = false;
+                            chunk_size = engine.tail_chunk_size();
+                            is_googlevideo =
+                                clean_url.to_ascii_lowercase().contains("googlevideo.com");
+                            consecutive_failures = 0;
+                            engine.tail_retries.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
+                engine.remove_head(&target.upstream_url);
+                let msg = format!("HTTP 410 Gone at cursor={} url_len={}", cursor, clean_url.len());
+                engine.record_tail_error(msg.clone());
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                ));
             }
             Err(ureq::Error::Status(403, _)) => {
                 if !tried_fallback_ua {
@@ -734,31 +918,57 @@ fn stream_upstream_range(
                 }
                 // Some googlevideo.com edge nodes reject large Range spans with 403 while
                 // accepting 256-512 KiB chunks or native `&range=start-end` query params.
-                if chunk_size > 256 * 1024 {
+                if is_googlevideo && chunk_size > 256 * 1024 {
                     chunk_size = 256 * 1024;
                     consecutive_failures += 1;
                     engine.tail_retries.fetch_add(1, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(120));
+                    thread::sleep(Duration::from_millis(80));
                     continue;
                 }
                 if is_googlevideo && !use_query_range {
                     use_query_range = true;
                     consecutive_failures += 1;
                     engine.tail_retries.fetch_add(1, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(150));
+                    thread::sleep(Duration::from_millis(100));
                     continue;
+                }
+                // Unrecoverable 403 on expired URL or PO-token bucketed visitorData:
+                // self-heal via fresh visitorData + live YouTube re-race if video_id is known!
+                if url_rerace_attempts < MAX_URL_RERACES {
+                    if let Some(ref vid) = target.video_id {
+                        url_rerace_attempts += 1;
+                        if let Some((new_url, new_ua)) =
+                            rerace_expired_url(engine, target_id, vid, orig_itag)
+                        {
+                            clean_url = new_url;
+                            inferred_ua = infer_user_agent_from_url(&clean_url);
+                            active_ua = new_ua;
+                            tried_fallback_ua = false;
+                            use_query_range = false;
+                            chunk_size = engine.tail_chunk_size();
+                            is_googlevideo =
+                                clean_url.to_ascii_lowercase().contains("googlevideo.com");
+                            consecutive_failures = 0;
+                            engine.tail_retries.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
                 }
                 consecutive_failures += 1;
                 if consecutive_failures <= MAX_TAIL_RETRIES {
                     engine.tail_retries.fetch_add(1, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(200 * consecutive_failures as u64));
+                    thread::sleep(Duration::from_millis(150 * consecutive_failures as u64));
                     continue;
                 }
                 engine.remove_head(&target.upstream_url);
-                engine.tail_errors.fetch_add(1, Ordering::Relaxed);
+                let msg = format!(
+                    "HTTP 403 at cursor={} chunk_size={} qrange={} reraces={}",
+                    cursor, chunk_size, use_query_range, url_rerace_attempts
+                );
+                engine.record_tail_error(msg.clone());
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "Upstream tail returned HTTP 403",
+                    msg,
                 ));
             }
             Err(ureq::Error::Status(code, _))
@@ -860,6 +1070,9 @@ fn stream_upstream_range(
         let mut chunk_forwarded: u64 = 0;
 
         loop {
+            if is_cancelled() {
+                return Ok(());
+            }
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -884,15 +1097,14 @@ fn stream_upstream_range(
                     }
                     let slice = &buf[slice_start..slice_end];
                     if !slice.is_empty() {
-                        // Write error here means local client (mpv/ExoPlayer) closed the socket.
-                        // Propagate immediately; do NOT retry.
-                        stream.write_all(slice)?;
+                        // Emit error here means local client (mpv/ExoPlayer) closed the socket
+                        // or channel receiver dropped. Propagate immediately; do NOT retry.
+                        emit(slice)?;
                         cursor += slice.len() as u64;
                         chunk_forwarded += slice.len() as u64;
                         consecutive_failures = 0;
                     }
                     if end_offset.map_or(false, |end| cursor > end) {
-                        stream.flush()?;
                         return Ok(());
                     }
                 }
@@ -904,8 +1116,6 @@ fn stream_upstream_range(
                 }
             }
         }
-
-        let _ = stream.flush();
 
         if let Some(end) = end_offset {
             if cursor > end {
@@ -926,13 +1136,11 @@ fn stream_upstream_range(
                     }
                     continue;
                 }
-                engine.tail_errors.fetch_add(1, Ordering::Relaxed);
+                let msg = format!("Upstream tail truncated at cursor={} (chunk_end={} read_failed={})", cursor, chunk_end, read_failed);
+                engine.record_tail_error(msg.clone());
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "Upstream tail truncated at byte {} (expected end {})",
-                        cursor, end
-                    ),
+                    msg,
                 ));
             }
         } else {
@@ -964,13 +1172,95 @@ fn stream_upstream_range(
         }
     }
 
-    stream.flush()
+    Ok(())
+}
+
+fn stream_upstream_range(
+    engine: &Arc<EngineState>,
+    target_id: &str,
+    target: &ProxyTarget,
+    head_ua: Option<&str>,
+    start_offset: u64,
+    end_offset: Option<u64>,
+    stream: &mut TcpStream,
+) -> std::io::Result<()> {
+    let res = stream_upstream_to_sink(
+        engine,
+        target_id,
+        target,
+        head_ua,
+        start_offset,
+        end_offset,
+        None,
+        |slice| stream.write_all(slice),
+    );
+    let _ = stream.flush();
+    res
+}
+
+/// Spawns a background producer thread that opens the upstream tail (`bytes=start_offset-`)
+/// IMMEDIATELY and streams 32 KiB chunks into a bounded `mpsc::sync_channel` lookahead buffer
+/// while the caller is still flushing the RAM head chunk to the player.
+fn spawn_eager_tail_prefetch(
+    engine: &Arc<EngineState>,
+    target_id: &str,
+    target: &ProxyTarget,
+    head_ua: Option<&str>,
+    start_offset: u64,
+    end_offset: Option<u64>,
+) -> (
+    mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    Arc<AtomicBool>,
+) {
+    let queue_cap = engine.prefetch_queue_chunks.load(Ordering::Acquire).max(4);
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(queue_cap);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let eng_bg = Arc::clone(engine);
+    let tid_bg = target_id.to_string();
+    let target_bg = target.clone();
+    let hua_bg = head_ua.map(|s| s.to_string());
+
+    let spawn_res = thread::Builder::new()
+        .name("simpmusic-rs-tail-prefetch".to_string())
+        .spawn(move || {
+            let tx_err = tx.clone();
+            let res = stream_upstream_to_sink(
+                &eng_bg,
+                &tid_bg,
+                &target_bg,
+                hua_bg.as_deref(),
+                start_offset,
+                end_offset,
+                Some(&cancel_bg),
+                move |slice| {
+                    tx.send(Ok(slice.to_vec())).map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "prefetch receiver dropped")
+                    })
+                },
+            );
+            if let Err(e) = res {
+                if !cancel_bg.load(Ordering::Acquire) {
+                    let _ = tx_err.send(Err(e));
+                }
+            }
+        });
+
+    if let Err(e) = spawn_res {
+        // Fallback if OS thread spawn fails: return error on channel
+        let (etx, erx) = mpsc::sync_channel(1);
+        let _ = etx.send(Err(e));
+        return (erx, cancel);
+    }
+
+    (rx, cancel)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn serve_from_head_and_upstream(
-    engine: &EngineState,
+    engine: &Arc<EngineState>,
     method: &str,
+    target_id: &str,
     target: &ProxyTarget,
     head: &HeadEntry,
     has_range: bool,
@@ -979,6 +1269,8 @@ fn serve_from_head_and_upstream(
     stream: &mut TcpStream,
 ) -> std::io::Result<()> {
     let head_len = head.bytes.len() as u64;
+    let eager = engine.eager_prefetch.load(Ordering::Acquire);
+
     if let Some(total) = head.total_len {
         if req_start >= total {
             let hdr = format!(
@@ -997,6 +1289,24 @@ fn serve_from_head_and_upstream(
             stream.write_all(hdr.as_bytes())?;
             return stream.flush();
         }
+
+        // 0. EAGER PARALLEL TAIL PREFETCH: for GET requests extending past head_len,
+        // spawn the upstream tail producer thread BEFORE flushing the RAM head so
+        // the YouTube tail is ALREADY open & buffering in RAM when byte head_len is reached!
+        let needs_tail = method == "GET" && eff_end >= head_len;
+        let prefetch = if needs_tail && eager {
+            Some(spawn_eager_tail_prefetch(
+                engine,
+                target_id,
+                target,
+                head.user_agent.as_deref(),
+                head_len,
+                Some(eff_end),
+            ))
+        } else {
+            None
+        };
+
         let resp_len = eff_end - req_start + 1;
         let hdr = if has_range {
             format!(
@@ -1009,72 +1319,155 @@ fn serve_from_head_and_upstream(
                 head.content_type, resp_len
             )
         };
-        stream.write_all(hdr.as_bytes())?;
+        if let Err(e) = stream.write_all(hdr.as_bytes()) {
+            if let Some((_, cancel)) = prefetch {
+                cancel.store(true, Ordering::Release);
+            }
+            return Err(e);
+        }
         if method == "HEAD" {
             return stream.flush();
         }
 
-        // 1. Instant <0.1ms RAM flush of cached head bytes!
+        // 1. Instant <0.1ms RAM flush of cached head bytes (in parallel with tail prefetch)!
         let head_copy_end = (eff_end + 1).min(head_len) as usize;
         let start_idx = req_start as usize;
         if start_idx < head_copy_end {
-            stream.write_all(&head.bytes[start_idx..head_copy_end])?;
-            stream.flush()?;
+            if let Err(e) = stream
+                .write_all(&head.bytes[start_idx..head_copy_end])
+                .and_then(|_| stream.flush())
+            {
+                if let Some((_, cancel)) = prefetch {
+                    cancel.store(true, Ordering::Release);
+                }
+                return Err(e);
+            }
         }
 
-        // 2. If request continues past head_len, stream tail with resumable chunking & retry!
-        if eff_end >= head_len {
-            return stream_upstream_range(
-                engine,
-                target,
-                head.user_agent.as_deref(),
-                head_len,
-                Some(eff_end),
-                stream,
-            );
+        // 2. Seamlessly drain the pre-buffered tail (or lazy stream if eager is disabled)
+        if needs_tail {
+            if let Some((rx, cancel)) = prefetch {
+                for item in rx {
+                    match item {
+                        Ok(chunk) => {
+                            if let Err(e) = stream.write_all(&chunk) {
+                                cancel.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => {
+                            cancel.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    }
+                }
+                return stream.flush();
+            } else {
+                return stream_upstream_range(
+                    engine,
+                    target_id,
+                    target,
+                    head.user_agent.as_deref(),
+                    head_len,
+                    Some(eff_end),
+                    stream,
+                );
+            }
         }
         return Ok(());
     }
 
-    // Unknown total length: send without Content-Length and stream head + resumable upstream tail.
+    // Unknown total length: spawn eager prefetch immediately, send headers + RAM head, then drain tail.
+    let needs_tail = method == "GET" && req_end.map_or(true, |e| e >= head_len);
+    let prefetch = if needs_tail && eager {
+        Some(spawn_eager_tail_prefetch(
+            engine,
+            target_id,
+            target,
+            head.user_agent.as_deref(),
+            head_len,
+            req_end,
+        ))
+    } else {
+        None
+    };
+
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
         head.content_type
     );
-    stream.write_all(hdr.as_bytes())?;
+    if let Err(e) = stream.write_all(hdr.as_bytes()) {
+        if let Some((_, cancel)) = prefetch {
+            cancel.store(true, Ordering::Release);
+        }
+        return Err(e);
+    }
     if method == "HEAD" {
         return stream.flush();
     }
     let start_idx = req_start as usize;
     if start_idx < head.bytes.len() {
-        stream.write_all(&head.bytes[start_idx..])?;
-        stream.flush()?;
+        if let Err(e) = stream
+            .write_all(&head.bytes[start_idx..])
+            .and_then(|_| stream.flush())
+        {
+            if let Some((_, cancel)) = prefetch {
+                cancel.store(true, Ordering::Release);
+            }
+            return Err(e);
+        }
     }
-    stream_upstream_range(
-        engine,
-        target,
-        head.user_agent.as_deref(),
-        head_len,
-        req_end,
-        stream,
-    )
+    if needs_tail {
+        if let Some((rx, cancel)) = prefetch {
+            for item in rx {
+                match item {
+                    Ok(chunk) => {
+                        if let Err(e) = stream.write_all(&chunk) {
+                            cancel.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => {
+                        cancel.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                }
+            }
+            return stream.flush();
+        } else {
+            return stream_upstream_range(
+                engine,
+                target_id,
+                target,
+                head.user_agent.as_deref(),
+                head_len,
+                req_end,
+                stream,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn serve_upstream_direct(
-    engine: &EngineState,
+    engine: &Arc<EngineState>,
     method: &str,
+    target_id: &str,
     target: &ProxyTarget,
     range_header: Option<&str>,
     stream: &mut TcpStream,
 ) -> std::io::Result<()> {
-    let clean_url = strip_range_query_param(&target.upstream_url);
-    let inferred_ua = infer_user_agent_from_url(&clean_url);
+    let mut clean_url = strip_range_query_param(&target.upstream_url);
+    let orig_itag = extract_itag_from_url(&clean_url);
+    let mut inferred_ua = infer_user_agent_from_url(&clean_url);
     let mut active_ua = if !target.user_agent.is_empty() {
         target.user_agent.clone()
     } else {
         inferred_ua.unwrap_or("").to_string()
     };
     let mut tried_fallback_ua = false;
+    let mut url_rerace_attempts: u32 = 0;
+    const MAX_URL_RERACES: u32 = 3;
 
     let mut attempt: u32 = 0;
     let resp = loop {
@@ -1106,7 +1499,41 @@ fn serve_upstream_direct(
                     engine.tail_retries.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                if url_rerace_attempts < MAX_URL_RERACES {
+                    if let Some(ref vid) = target.video_id {
+                        url_rerace_attempts += 1;
+                        if let Some((new_url, new_ua)) =
+                            rerace_expired_url(engine, target_id, vid, orig_itag)
+                        {
+                            clean_url = new_url;
+                            inferred_ua = infer_user_agent_from_url(&clean_url);
+                            active_ua = new_ua;
+                            attempt += 1;
+                            engine.tail_retries.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
                 write_simple_error(stream, 403, "Upstream Error");
+                return Ok(());
+            }
+            Err(ureq::Error::Status(code, _))
+                if (code == 403 || code == 410) && url_rerace_attempts < MAX_URL_RERACES =>
+            {
+                if let Some(ref vid) = target.video_id {
+                    url_rerace_attempts += 1;
+                    if let Some((new_url, new_ua)) =
+                        rerace_expired_url(engine, target_id, vid, orig_itag)
+                    {
+                        clean_url = new_url;
+                        inferred_ua = infer_user_agent_from_url(&clean_url);
+                        active_ua = new_ua;
+                        attempt += 1;
+                        engine.tail_retries.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                write_simple_error(stream, code, "Upstream Error");
                 return Ok(());
             }
             Err(ureq::Error::Status(code, _))
@@ -1186,10 +1613,14 @@ fn serve_upstream_direct(
         if (upstream_err || forwarded < exp) && forwarded < exp {
             let resume_start = range_start + forwarded;
             let resume_end = range_start + exp - 1;
+            let mut updated_target = target.clone();
+            updated_target.upstream_url = clean_url;
+            updated_target.user_agent = active_ua.clone();
             engine.tail_retries.fetch_add(1, Ordering::Relaxed);
             return stream_upstream_range(
                 engine,
-                target,
+                target_id,
+                &updated_target,
                 if active_ua.is_empty() { None } else { Some(&active_ua) },
                 resume_start,
                 Some(resume_end),
@@ -1228,6 +1659,28 @@ pub extern "system" fn Java_com_simpmusic_nativeaudio_RustAudioBridge_nativeWrap
     let url = get_jstring(&mut env, upstream_url);
     let ua = get_jstring(&mut env, user_agent);
     let wrapped = ENGINE.wrap_url(&url, &ua);
+    env.new_string(wrapped)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_simpmusic_nativeaudio_RustAudioBridge_nativeWrapUrlWithVideoId(
+    mut env: JNIEnv,
+    _class: JClass,
+    upstream_url: JString,
+    user_agent: JString,
+    video_id: JString,
+) -> jstring {
+    let url = get_jstring(&mut env, upstream_url);
+    let ua = get_jstring(&mut env, user_agent);
+    let vid = get_jstring(&mut env, video_id);
+    let vid_opt = if vid.trim().is_empty() {
+        None
+    } else {
+        Some(vid.as_str())
+    };
+    let wrapped = ENGINE.wrap_url_with_video_id(&url, &ua, vid_opt);
     env.new_string(wrapped)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -1792,5 +2245,105 @@ mod tests {
         resp.into_reader().read_to_end(&mut received).unwrap();
         assert_eq!(received.len(), payload.len());
         assert_eq!(received, *payload);
+    }
+
+    #[test]
+    fn eager_parallel_prefetch_hides_upstream_latency_at_head_boundary() {
+        let engine = Arc::new(EngineState::new());
+        engine.set_eager_prefetch(true);
+        let payload: Arc<Vec<u8>> = Arc::new((0..384 * 1024).map(|i| ((i * 11) % 251) as u8).collect());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let data_srv = Arc::clone(&payload);
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut sock) = incoming else { break };
+                let data = Arc::clone(&data_srv);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(sock.try_clone().unwrap());
+                    let mut range_hdr: Option<String> = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("Range") {
+                                range_hdr = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    // Simulate 80ms upstream TTFB
+                    thread::sleep(Duration::from_millis(80));
+                    let total = data.len() as u64;
+                    let (s, e) = parse_byte_range(range_hdr.as_deref()).unwrap_or((0, None));
+                    let end = e.unwrap_or(total - 1).min(total - 1);
+                    let slice = &data[s as usize..=end as usize];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/webm\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        s, end, total, slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(slice);
+                    let _ = sock.flush();
+                });
+            }
+        });
+
+        let up_url = format!("http://127.0.0.1:{}/slow_ttfb.webm", port);
+        engine.put_head(
+            up_url.clone(),
+            payload[..128 * 1024].to_vec(),
+            Some(payload.len() as u64),
+            "audio/webm".to_string(),
+        );
+        let proxy_url = engine.wrap_url(&up_url, "SimpMusic-Test/1.0");
+        let resp = ureq::get(&proxy_url).call().unwrap();
+        let mut reader = resp.into_reader();
+        let mut head_buf = vec![0u8; 128 * 1024];
+        reader.read_exact(&mut head_buf).unwrap();
+        // Simulate player taking 100ms to decode/consume the 128 KiB head chunk
+        thread::sleep(Duration::from_millis(100));
+        // Now read byte 131,072+ — with eager prefetch it's ALREADY in RAM -> near-0ms!
+        let t_handoff = Instant::now();
+        let mut first_tail = [0u8; 4096];
+        reader.read_exact(&mut first_tail).unwrap();
+        let handoff_ms = t_handoff.elapsed().as_millis();
+        assert!(
+            handoff_ms < 30,
+            "Expected <30ms handoff with eager prefetch (upstream TTFB=80ms), got {}ms",
+            handoff_ms
+        );
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        let mut full = Vec::with_capacity(payload.len());
+        full.extend_from_slice(&head_buf);
+        full.extend_from_slice(&first_tail);
+        full.extend_from_slice(&rest);
+        assert_eq!(full, *payload);
+    }
+
+    #[test]
+    fn extract_itag_and_lru_cache_cap_work() {
+        assert_eq!(
+            extract_itag_from_url("https://rr1---sn.googlevideo.com/videoplayback?c=VISIONOS&itag=251&expire=999"),
+            Some(251)
+        );
+        assert_eq!(extract_itag_from_url("https://example.com/no_itag"), None);
+
+        let engine = Arc::new(EngineState::new());
+        // Insert 80 entries of 256 KiB = 20 MiB -> must stay capped at <= 16 MiB and <= 64 entries
+        for i in 0..80 {
+            engine.put_head(
+                format!("https://example.com/track_{}.webm", i),
+                vec![(i % 251) as u8; 256 * 1024],
+                Some(2_000_000),
+                "audio/webm".to_string(),
+            );
+        }
+        let (entries, total_bytes) = engine.cache_usage();
+        assert!(entries <= MAX_CACHE_ENTRIES);
+        assert!(total_bytes <= MAX_CACHE_TOTAL_BYTES);
     }
 }

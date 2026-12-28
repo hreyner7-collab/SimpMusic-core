@@ -77,6 +77,13 @@ object RustAudioBridge {
     ): String
 
     @JvmStatic
+    private external fun nativeWrapUrlWithVideoId(
+        upstreamUrl: String,
+        userAgent: String,
+        videoId: String,
+    ): String
+
+    @JvmStatic
     private external fun nativePutHead(
         url: String,
         bytes: ByteArray,
@@ -108,9 +115,17 @@ object RustAudioBridge {
     fun wrapUrl(
         upstreamUrl: String,
         userAgent: String,
+        videoId: String? = null,
     ): String? =
         if (isAvailable) {
-            runCatching { nativeWrapUrl(upstreamUrl, userAgent) }.getOrNull()
+            if (!videoId.isNullOrBlank()) {
+                runCatching { nativeWrapUrlWithVideoId(upstreamUrl, userAgent, videoId) }
+                    .getOrElse {
+                        runCatching { nativeWrapUrl(upstreamUrl, userAgent) }.getOrNull()
+                    }
+            } else {
+                runCatching { nativeWrapUrl(upstreamUrl, userAgent) }.getOrNull()
+            }
         } else {
             null
         }

@@ -221,6 +221,7 @@ private val mediaServiceModule =
                 audioAttributes = get(),
                 streamRepository = get(),
                 waveformReader = get(),
+                playerCache = get(named(PLAYER_CACHE)),
             )
         }
 
@@ -299,12 +300,14 @@ private fun provideResolvingDataSourceFactory(
             // See the note above: once per track, not once per chunk.
             if (dataSpec.position == 0L) {
                 coroutineScope.launch(Dispatchers.IO) {
-                    streamRepository.updateFormat(
-                        if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
-                            mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                        } else {
-                            mediaId
-                        },
+                    val isVideo = mediaId.contains(MERGING_DATA_TYPE.VIDEO)
+                    val id = if (isVideo) mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO) else mediaId
+                    runCatching { streamRepository.updateFormat(id) }
+                    preResolveCachedStreamIfNeeded(
+                        id = id,
+                        isVideo = isVideo,
+                        streamRepository = streamRepository,
+                        dataStoreManager = dataStoreManager,
                     )
                 }
             }
@@ -453,6 +456,40 @@ private fun provideResolvingDataSourceFactory(
             throw StreamResolutionFailedException(mediaId)
         }
         return@Factory dataSpecReturn
+    }
+}
+
+/**
+ * Proactively ensures a fresh non-expiring (> 5 min remaining) stream format is resolved in the
+ * background while cached audio plays from `playerCache`, so if later spans are evicted or only
+ * partially cached, the YouTube URL is already warm before the cache boundary is reached.
+ */
+internal suspend fun preResolveCachedStreamIfNeeded(
+    id: String,
+    isVideo: Boolean,
+    streamRepository: StreamRepository,
+    dataStoreManager: DataStoreManager,
+    minRemainingSeconds: Long = 300L,
+) {
+    runCatching {
+        val existing = streamRepository.getNewFormat(id).lastOrNull()
+        val existingUrl = if (isVideo) existing?.videoUrl else existing?.audioUrl
+        val hasFreshFormat =
+            existingUrl != null &&
+                existing != null &&
+                existing.expiredTime > now().plusSeconds(minRemainingSeconds)
+        if (!hasFreshFormat) {
+            Logger.d("Stream", "Pre-resolving fresh stream in background for cached $id (isVideo=$isVideo)")
+            streamRepository
+                .getStream(
+                    dataStoreManager,
+                    id,
+                    isDownloading = false,
+                    isVideo = isVideo,
+                ).lastOrNull()
+        }
+    }.onFailure { e ->
+        Logger.d("Stream", "Background pre-resolve skipped for $id: ${e.message}")
     }
 }
 

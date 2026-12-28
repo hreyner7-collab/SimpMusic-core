@@ -11,14 +11,17 @@ import com.maxrave.domain.data.player.HeadChunkCache
 import com.simpmusic.nativeaudio.RustAudioBridge
 import java.io.EOFException
 import java.io.IOException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 /**
  * Zero-wait [DataSource] that serves the verified initial byte chunk (`0..N`, up to 128 KB)
  * directly from [HeadChunkCache] in RAM at 0 ms latency — allowing Media3's demuxer and audio
  * decoder to begin audio output immediately without opening a second network socket to re-download
- * byte `0` — and lazily opens [upstreamFactory] from `headEnd` onward only after the RAM prefix is
- * consumed.
+ * byte `0` — while eagerly prefetching the tail (`headEnd..`) in parallel on a background thread
+ * (buffering up to 256 KiB in memory) so the RAM-head-to-network handoff completes with 0 ms stall.
  */
 @UnstableApi
 internal interface TailSliceStream {
@@ -46,6 +49,8 @@ internal class HeadChunkStreamSession(
     private val openTailSlice: () -> TailSliceStream,
     private val isNonRetryableClientError: (Throwable) -> Boolean = ::isDefaultNonRetryableClientHttpError,
     private val onBytesTransferred: (Int) -> Unit = {},
+    private val prefetchExecutor: ExecutorService = DEFAULT_PREFETCH_EXECUTOR,
+    private val prefetchBufferBytes: Int = DEFAULT_PREFETCH_BUFFER_BYTES,
 ) {
     private var urlStr: String = ""
     private var headBytes: ByteArray? = null
@@ -55,6 +60,13 @@ internal class HeadChunkStreamSession(
     private var upstreamBytesRemaining: Long = C.LENGTH_UNSET.toLong()
     private var tailReconnects: Int = 0
     private var activeUpstream: TailSliceStream? = null
+
+    private var tailPrefetch: TailPrefetchTask? = null
+    private var prefetchedBytes: ByteArray? = null
+    private var prefetchedOffset: Int = 0
+    private var prefetchedLength: Int = 0
+    private var prefetchedEof: Boolean = false
+    private var prefetchedReadError: IOException? = null
 
     val currentUpstreamUri: Uri?
         get() = activeUpstream?.uri
@@ -68,6 +80,7 @@ internal class HeadChunkStreamSession(
         position: Long,
         requestedLength: Long,
     ): Long {
+        cancelPrefetchAndClearBuffer()
         closeActiveUpstreamQuietly()
         headBytes = null
         urlStr = url
@@ -114,6 +127,29 @@ internal class HeadChunkStreamSession(
                 )
             bytesRemaining = window.resolvedLength
             headEndPos = window.headEndPos
+
+            val extendsPastHead =
+                bytesRemaining == C.LENGTH_UNSET.toLong() || position + bytesRemaining > headEndPos
+            if (extendsPastHead && prefetchBufferBytes > 0) {
+                val tailRequestedLength =
+                    if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+                        C.LENGTH_UNSET.toLong()
+                    } else {
+                        (position + bytesRemaining - headEndPos).coerceAtLeast(0L)
+                    }
+                if (tailRequestedLength == C.LENGTH_UNSET.toLong() || tailRequestedLength > 0L) {
+                    val task =
+                        TailPrefetchTask(
+                            tailStartPos = headEndPos,
+                            tailRequestedLength = tailRequestedLength,
+                            maxBufferBytes = prefetchBufferBytes,
+                            openTailSlice = openTailSlice,
+                            isNonRetryableClientError = isNonRetryableClientError,
+                        )
+                    tailPrefetch = task
+                    task.start(prefetchExecutor)
+                }
+            }
             return window.resolvedLength
         }
 
@@ -157,6 +193,73 @@ internal class HeadChunkStreamSession(
         }
 
         while (true) {
+            if (tailPrefetch != null) {
+                adoptPrefetch()
+                if (bytesRemaining == 0L) {
+                    return C.RESULT_END_OF_INPUT
+                }
+            }
+
+            val pBytes = prefetchedBytes
+            if (pBytes != null && prefetchedOffset < prefetchedLength) {
+                val available = prefetchedLength - prefetchedOffset
+                val maxRead =
+                    if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                        min(length.toLong(), min(available.toLong(), bytesRemaining)).toInt()
+                    } else {
+                        min(length, available)
+                    }
+                if (maxRead <= 0) {
+                    return C.RESULT_END_OF_INPUT
+                }
+                System.arraycopy(pBytes, prefetchedOffset, buffer, offset, maxRead)
+                prefetchedOffset += maxRead
+                if (prefetchedOffset >= prefetchedLength) {
+                    prefetchedBytes = null
+                    prefetchedOffset = 0
+                    prefetchedLength = 0
+                }
+                currentPos += maxRead
+                if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                    bytesRemaining = (bytesRemaining - maxRead).coerceAtLeast(0L)
+                }
+                if (upstreamBytesRemaining != C.LENGTH_UNSET.toLong()) {
+                    upstreamBytesRemaining = (upstreamBytesRemaining - maxRead).coerceAtLeast(0L)
+                }
+                onBytesTransferred(maxRead)
+                return maxRead
+            }
+
+            val deferredReadError = prefetchedReadError
+            if (deferredReadError != null) {
+                prefetchedReadError = null
+                if (canReconnectTail(deferredReadError)) {
+                    closeActiveUpstreamQuietly()
+                    tailReconnects++
+                    continue
+                }
+                evictHead(urlStr)
+                throw deferredReadError
+            }
+
+            if (prefetchedEof) {
+                prefetchedEof = false
+                val truncated =
+                    upstreamBytesRemaining != C.LENGTH_UNSET.toLong() && upstreamBytesRemaining > 0L
+                if (truncated) {
+                    if (tailReconnects < MAX_TAIL_RECONNECTS && urlStr.isNotEmpty()) {
+                        closeActiveUpstreamQuietly()
+                        tailReconnects++
+                        continue
+                    }
+                    evictHead(urlStr)
+                    throw EOFException(
+                        "Upstream tail ended prematurely at $currentPos ($upstreamBytesRemaining bytes remaining)",
+                    )
+                }
+                return C.RESULT_END_OF_INPUT
+            }
+
             val upstream = activeUpstream ?: openTailUpstream()
             val maxRead =
                 if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
@@ -204,6 +307,35 @@ internal class HeadChunkStreamSession(
         }
     }
 
+    @Throws(IOException::class)
+    private fun adoptPrefetch() {
+        val task = tailPrefetch ?: return
+        tailPrefetch = null
+        val result = task.takeOver()
+        result.openError?.let { err ->
+            evictHead(urlStr)
+            throw err
+        }
+        val upstreamLen = result.upstreamOpenedLength
+        upstreamBytesRemaining = upstreamLen
+        if (upstreamLen >= 0L) {
+            bytesRemaining =
+                if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+                    upstreamLen
+                } else {
+                    min(bytesRemaining, upstreamLen)
+                }
+        }
+        activeUpstream = result.upstream
+        if (result.bufferedLength > 0 && result.buffer != null) {
+            prefetchedBytes = result.buffer
+            prefetchedOffset = 0
+            prefetchedLength = result.bufferedLength
+        }
+        prefetchedEof = result.eof
+        prefetchedReadError = result.readError
+    }
+
     private fun openTailUpstream(): TailSliceStream {
         var lastError: IOException? = null
         for (attempt in 1..MAX_TAIL_OPEN_ATTEMPTS) {
@@ -239,6 +371,16 @@ internal class HeadChunkStreamSession(
             urlStr.isNotEmpty() &&
             !isNonRetryableClientError(error)
 
+    private fun cancelPrefetchAndClearBuffer() {
+        tailPrefetch?.cancel()
+        tailPrefetch = null
+        prefetchedBytes = null
+        prefetchedOffset = 0
+        prefetchedLength = 0
+        prefetchedEof = false
+        prefetchedReadError = null
+    }
+
     private fun closeActiveUpstreamQuietly() {
         runCatching { activeUpstream?.close() }
         activeUpstream = null
@@ -252,6 +394,7 @@ internal class HeadChunkStreamSession(
 
     fun close() {
         try {
+            cancelPrefetchAndClearBuffer()
             activeUpstream?.close()
         } finally {
             activeUpstream = null
@@ -262,9 +405,254 @@ internal class HeadChunkStreamSession(
         }
     }
 
+    private class TailPrefetchResult(
+        val upstream: TailSliceStream?,
+        val upstreamOpenedLength: Long,
+        val buffer: ByteArray?,
+        val bufferedLength: Int,
+        val eof: Boolean,
+        val openError: IOException?,
+        val readError: IOException?,
+    )
+
+    private class TailPrefetchTask(
+        private val tailStartPos: Long,
+        private val tailRequestedLength: Long,
+        private val maxBufferBytes: Int,
+        private val openTailSlice: () -> TailSliceStream,
+        private val isNonRetryableClientError: (Throwable) -> Boolean,
+    ) {
+        private val lock = Object()
+        private var workerThread: Thread? = null
+        private var cancelled: Boolean = false
+        private var stopReading: Boolean = false
+        private var done: Boolean = false
+        private var handedOff: Boolean = false
+
+        private var upstream: TailSliceStream? = null
+        private var upstreamOpenedLength: Long = C.LENGTH_UNSET.toLong()
+        private var buffer: ByteArray? = null
+        private var bufferedLength: Int = 0
+        private var eof: Boolean = false
+        private var openError: IOException? = null
+        private var readError: IOException? = null
+
+        fun start(executor: ExecutorService) {
+            try {
+                executor.execute { runPrefetch() }
+            } catch (_: Throwable) {
+                synchronized(lock) {
+                    done = true
+                    lock.notifyAll()
+                }
+            }
+        }
+
+        private fun runPrefetch() {
+            synchronized(lock) {
+                if (cancelled) {
+                    done = true
+                    lock.notifyAll()
+                    return
+                }
+                workerThread = Thread.currentThread()
+            }
+            try {
+                var openedStream: TailSliceStream? = null
+                var openedLen = C.LENGTH_UNSET.toLong()
+                var lastOpenErr: IOException? = null
+
+                for (attempt in 1..MAX_TAIL_OPEN_ATTEMPTS) {
+                    if (isCancelled()) return
+                    val candidate = openTailSlice()
+                    val cancelledBeforeOpen =
+                        synchronized(lock) {
+                            if (cancelled) {
+                                true
+                            } else {
+                                upstream = candidate
+                                false
+                            }
+                        }
+                    if (cancelledBeforeOpen) {
+                        runCatching { candidate.close() }
+                        return
+                    }
+                    try {
+                        openedLen = candidate.open(tailStartPos, tailRequestedLength)
+                        openedStream = candidate
+                        lastOpenErr = null
+                        break
+                    } catch (e: IOException) {
+                        closeStreamIfStillOwned(candidate)
+                        if (isCancelled()) return
+                        lastOpenErr = e
+                        if (isNonRetryableClientError(e) || attempt >= MAX_TAIL_OPEN_ATTEMPTS) {
+                            synchronized(lock) {
+                                openError = e
+                            }
+                            return
+                        }
+                    }
+                }
+
+                if (openedStream == null) {
+                    synchronized(lock) {
+                        openError = lastOpenErr ?: IOException("Failed to open tail prefetch stream")
+                    }
+                    return
+                }
+
+                val targetBufSize =
+                    if (openedLen >= 0L) {
+                        min(maxBufferBytes.toLong(), openedLen).toInt()
+                    } else if (tailRequestedLength != C.LENGTH_UNSET.toLong()) {
+                        min(maxBufferBytes.toLong(), tailRequestedLength).toInt()
+                    } else {
+                        maxBufferBytes
+                    }
+
+                val localBuf = if (targetBufSize > 0) ByteArray(targetBufSize) else null
+                var filled = 0
+                var hitEof = false
+                var localReadErr: IOException? = null
+
+                synchronized(lock) {
+                    upstreamOpenedLength = openedLen
+                    buffer = localBuf
+                }
+
+                if (localBuf != null) {
+                    while (filled < localBuf.size && !shouldStopReading()) {
+                        val toRead = min(PREFETCH_READ_CHUNK_BYTES, localBuf.size - filled)
+                        val n =
+                            try {
+                                openedStream.read(localBuf, filled, toRead)
+                            } catch (e: IOException) {
+                                if (isCancelled()) return
+                                localReadErr = e
+                                closeStreamIfStillOwned(openedStream)
+                                break
+                            }
+                        if (n == C.RESULT_END_OF_INPUT) {
+                            hitEof = true
+                            closeStreamIfStillOwned(openedStream)
+                            break
+                        }
+                        if (n > 0) {
+                            filled += n
+                        }
+                    }
+                }
+
+                synchronized(lock) {
+                    bufferedLength = filled
+                    eof = hitEof
+                    readError = localReadErr
+                }
+            } finally {
+                val streamToClose: TailSliceStream?
+                synchronized(lock) {
+                    workerThread = null
+                    done = true
+                    streamToClose =
+                        if (cancelled && !handedOff) {
+                            val s = upstream
+                            upstream = null
+                            s
+                        } else {
+                            null
+                        }
+                    lock.notifyAll()
+                }
+                if (streamToClose != null) {
+                    runCatching { streamToClose.close() }
+                }
+            }
+        }
+
+        private fun isCancelled(): Boolean = synchronized(lock) { cancelled }
+
+        private fun shouldStopReading(): Boolean = synchronized(lock) { cancelled || stopReading }
+
+        private fun closeStreamIfStillOwned(candidate: TailSliceStream) {
+            val owned =
+                synchronized(lock) {
+                    if (upstream === candidate) {
+                        upstream = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+            if (owned) {
+                runCatching { candidate.close() }
+            }
+        }
+
+        fun takeOver(): TailPrefetchResult {
+            synchronized(lock) {
+                stopReading = true
+                while (!done) {
+                    try {
+                        lock.wait()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                handedOff = true
+                val s = upstream
+                upstream = null
+                return TailPrefetchResult(
+                    upstream = s,
+                    upstreamOpenedLength = upstreamOpenedLength,
+                    buffer = buffer,
+                    bufferedLength = bufferedLength,
+                    eof = eof,
+                    openError = openError,
+                    readError = readError,
+                )
+            }
+        }
+
+        fun cancel() {
+            val streamToClose: TailSliceStream?
+            val threadToInterrupt: Thread?
+            synchronized(lock) {
+                cancelled = true
+                stopReading = true
+                threadToInterrupt = workerThread
+                streamToClose =
+                    if (!handedOff) {
+                        val s = upstream
+                        upstream = null
+                        s
+                    } else {
+                        null
+                    }
+                lock.notifyAll()
+            }
+            threadToInterrupt?.interrupt()
+            if (streamToClose != null) {
+                runCatching { streamToClose.close() }
+            }
+        }
+    }
+
     companion object {
         private const val MAX_TAIL_OPEN_ATTEMPTS = 2
         private const val MAX_TAIL_RECONNECTS = 2
+        internal const val DEFAULT_PREFETCH_BUFFER_BYTES = 256 * 1024
+        private const val PREFETCH_READ_CHUNK_BYTES = 16 * 1024
+
+        private val prefetchThreadCounter = AtomicInteger(0)
+        internal val DEFAULT_PREFETCH_EXECUTOR: ExecutorService =
+            Executors.newCachedThreadPool { runnable ->
+                Thread(runnable, "HeadChunkTailPrefetch-${prefetchThreadCounter.incrementAndGet()}").apply {
+                    isDaemon = true
+                }
+            }
 
         init {
             HeadChunkCache.onEvict = { url -> RustAudioBridge.removeHead(url) }

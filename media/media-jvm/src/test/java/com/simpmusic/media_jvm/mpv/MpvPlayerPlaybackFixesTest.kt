@@ -440,4 +440,93 @@ class MpvPlayerPlaybackFixesTest {
                 exec.shutdownNow()
             }
         }
+
+    @Test
+    fun midSongBufferingStallWatchdogInvalidatesAndRecoversAtExactPositionUpToTwice() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val createdHandles = CopyOnWriteArrayList<FakeHandle>()
+            val invalidatedIds = CopyOnWriteArrayList<String>()
+            val resolveCount = AtomicInteger(0)
+            val repo =
+                Proxy.newProxyInstance(
+                    StreamRepository::class.java.classLoader,
+                    arrayOf(StreamRepository::class.java),
+                ) { _, method, args ->
+                    when (method.name) {
+                        "getNewFormat" -> flowOf(null)
+                        "getStream" -> {
+                            val n = resolveCount.incrementAndGet()
+                            flowOf("https://rr2---sn-test.googlevideo.com/videoplayback?c=VISIONOS&itag=140&stall=$n")
+                        }
+                        "invalidateFormat" -> {
+                            (args?.getOrNull(0) as? String)?.let { invalidatedIds += it }
+                            Unit
+                        }
+                        "is403Url" -> flowOf(false)
+                        else -> if (method.returnType == Flow::class.java) flowOf(null) else Unit
+                    }
+                } as StreamRepository
+
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository = repo,
+                    playerFactory = { _, _, _ -> FakeHandle().also { createdHandles += it } },
+                    bufferingStallTimeoutMs = 250L,
+                )
+            try {
+                com.maxrave.domain.data.player.HeadChunkCache.put(
+                    "https://rr2---sn-test.googlevideo.com/videoplayback?c=VISIONOS&itag=140&stall=1",
+                    ByteArray(1024) { 7 },
+                    totalLength = 4_000_000L,
+                )
+                adapter.setMediaItem(track("stalledTrack"), playWhenReady = true)
+                delay(300L)
+                assertEquals(1, createdHandles.size)
+
+                // Advance playback to 42.5s and then freeze in buffering state
+                val h1 = createdHandles[0]
+                h1.length = 180_000L
+                h1.time = 42_500L
+                h1.listener?.playing(h1)
+                h1.listener?.timeChanged(h1, 42_500L)
+                delay(80L)
+                h1.listener?.buffering(h1, 12f)
+                delay(600L)
+
+                assertTrue("Watchdog should invalidate stalled format", invalidatedIds.contains("stalledTrack"))
+                assertEquals(
+                    "Watchdog should clear HeadChunkCache",
+                    0,
+                    com.maxrave.domain.data.player.HeadChunkCache.totalBufferedBytes(),
+                )
+                assertEquals("Watchdog recovery #1 should create handle #2", 2, createdHandles.size)
+                assertEquals("Recovery #1 must resume at exact cachedPosition", 42_500L, createdHandles[1].time)
+
+                // Trigger a second buffering stall on handle #2 -> recovery #2/2
+                val h2 = createdHandles[1]
+                h2.listener?.playing(h2)
+                delay(80L)
+                h2.listener?.buffering(h2, 5f)
+                delay(600L)
+                assertEquals("Watchdog recovery #2 should create handle #3", 3, createdHandles.size)
+                assertEquals("Recovery #2 must resume at exact cachedPosition", 42_500L, createdHandles[2].time)
+
+                // Trigger a third buffering stall on handle #3 -> capped at 2 recoveries per track
+                val h3 = createdHandles[2]
+                h3.listener?.playing(h3)
+                delay(80L)
+                h3.listener?.buffering(h3, 5f)
+                delay(600L)
+                assertEquals("Watchdog must cap recoveries at 2 per track", 3, createdHandles.size)
+            } finally {
+                com.maxrave.domain.data.player.HeadChunkCache.clear()
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
 }

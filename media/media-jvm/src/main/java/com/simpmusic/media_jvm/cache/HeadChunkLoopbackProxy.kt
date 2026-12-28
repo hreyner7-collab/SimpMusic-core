@@ -4,6 +4,7 @@ import com.maxrave.domain.data.player.HeadChunkCache
 import com.maxrave.ktorext.FastOkHttpPool
 import com.maxrave.logger.Logger
 import com.simpmusic.nativeaudio.RustAudioBridge
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedInputStream
@@ -19,11 +20,15 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.security.SecureRandom
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "HeadChunkLoopbackProxy"
 
@@ -48,7 +53,35 @@ class HeadChunkLoopbackProxy(
     private data class Target(
         val upstreamUrl: String,
         val userAgent: String,
+        val videoId: String? = null,
     )
+
+    private sealed class TailChunk {
+        class Data(
+            val bytes: ByteArray,
+            val length: Int,
+        ) : TailChunk()
+
+        object Eof : TailChunk()
+
+        class Failure(
+            val error: IOException,
+        ) : TailChunk()
+    }
+
+    private class EagerTailPrefetch(
+        val queue: ArrayBlockingQueue<TailChunk>,
+        val cancelled: AtomicBoolean,
+        val activeCall: AtomicReference<Call?>,
+        val future: Future<*>,
+    ) {
+        fun cancel() {
+            cancelled.set(true)
+            activeCall.getAndSet(null)?.cancel()
+            future.cancel(true)
+            queue.clear()
+        }
+    }
 
     private val token: String =
         ByteArray(16)
@@ -88,6 +121,11 @@ class HeadChunkLoopbackProxy(
             Thread(r, "simp-loopback-accept").apply { isDaemon = true }
         }
 
+    private val tailPrefetchExecutor =
+        Executors.newCachedThreadPool { r ->
+            Thread(r, "simp-tail-prefetch").apply { isDaemon = true }
+        }
+
     private fun ensureStarted(): Int? {
         if (closed) return null
         serverSocket?.takeIf { !it.isClosed }?.let { return it.localPort }
@@ -113,6 +151,7 @@ class HeadChunkLoopbackProxy(
     fun wrapUrl(
         upstreamUrl: String,
         userAgent: String,
+        videoId: String? = null,
     ): String {
         if (!upstreamUrl.startsWith("http://", ignoreCase = true) &&
             !upstreamUrl.startsWith("https://", ignoreCase = true)
@@ -128,16 +167,24 @@ class HeadChunkLoopbackProxy(
             HeadChunkCache.get(upstreamUrl)?.let { entry ->
                 RustAudioBridge.putHead(upstreamUrl, entry.bytes, entry.totalLength)
             }
-            RustAudioBridge.wrapUrl(upstreamUrl, userAgent)?.let { nativeUrl ->
+            RustAudioBridge.wrapUrl(upstreamUrl, userAgent, videoId)?.let { nativeUrl ->
                 return nativeUrl
             }
         }
         val port = ensureStarted() ?: return upstreamUrl
         val id = seq.incrementAndGet().toString()
         synchronized(targetsLock) {
-            targets[id] = Target(upstreamUrl = upstreamUrl, userAgent = userAgent)
+            targets[id] = Target(upstreamUrl = upstreamUrl, userAgent = userAgent, videoId = videoId)
         }
         return "http://127.0.0.1:$port/$token/$id"
+    }
+
+    internal fun registeredVideoIdForTest(proxiedUrl: String): String? {
+        val rawPath = proxiedUrl.substringAfter("://", "").substringAfter('/', "").substringBefore('?')
+        val segments = rawPath.split('/')
+        if (segments.size < 2 || segments[0] != token) return null
+        val targetId = segments.last()
+        return synchronized(targetsLock) { targets[targetId]?.videoId }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -304,23 +351,34 @@ class HeadChunkLoopbackProxy(
             if (method == "HEAD") return
 
             // 0-ms RAM burst: deliver verified head bytes immediately and flush so mpv starts decoding!
+            // If the GET request extends past headBytes, immediately kick off the upstream tail
+            // connection in parallel on a worker thread BEFORE flushing headBytes so byte 131,072
+            // has 0 ms handoff gap.
             val headSliceEnd = minOf(headBytes.size.toLong() - 1L, effectiveEnd)
             val headCount = (headSliceEnd - reqStart + 1L).toInt()
-            if (headCount > 0) {
-                output.write(headBytes, reqStart.toInt(), headCount)
-                output.flush()
-            }
-
             val nextPos = headSliceEnd + 1L
-            if (nextPos > effectiveEnd) return
-
-            streamUpstreamRange(
-                target = target,
-                startByte = nextPos,
-                endByte = effectiveEnd,
-                expectedMaxBytes = effectiveEnd - nextPos + 1L,
-                output = output,
-            )
+            val prefetch =
+                if (nextPos <= effectiveEnd) {
+                    startEagerTailPrefetch(
+                        target = target,
+                        startByte = nextPos,
+                        endByte = effectiveEnd,
+                        expectedMaxBytes = effectiveEnd - nextPos + 1L,
+                    )
+                } else {
+                    null
+                }
+            try {
+                if (headCount > 0) {
+                    output.write(headBytes, reqStart.toInt(), headCount)
+                    output.flush()
+                }
+                if (prefetch != null) {
+                    drainPrefetchedTail(prefetch, output)
+                }
+            } finally {
+                prefetch?.cancel()
+            }
             return
         }
 
@@ -344,16 +402,207 @@ class HeadChunkLoopbackProxy(
         )
         if (method == "HEAD") return
 
-        output.write(headBytes, 0, headBytes.size)
-        output.flush()
+        val prefetch =
+            startEagerTailPrefetch(
+                target = target,
+                startByte = headBytes.size.toLong(),
+                endByte = null,
+                expectedMaxBytes = null,
+            )
+        try {
+            output.write(headBytes, 0, headBytes.size)
+            output.flush()
+            drainPrefetchedTail(prefetch, output)
+        } finally {
+            prefetch.cancel()
+        }
+    }
 
-        streamUpstreamRange(
-            target = target,
-            startByte = headBytes.size.toLong(),
-            endByte = null,
-            expectedMaxBytes = null,
-            output = output,
-        )
+    private fun startEagerTailPrefetch(
+        target: Target,
+        startByte: Long,
+        endByte: Long?,
+        expectedMaxBytes: Long?,
+    ): EagerTailPrefetch {
+        val queue = ArrayBlockingQueue<TailChunk>(TAIL_PREFETCH_QUEUE_CHUNKS)
+        val cancelled = AtomicBoolean(false)
+        val activeCall = AtomicReference<Call?>(null)
+        val future =
+            tailPrefetchExecutor.submit {
+                produceUpstreamTail(
+                    target = target,
+                    startByte = startByte,
+                    endByte = endByte,
+                    expectedMaxBytes = expectedMaxBytes,
+                    queue = queue,
+                    cancelled = cancelled,
+                    activeCall = activeCall,
+                )
+            }
+        return EagerTailPrefetch(queue = queue, cancelled = cancelled, activeCall = activeCall, future = future)
+    }
+
+    private fun produceUpstreamTail(
+        target: Target,
+        startByte: Long,
+        endByte: Long?,
+        expectedMaxBytes: Long?,
+        queue: ArrayBlockingQueue<TailChunk>,
+        cancelled: AtomicBoolean,
+        activeCall: AtomicReference<Call?>,
+    ) {
+        fun enqueue(chunk: TailChunk): Boolean {
+            while (!cancelled.get()) {
+                try {
+                    if (queue.offer(chunk, 100L, TimeUnit.MILLISECONDS)) return true
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return false
+        }
+
+        var cursor = startByte
+        var remaining = expectedMaxBytes
+        var attempt = 0
+        var lastError: IOException? = null
+
+        try {
+            while (attempt < MAX_TAIL_RETRIES && !cancelled.get()) {
+                if (remaining != null && remaining <= 0L) {
+                    enqueue(TailChunk.Eof)
+                    return
+                }
+                if (endByte != null && cursor > endByte) {
+                    enqueue(TailChunk.Eof)
+                    return
+                }
+                attempt++
+                val rangeVal = if (endByte != null) "bytes=$cursor-$endByte" else "bytes=$cursor-"
+                val reqBuilder =
+                    Request
+                        .Builder()
+                        .url(target.upstreamUrl)
+                        .header("User-Agent", target.userAgent)
+                        .header("Range", rangeVal)
+                        .get()
+                if (attempt > 1) {
+                    // Force a fresh connection on retry in case the pooled keep-alive socket went stale.
+                    reqBuilder.header("Connection", "close")
+                }
+                val call = httpClient.newCall(reqBuilder.build())
+                activeCall.set(call)
+                if (cancelled.get()) {
+                    call.cancel()
+                    return
+                }
+                try {
+                    call.execute().use { resp ->
+                        val code = resp.code
+                        if (code == 416) {
+                            enqueue(TailChunk.Eof)
+                            return
+                        }
+                        if (code in 400..499) {
+                            evictHead(target.upstreamUrl)
+                            enqueue(TailChunk.Failure(IOException("Upstream tail HTTP $code")))
+                            return
+                        }
+                        if (code !in 200..299) {
+                            throw IOException("Upstream tail HTTP $code")
+                        }
+                        val bodyStream = resp.body?.byteStream() ?: throw IOException("Empty upstream tail body")
+                        if (code == 200 && cursor > 0L) {
+                            skipExactBytes(bodyStream, cursor)
+                        }
+                        while (!cancelled.get()) {
+                            val toRead =
+                                if (remaining != null) {
+                                    if (remaining <= 0L) break
+                                    minOf(TAIL_PREFETCH_CHUNK_BYTES.toLong(), remaining).toInt()
+                                } else {
+                                    TAIL_PREFETCH_CHUNK_BYTES
+                                }
+                            val buf = ByteArray(toRead)
+                            val n = bodyStream.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            cursor += n
+                            if (remaining != null) remaining -= n
+                            if (!enqueue(TailChunk.Data(buf, n))) return
+                        }
+                        if (cancelled.get()) return
+                        if (remaining != null) {
+                            if (remaining <= 0L) {
+                                enqueue(TailChunk.Eof)
+                                return
+                            }
+                            lastError = EOFException("Upstream tail ended prematurely at byte $cursor ($remaining bytes remaining)")
+                        } else {
+                            enqueue(TailChunk.Eof)
+                            return
+                        }
+                    }
+                } catch (e: IOException) {
+                    if (cancelled.get()) return
+                    lastError = e
+                } finally {
+                    activeCall.compareAndSet(call, null)
+                }
+                if (attempt < MAX_TAIL_RETRIES && !cancelled.get()) {
+                    try {
+                        Thread.sleep(150L * attempt)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return
+                    }
+                }
+            }
+            if (!cancelled.get()) {
+                evictHead(target.upstreamUrl)
+                enqueue(TailChunk.Failure(lastError ?: IOException("Upstream tail failed after $MAX_TAIL_RETRIES attempts")))
+            }
+        } catch (t: Throwable) {
+            if (!cancelled.get()) {
+                val err = (t as? IOException) ?: IOException(t.message ?: "Upstream tail prefetch failed", t)
+                enqueue(TailChunk.Failure(err))
+            }
+        } finally {
+            activeCall.getAndSet(null)?.cancel()
+        }
+    }
+
+    private fun drainPrefetchedTail(
+        prefetch: EagerTailPrefetch,
+        output: OutputStream,
+    ) {
+        while (true) {
+            val chunk =
+                try {
+                    prefetch.queue.take()
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Interrupted while draining prefetched tail", e)
+                }
+            when (chunk) {
+                is TailChunk.Data -> {
+                    try {
+                        output.write(chunk.bytes, 0, chunk.length)
+                    } catch (e: IOException) {
+                        throw ClientSocketWriteException(e)
+                    }
+                }
+                TailChunk.Eof -> {
+                    try {
+                        output.flush()
+                    } catch (e: IOException) {
+                        throw ClientSocketWriteException(e)
+                    }
+                    return
+                }
+                is TailChunk.Failure -> throw chunk.error
+            }
+        }
     }
 
     private class ClientSocketWriteException(
@@ -566,10 +815,13 @@ class HeadChunkLoopbackProxy(
         }
         acceptExecutor.shutdownNow()
         workers.shutdownNow()
+        tailPrefetchExecutor.shutdownNow()
     }
 
     companion object {
         private const val MAX_TAIL_RETRIES = 3
+        private const val TAIL_PREFETCH_CHUNK_BYTES = 32 * 1024
+        private const val TAIL_PREFETCH_QUEUE_CHUNKS = 16
         private val RANGE_REGEX = Regex("""bytes=(\d+)-(\d*)""", RegexOption.IGNORE_CASE)
 
         init {
