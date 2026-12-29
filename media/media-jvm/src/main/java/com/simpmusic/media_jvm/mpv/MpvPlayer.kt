@@ -1994,12 +1994,20 @@ internal fun buildMpvCreateOptions(
     val opts = LinkedHashMap<String, String>()
     opts["cache"] = "yes"
     opts["cache-secs"] = aheadBufferSecs.toString()
-    opts["cache-pause"] = "no"
+    // Keep instant track start (`cache-pause-initial=no`), but allow clean mid-track rebuffering
+    // (`cache-pause=yes` + `cache-pause-wait=1.5`) so brief network dips never starve WASAPI into
+    // rapid stop-and-play audio glitches.
+    opts["cache-pause"] = "yes"
+    opts["cache-pause-wait"] = "1.5"
     opts["cache-pause-initial"] = "no"
     opts["demuxer-readahead-secs"] = aheadBufferSecs.toString()
-    opts["demuxer-lavf-probesize"] = "32768"
-    opts["demuxer-lavf-analyzeduration"] = "0.05"
-    opts["audio-buffer"] = if (mirrorMode) "0.75" else "0.50"
+    opts["demuxer-lavf-probesize"] = "65536"
+    opts["demuxer-lavf-analyzeduration"] = "0.1"
+    // Deeper WASAPI ring buffer (0.85s) + continuous open audio stream (`audio-stream-silence=yes`)
+    // eliminates Windows WASAPI underruns and stop/play endpoint-reopen glitches.
+    opts["audio-buffer"] = if (mirrorMode) "1.0" else "0.85"
+    opts["audio-stream-silence"] = "yes"
+    opts["audio-wait-open"] = "0"
     opts["audio-exclusive"] = "no"
     opts["audio-format"] = "float"
     opts["audio-normalize-downmix"] = "yes"

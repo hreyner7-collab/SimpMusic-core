@@ -190,7 +190,7 @@ class MpvPlayerPlaybackFixesTest {
     @Test
     fun buildMpvCreateOptionsPreservesGoldenBaselineAndReconnectFlags() {
         val vod = buildMpvCreateOptions(mirrorMode = false, liveStream = false, networkCacheSeconds = 4)
-        assertEquals("0.50", vod["audio-buffer"])
+        assertEquals("0.85", vod["audio-buffer"])
         assertEquals("240", vod["cache-secs"])
         assertEquals((48 * 1024 * 1024).toString(), vod["demuxer-max-bytes"])
         assertEquals((12 * 1024 * 1024).toString(), vod["demuxer-max-back-bytes"])
@@ -200,7 +200,7 @@ class MpvPlayerPlaybackFixesTest {
         assertFalse(live["stream-lavf-o"]!!.contains("reconnect_streamed=1"))
 
         val mirror = buildMpvCreateOptions(mirrorMode = true, liveStream = false, networkCacheSeconds = 30)
-        assertEquals("0.75", mirror["audio-buffer"])
+        assertEquals("1.0", mirror["audio-buffer"])
         assertEquals("30", mirror["cache-secs"])
         assertEquals((8 * 1024 * 1024).toString(), mirror["demuxer-max-bytes"])
         assertEquals((2 * 1024 * 1024).toString(), mirror["demuxer-max-back-bytes"])
@@ -529,4 +529,15 @@ class MpvPlayerPlaybackFixesTest {
                 exec.shutdownNow()
             }
         }
+
+    @Test
+    fun `buildMpvCreateOptions enables anti-glitch WASAPI ring buffer and mid-track cache-pause`() {
+        val opts = buildMpvCreateOptions(mirrorMode = false, liveStream = false, networkCacheSeconds = 10)
+        assertEquals("yes", opts["cache-pause"])
+        assertEquals("1.5", opts["cache-pause-wait"])
+        assertEquals("no", opts["cache-pause-initial"])
+        assertEquals("0.85", opts["audio-buffer"])
+        assertEquals("yes", opts["audio-stream-silence"])
+        assertEquals("0", opts["audio-wait-open"])
+    }
 }
