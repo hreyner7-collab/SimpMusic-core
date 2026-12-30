@@ -76,6 +76,7 @@ class StudioMasteringAudioProcessor(
 
     // Fast deterministic xorshift32 PRNG for TPDF dither (zero allocation)
     private var rngState: Int = 0x5A17_9C3B
+    private var wasEnabled: Boolean = false
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         val enc = inputAudioFormat.encoding
@@ -104,6 +105,7 @@ class StudioMasteringAudioProcessor(
         gainSmoothAlpha = exp(-1.0 / (fs * SOUND_CHECK_GAIN_TAU_SEC))
         rmsEnergy = SOUND_CHECK_TARGET_ENERGY
         currentSoundCheckGain = 1.0
+        wasEnabled = false
         val outEncoding = if (outputFloat) C.ENCODING_PCM_FLOAT else C.ENCODING_PCM_16BIT
         return AudioProcessor.AudioFormat(sampleRate, channelCount, outEncoding)
     }
@@ -139,9 +141,25 @@ class StudioMasteringAudioProcessor(
         val inFrameSize = channelCount * inBytesPerSample
         val frameCount = if (inFrameSize > 0) remaining / inFrameSize else 0
         val outSize = frameCount * channelCount * outBytesPerSample
-        val out = replaceOutputBuffer(outSize).order(ByteOrder.LITTLE_ENDIAN)
-
         if (!enabled() || sampleRate <= 0 || channelCount <= 0) {
+            if (wasEnabled) {
+                wasEnabled = false
+                state.fill(0.0)
+                loudnessState.fill(0.0)
+                sidePrevIn = 0.0
+                sidePrevOut = 0.0
+                airPrevIn.fill(0.0)
+                airPrevOut.fill(0.0)
+                rmsEnergy = SOUND_CHECK_TARGET_ENERGY
+                currentSoundCheckGain = 1.0
+            }
+            if ((inputEncoding == C.ENCODING_PCM_FLOAT) == outputFloat) {
+                val bulkOut = replaceOutputBuffer(remaining)
+                bulkOut.put(inputBuffer)
+                bulkOut.flip()
+                return
+            }
+            val out = replaceOutputBuffer(outSize).order(ByteOrder.LITTLE_ENDIAN)
             for (i in 0 until frameCount * channelCount) {
                 val sample = if (inputEncoding == C.ENCODING_PCM_FLOAT) inBuf.float.toDouble() else inBuf.short.toDouble() * INV_PCM16_SCALE
                 if (outputFloat) out.putFloat(sample.toFloat()) else out.putShort(quantizeWithTpdf(sample))
@@ -150,6 +168,8 @@ class StudioMasteringAudioProcessor(
             out.flip()
             return
         }
+        wasEnabled = true
+        val out = replaceOutputBuffer(outSize).order(ByteOrder.LITTLE_ENDIAN)
 
         val c = coeffs
         val s = state

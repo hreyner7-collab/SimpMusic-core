@@ -524,7 +524,7 @@ internal object HighQualityAudioResolver {
             fullMatch || sharesArtistToken(normYtAuthor, normArtist)
         }
 
-    private val contentRangeTotalRegex = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+    private val contentRangeTotalRegex = Regex("""bytes\s+0-\d+/(\d+)""", RegexOption.IGNORE_CASE)
 
     internal fun isPlayableAudioHeader(bytes: ByteArray): Boolean {
         if (bytes.size < 16) return false

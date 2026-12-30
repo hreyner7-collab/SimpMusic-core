@@ -50,6 +50,73 @@ class StreamRaceWiringTest {
         }
 
     @Test
+    fun invalidateExtractorResetsStaleClientCooldowns() =
+        runBlocking {
+            val yt = YouTube()
+            repeat(3) {
+                yt.recordInnerTubeClientOutcome("ANDROID_VR", succeeded = false, playabilityStatus = null)
+            }
+            assertTrue(yt.isInnerTubeClientCoolingDownForTest("ANDROID_VR"))
+
+            yt.invalidateExtractor()
+            assertFalse(
+                yt.isInnerTubeClientCoolingDownForTest("ANDROID_VR"),
+                "invalidateExtractor() must clear stale client cooldowns after 24h session rot",
+            )
+        }
+
+    @Test
+    fun invalidateExtractorClearsSessionVisitorDataAndPipedMirrorCooldowns() =
+        runBlocking {
+            val yt = YouTube()
+            yt.visitorData = "CgtOldSessionVisitor123456"
+            assertFalse(yt.isSessionVisitorStale(), "Freshly set visitorData must not be stale")
+
+            repeat(3) {
+                yt.recordPipedMirrorOutcomeForTest("invidious", succeeded = false)
+            }
+            assertTrue(yt.isPipedMirrorCoolingDownForTest("invidious"))
+
+            yt.invalidateExtractor()
+            assertEquals(null, yt.visitorData, "invalidateExtractor() must clear stale session visitorData")
+            assertTrue(yt.isSessionVisitorStale(), "Cleared visitorData must be treated as stale")
+            assertFalse(
+                yt.isPipedMirrorCoolingDownForTest("invidious"),
+                "invalidateExtractor() must clear Piped/Invidious mirror cooldowns",
+            )
+        }
+
+    @OptIn(kotlin.time.ExperimentalTime::class)
+    @Test
+    fun sessionVisitorDataBecomesStaleAfter4HourTtl() {
+        val yt = YouTube()
+        yt.visitorData = "CgtFreshSessionVisitor9876"
+        val nowMs = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        assertFalse(yt.isSessionVisitorStale(nowMs + 60_000L))
+        assertTrue(
+            yt.isSessionVisitorStale(nowMs + YouTube.SESSION_VISITOR_MAX_AGE_MS + 1_000L),
+            "Session visitorData must rotate after 4h TTL to prevent 24h 403 Source errors",
+        )
+    }
+
+    @Test
+    fun deriveExpiresInSecondsFromUrlsUsesEarliestGoogleVideoExpireEpoch() {
+        val nowEpoch = 1_800_000_000L
+        val urls =
+            listOf(
+                "https://rr1---sn.googlevideo.com/videoplayback?expire=${nowEpoch + 7200}&itag=251",
+                "https://rr2---sn.googlevideo.com/videoplayback?expire=${nowEpoch + 900}&itag=140",
+            )
+        assertEquals(900, deriveExpiresInSecondsFromUrls(urls, nowEpochSeconds = nowEpoch))
+
+        val expired = listOf("https://rr1---sn.googlevideo.com/videoplayback?expire=${nowEpoch - 50}&itag=251")
+        assertEquals(0, deriveExpiresInSecondsFromUrls(expired, nowEpochSeconds = nowEpoch))
+
+        val noExpire = listOf("https://aac.saavncdn.com/123/track_320.mp4")
+        assertEquals(null, deriveExpiresInSecondsFromUrls(noExpire, nowEpochSeconds = nowEpoch))
+    }
+
+    @Test
     fun orderedAudioProbeCandidatesPrioritizesBestAudioItagsAndDeduplicatesUrls() {
         val yt = YouTube()
         val pairs =

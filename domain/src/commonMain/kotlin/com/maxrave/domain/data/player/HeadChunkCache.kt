@@ -8,17 +8,35 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 /**
- * Strictly bounded in-memory cache holding the verified initial byte chunk (`0..N`, up to 128 KB)
- * captured during stream verification so the media player can decode and start audio output in 0 ms
- * from RAM instead of opening a second connection to re-download byte `0`.
+ * Strictly bounded in-memory LRU cache holding the verified initial byte chunk (`0..N`, up to
+ * 128 KiB) captured during stream verification so the media player can decode and start audio
+ * output in 0 ms from RAM instead of opening a second connection to re-download byte `0`.
  *
- * Memory budget: capped at [MAX_ENTRIES] (12) × [MAX_CHUNK_BYTES] (128 KB) = 1.5 MB worst-case
- * (~384 KB typical with 32 KB fast-probe chunks).
+ * Memory budget: capped at [MAX_ENTRIES] (24) × [MAX_CHUNK_BYTES] (128 KiB) = 3.0 MB worst-case.
+ * Sized to absorb parallel multi-client stream races (up to 6 probes per song) plus next-track
+ * prewarming without evicting the currently playing track's head chunk.
  */
 object HeadChunkCache {
-    const val MAX_ENTRIES: Int = 12
+    const val MAX_ENTRIES: Int = 24
     const val MAX_CHUNK_BYTES: Int = 131_072
     val DEFAULT_TTL: Duration = 180.seconds
+    internal const val URL_EXPIRE_SAFETY_MARGIN_SECONDS: Long = 30L
+
+    private val expireParamRegex = Regex("""[?&]expire=(\d+)""", RegexOption.IGNORE_CASE)
+
+    @OptIn(kotlin.time.ExperimentalTime::class)
+    internal var wallClockEpochMs: () -> Long = { kotlin.time.Clock.System.now().toEpochMilliseconds() }
+
+    internal fun isUrlExpiredByQueryParam(
+        url: String,
+        nowEpochSeconds: Long = wallClockEpochMs() / 1000L,
+        safetyMarginSeconds: Long = URL_EXPIRE_SAFETY_MARGIN_SECONDS,
+    ): Boolean {
+        val expireEpoch =
+            expireParamRegex.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                ?: return false
+        return expireEpoch <= nowEpochSeconds + safetyMarginSeconds
+    }
 
     data class Entry(
         val key: String,
@@ -26,8 +44,18 @@ object HeadChunkCache {
         val totalLength: Long?,
         val capturedAt: TimeMark,
         val ttl: Duration,
+        val capturedAtEpochMs: Long = wallClockEpochMs(),
     ) {
-        fun isExpired(): Boolean = capturedAt.elapsedNow() >= ttl
+        fun isExpired(): Boolean {
+            if (capturedAt.elapsedNow() >= ttl) return true
+            val nowMs = wallClockEpochMs()
+            // Guard against Android Doze / deep sleep freezing CLOCK_MONOTONIC overnight:
+            // if wall-clock moved forward past TTL, never serve yesterday's head chunk.
+            if (nowMs > capturedAtEpochMs && (nowMs - capturedAtEpochMs) >= ttl.inWholeMilliseconds) {
+                return true
+            }
+            return isUrlExpiredByQueryParam(key, nowEpochSeconds = nowMs / 1000L)
+        }
     }
 
     @kotlin.concurrent.Volatile
@@ -61,6 +89,17 @@ object HeadChunkCache {
         return current.trimEnd('?', '&')
     }
 
+    internal fun sanitizeTotalLength(
+        headSize: Int,
+        totalLength: Long?,
+    ): Long? {
+        if (totalLength == null || totalLength <= 0L) return null
+        if (totalLength < headSize.toLong()) return null
+        // Guard against a broken 206 Content-Length that recorded the 128 KiB head cap as EOF.
+        if (headSize >= MAX_CHUNK_BYTES && totalLength <= headSize.toLong()) return null
+        return totalLength
+    }
+
     fun put(
         url: String,
         bytes: ByteArray,
@@ -71,13 +110,14 @@ object HeadChunkCache {
         if (bytes.isEmpty()) return
         val key = normalizeUrlKey(url)
         if (key.isEmpty()) return
+        if (isUrlExpiredByQueryParam(key)) return
         val cappedBytes =
             if (bytes.size > MAX_CHUNK_BYTES) {
                 bytes.copyOfRange(0, MAX_CHUNK_BYTES)
             } else {
                 bytes
             }
-        val validTotal = totalLength?.takeIf { it > 0L }
+        val validTotal = sanitizeTotalLength(cappedBytes.size, totalLength)
         val fresh =
             Entry(
                 key = key,
@@ -86,9 +126,24 @@ object HeadChunkCache {
                 capturedAt = timeSource.markNow(),
                 ttl = ttl,
             )
+        var evictedKeys: List<String> = emptyList()
         entries.update { current ->
-            val filtered = current.filter { !it.isExpired() && it.key != key }
-            (filtered + fresh).takeLast(MAX_ENTRIES)
+            val expiredKeys = current.filter { it.isExpired() && it.key != key }.map { it.key }
+            val live = current.filter { !it.isExpired() && it.key != key }
+            val combined = live + fresh
+            val overflowCount = (combined.size - MAX_ENTRIES).coerceAtLeast(0)
+            val overflowKeys =
+                if (overflowCount > 0) {
+                    combined.take(overflowCount).map { it.key }
+                } else {
+                    emptyList()
+                }
+            evictedKeys = expiredKeys + overflowKeys
+            if (overflowCount > 0) combined.drop(overflowCount) else combined
+        }
+        val hook = onEvict
+        if (hook != null && evictedKeys.isNotEmpty()) {
+            evictedKeys.forEach { evictedKey -> runCatching { hook(evictedKey) } }
         }
     }
 
@@ -100,6 +155,18 @@ object HeadChunkCache {
         if (match.isExpired()) {
             remove(url)
             return null
+        }
+        // True LRU: promote accessed entry to most-recently-used end when not already at tail.
+        if (snapshot.lastOrNull()?.key != key) {
+            entries.update { current ->
+                val idx = current.indexOfLast { it.key == key }
+                if (idx >= 0 && idx < current.lastIndex) {
+                    val item = current[idx]
+                    current.filterIndexed { i, _ -> i != idx } + item
+                } else {
+                    current
+                }
+            }
         }
         return match
     }

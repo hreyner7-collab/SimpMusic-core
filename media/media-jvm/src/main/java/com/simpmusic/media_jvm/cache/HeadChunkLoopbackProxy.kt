@@ -478,8 +478,14 @@ class HeadChunkLoopbackProxy(
                     enqueue(TailChunk.Eof)
                     return
                 }
-                attempt++
-                val rangeVal = if (endByte != null) "bytes=$cursor-$endByte" else "bytes=$cursor-"
+                val windowEnd =
+                    if (endByte != null) {
+                        minOf(endByte, cursor + TAIL_WINDOW_BYTES - 1L)
+                    } else {
+                        cursor + TAIL_WINDOW_BYTES - 1L
+                    }
+                val windowTargetBytes = windowEnd - cursor + 1L
+                val rangeVal = "bytes=$cursor-$windowEnd"
                 val reqBuilder =
                     Request
                         .Builder()
@@ -487,7 +493,7 @@ class HeadChunkLoopbackProxy(
                         .header("User-Agent", target.userAgent)
                         .header("Range", rangeVal)
                         .get()
-                if (attempt > 1) {
+                if (attempt > 0) {
                     // Force a fresh connection on retry in case the pooled keep-alive socket went stale.
                     reqBuilder.header("Connection", "close")
                 }
@@ -497,6 +503,7 @@ class HeadChunkLoopbackProxy(
                     call.cancel()
                     return
                 }
+                var windowAdvanced = false
                 try {
                     call.execute().use { resp ->
                         val code = resp.code
@@ -516,18 +523,26 @@ class HeadChunkLoopbackProxy(
                         if (code == 200 && cursor > 0L) {
                             skipExactBytes(bodyStream, cursor)
                         }
+                        var windowRead = 0L
                         while (!cancelled.get()) {
+                            val leftInWindow = windowTargetBytes - windowRead
+                            if (code == 206 && leftInWindow <= 0L) break
                             val toRead =
                                 if (remaining != null) {
                                     if (remaining <= 0L) break
-                                    minOf(TAIL_PREFETCH_CHUNK_BYTES.toLong(), remaining).toInt()
+                                    val cap = if (code == 206) minOf(remaining, leftInWindow) else remaining
+                                    minOf(TAIL_PREFETCH_CHUNK_BYTES.toLong(), cap).toInt()
+                                } else if (code == 206) {
+                                    minOf(TAIL_PREFETCH_CHUNK_BYTES.toLong(), leftInWindow).toInt()
                                 } else {
                                     TAIL_PREFETCH_CHUNK_BYTES
                                 }
+                            if (toRead <= 0) break
                             val buf = ByteArray(toRead)
                             val n = bodyStream.read(buf, 0, toRead)
                             if (n <= 0) break
                             cursor += n
+                            windowRead += n
                             if (remaining != null) remaining -= n
                             if (!enqueue(TailChunk.Data(buf, n))) return
                         }
@@ -537,7 +552,17 @@ class HeadChunkLoopbackProxy(
                                 enqueue(TailChunk.Eof)
                                 return
                             }
-                            lastError = EOFException("Upstream tail ended prematurely at byte $cursor ($remaining bytes remaining)")
+                            if (code == 206 && windowRead >= windowTargetBytes) {
+                                // Completed this 2 MiB window cleanly; advance to next window with fresh retry budget.
+                                attempt = 0
+                                windowAdvanced = true
+                            } else {
+                                attempt++
+                                lastError = EOFException("Upstream tail ended prematurely at byte $cursor ($remaining bytes remaining)")
+                            }
+                        } else if (code == 206 && windowRead >= windowTargetBytes) {
+                            attempt = 0
+                            windowAdvanced = true
                         } else {
                             enqueue(TailChunk.Eof)
                             return
@@ -545,11 +570,12 @@ class HeadChunkLoopbackProxy(
                     }
                 } catch (e: IOException) {
                     if (cancelled.get()) return
+                    attempt++
                     lastError = e
                 } finally {
                     activeCall.compareAndSet(call, null)
                 }
-                if (attempt < MAX_TAIL_RETRIES && !cancelled.get()) {
+                if (!windowAdvanced && attempt < MAX_TAIL_RETRIES && !cancelled.get()) {
                     try {
                         Thread.sleep(150L * attempt)
                     } catch (_: InterruptedException) {
@@ -588,6 +614,7 @@ class HeadChunkLoopbackProxy(
                 is TailChunk.Data -> {
                     try {
                         output.write(chunk.bytes, 0, chunk.length)
+                        output.flush()
                     } catch (e: IOException) {
                         throw ClientSocketWriteException(e)
                     }
@@ -740,6 +767,7 @@ class HeadChunkLoopbackProxy(
             if (n <= 0) break
             try {
                 output.write(buf, 0, n)
+                output.flush()
             } catch (e: IOException) {
                 throw ClientSocketWriteException(e)
             }
@@ -820,6 +848,7 @@ class HeadChunkLoopbackProxy(
 
     companion object {
         private const val MAX_TAIL_RETRIES = 3
+        private const val TAIL_WINDOW_BYTES = 2L * 1024L * 1024L
         private const val TAIL_PREFETCH_CHUNK_BYTES = 32 * 1024
         private const val TAIL_PREFETCH_QUEUE_CHUNKS = 16
         private val RANGE_REGEX = Regex("""bytes=(\d+)-(\d*)""", RegexOption.IGNORE_CASE)

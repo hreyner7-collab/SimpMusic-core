@@ -74,4 +74,28 @@ class MaxBassAudioProcessorTest {
         val limited = MaxBassAudioProcessor.softLimit(4.0, 0.72, 0.94)
         assertTrue("Limited sample ($limited) must stay <= 0.94", abs(limited) <= 0.940001)
     }
+
+    @Test
+    fun togglingOffClearsFilterStateSoReEnableStartsClean() {
+        var level = 2
+        val proc = MaxBassAudioProcessor(levelProvider = { level })
+        proc.configure(AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT))
+        proc.flush()
+
+        // Drive heavy sub-bass energy into the filter state
+        proc.queueInput(makeSineBuffer(60.0, 48_000, 1024, 0.5))
+        proc.output
+
+        // Toggle off -> clears biquad + sub-LP state
+        level = 0
+        val silence = ByteBuffer.allocateDirect(256 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        proc.queueInput(silence)
+        proc.output
+
+        // Re-enable on pure silence -> output must remain pure silence (no stale biquad pop)
+        level = 2
+        val silence2 = ByteBuffer.allocateDirect(256 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        proc.queueInput(silence2)
+        assertEquals(0.0, rmsPcm16(proc.output), 1e-9)
+    }
 }

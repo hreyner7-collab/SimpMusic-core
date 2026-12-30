@@ -101,4 +101,26 @@ class StudioMasteringAudioProcessorTest {
         }
         assertTrue("Expected float peak <= limiter ceiling, got $maxAbs", maxAbs in 0.1f..0.90f)
     }
+
+    @Test
+    fun disabledSameEncodingIsBitExactPassThrough() {
+        var enabled = false
+        val processor = StudioMasteringAudioProcessor(enabled = { enabled })
+        val format = AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT)
+        assertEquals(format, processor.configure(format))
+        processor.flush()
+
+        val frames = 128
+        val original = ShortArray(frames * 2) { idx -> ((idx * 137) % 20_000 - 10_000).toShort() }
+        val input = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        original.forEach { input.putShort(it) }
+        input.flip()
+
+        processor.queueInput(input)
+        val out = processor.output.order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(frames * 4, out.remaining())
+        for (i in original.indices) {
+            assertEquals("Disabled StudioMastering must be bit-exact pass-through at sample $i", original[i], out.short)
+        }
+    }
 }

@@ -1,6 +1,15 @@
 package com.maxrave.media3.exoplayer
 
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import java.io.EOFException
+import java.io.IOException
+import java.net.SocketTimeoutException
+import com.maxrave.media3.audio.CrossfadeFilterAudioProcessor
+import com.maxrave.media3.audio.SleepFadeAudioProcessor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -8,7 +17,202 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@UnstableApi
 class CrossfadeExoPlayerGuardsTest {
+    @Test
+    fun loadControlConfigMaintainsNonZeroStartupAndRebufferCushion() {
+        assertTrue(
+            "Startup buffer must hold >= 1.5s cushion to prevent 2-3s tail handoff stalls",
+            AndroidLoadControlConfig.BUFFER_FOR_PLAYBACK_MS >= 1_500,
+        )
+        assertTrue(
+            "Rebuffer threshold must hold >= 2.0s to prevent stutter loops",
+            AndroidLoadControlConfig.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS >= 2_000,
+        )
+        assertTrue(AndroidLoadControlConfig.MIN_BUFFER_MS >= 90_000)
+        assertTrue(AndroidLoadControlConfig.MAX_BUFFER_MS >= 240_000)
+        assertTrue(AndroidLoadControlConfig.BUFFER_FOR_PLAYBACK_MS <= AndroidLoadControlConfig.MIN_BUFFER_MS)
+    }
+
+    @Test
+    fun precacheDelayGuardHoldsBackDuringFirstSecondsUntilHealthyForwardBuffer() {
+        // Still buffering -> always delay precache
+        assertTrue(
+            shouldDelayPrecacheForCurrentTrack(
+                playbackState = Player.STATE_BUFFERING,
+                positionMs = 0L,
+                bufferedPositionMs = 20_000L,
+                durationMs = 180_000L,
+            ),
+        )
+        // STATE_READY at 0.2s with only 2.5s buffered -> MUST delay precache so Song #2 does not starve Song #1
+        assertTrue(
+            shouldDelayPrecacheForCurrentTrack(
+                playbackState = Player.STATE_READY,
+                positionMs = 200L,
+                bufferedPositionMs = 2_700L,
+                durationMs = 180_000L,
+            ),
+        )
+        // STATE_READY with >= 15s buffered ahead -> safe to start precaching next track
+        assertFalse(
+            shouldDelayPrecacheForCurrentTrack(
+                playbackState = Player.STATE_READY,
+                positionMs = 2_000L,
+                bufferedPositionMs = 17_000L,
+                durationMs = 180_000L,
+            ),
+        )
+        // Short 10s track fully buffered -> safe to precache even though lead < 15s
+        assertFalse(
+            shouldDelayPrecacheForCurrentTrack(
+                playbackState = Player.STATE_READY,
+                positionMs = 1_000L,
+                bufferedPositionMs = 9_500L,
+                durationMs = 10_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun partialPlayerCacheEvictionGuardEvictsTinyOrMismatchedSpansAndKeepsSubstantialMatchingPrefix() {
+        // Nothing cached -> no eviction needed
+        assertFalse(
+            shouldEvictPartialPlayerCacheSpan(
+                cachedBytesAtStart = 0L,
+                cachedContentLength = C.LENGTH_UNSET.toLong(),
+                expectedContentLength = 3_800_000L,
+            ),
+        )
+        // Tiny 64 KiB partial prefix (~2-3s) -> evict so HeadChunkDataSource/HTTP streams cleanly without a 2-3s cold-open stall
+        assertTrue(
+            shouldEvictPartialPlayerCacheSpan(
+                cachedBytesAtStart = 65_536L,
+                cachedContentLength = 3_800_000L,
+                expectedContentLength = 3_800_000L,
+            ),
+        )
+        // Substantial 512 KiB prefix with mismatched content length (quality/container changed) -> evict to prevent splice corruption
+        assertTrue(
+            shouldEvictPartialPlayerCacheSpan(
+                cachedBytesAtStart = 512L * 1024L,
+                cachedContentLength = 2_900_000L,
+                expectedContentLength = 3_800_000L,
+            ),
+        )
+        // Substantial 512 KiB prefix with matching content length -> keep
+        assertFalse(
+            shouldEvictPartialPlayerCacheSpan(
+                cachedBytesAtStart = 512L * 1024L,
+                cachedContentLength = 3_800_000L,
+                expectedContentLength = 3_800_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun pcm16OnlyProcessorsAreInactiveOnFloatPcmAndActiveOnPcm16() {
+        val crossfade = CrossfadeFilterAudioProcessor()
+        val sleepFade = SleepFadeAudioProcessor { 1f }
+        val floatFmt = AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_FLOAT)
+        val pcm16Fmt = AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT)
+
+        assertEquals(AudioProcessor.AudioFormat.NOT_SET, crossfade.configure(floatFmt))
+        crossfade.flush()
+        assertFalse("CrossfadeFilter must not claim active on unsupported float PCM", crossfade.isActive())
+
+        assertEquals(AudioProcessor.AudioFormat.NOT_SET, sleepFade.configure(floatFmt))
+        sleepFade.flush()
+        assertFalse("SleepFade must not claim active on unsupported float PCM", sleepFade.isActive())
+
+        assertEquals(pcm16Fmt, crossfade.configure(pcm16Fmt))
+        crossfade.flush()
+        assertTrue(crossfade.isActive())
+
+        assertEquals(pcm16Fmt, sleepFade.configure(pcm16Fmt))
+        sleepFade.flush()
+        assertTrue(sleepFade.isActive())
+    }
+
+    @Test
+    fun formatPlaybackExceptionDetailsIncludesCodeAndNestedCauseChain() {
+        val rootCause = SocketTimeoutException("Read timed out after 30000ms")
+        val wrapped = IOException("Upstream tail failed", rootCause)
+        val formatted =
+            formatPlaybackErrorDetails(
+                errorCodeName = "ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT",
+                errorCode = PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                message = "Source error",
+                cause = wrapped,
+            )
+        assertTrue(formatted.contains("ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT"))
+        assertTrue(formatted.contains("IOException(Upstream tail failed)"))
+        assertTrue(formatted.contains("SocketTimeoutException(Read timed out after 30000ms)"))
+
+        val eofFormatted =
+            formatPlaybackErrorDetails(
+                errorCodeName = "ERROR_CODE_IO_UNSPECIFIED",
+                errorCode = PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                message = "Source error",
+                cause = EOFException("Upstream tail ended prematurely"),
+            )
+        assertTrue(eofFormatted.contains("ERROR_CODE_IO_UNSPECIFIED"))
+        assertTrue(eofFormatted.contains("EOFException(Upstream tail ended prematurely)"))
+    }
+
+    @Test
+    fun retryableErrorCodesCoverInvalidContentTypeManifestAndTimeout() {
+        assertTrue(isRetryablePlaybackErrorCode(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS))
+        assertTrue(isRetryablePlaybackErrorCode(PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE))
+        assertTrue(isRetryablePlaybackErrorCode(PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED))
+        assertTrue(isRetryablePlaybackErrorCode(PlaybackException.ERROR_CODE_TIMEOUT))
+        assertFalse(isRetryablePlaybackErrorCode(PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED))
+    }
+
+    @Test
+    fun streamUrlQueryExpireDetectsStaleUrlsAcrossDayBoundary() {
+        val nowSec = 1_750_000_000L
+        // Expired 10 hours ago -> must be rejected even if Room DB timestamp drifted
+        assertTrue(
+            isStreamUrlExpiredByQuery(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?expire=${nowSec - 36_000}&itag=251",
+                nowEpochSec = nowSec,
+            ),
+        )
+        // Expiring within 120s safety margin -> treated as expired
+        assertTrue(
+            isStreamUrlExpiredByQuery(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?itag=251&expire=${nowSec + 60}",
+                nowEpochSec = nowSec,
+            ),
+        )
+        // Fresh 5 hours remaining -> valid
+        assertFalse(
+            isStreamUrlExpiredByQuery(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?itag=251&expire=${nowSec + 18_000}",
+                nowEpochSec = nowSec,
+            ),
+        )
+        // External CDN URL without expire= param -> not marked expired
+        assertFalse(
+            isStreamUrlExpiredByQuery(
+                "https://aac.saavncdn.com/123/track_320.mp4",
+                nowEpochSec = nowSec,
+            ),
+        )
+    }
+
+    @Test
+    fun precachedPlayerStaleGuardExpiresOvernightPlayers() {
+        val createdAt = 10_000L
+        // 1 hour old -> still fresh
+        assertFalse(isPrecachedPlayerStale(createdAt, createdAt + 60L * 60L * 1000L))
+        // 3 hours old -> stale (expired before YouTube's 6h URL TTL)
+        assertTrue(isPrecachedPlayerStale(createdAt, createdAt + AndroidLoadControlConfig.MAX_PRECACHE_AGE_MS))
+        // 24 hours old -> stale
+        assertTrue(isPrecachedPlayerStale(createdAt, createdAt + 24L * 60L * 60L * 1000L))
+    }
+
     @Test
     fun sanitizeMediaDurationNeverLeaksTimeUnsetOrNegativeDuration() {
         assertEquals(0L, sanitizeMediaDuration(C.TIME_UNSET, 0L))

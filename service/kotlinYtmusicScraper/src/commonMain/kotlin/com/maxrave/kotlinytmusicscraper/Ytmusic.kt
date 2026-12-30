@@ -107,7 +107,8 @@ private const val DOWNLOAD_USER_AGENT =
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 private const val DEFAULT_PARALLEL_DOWNLOADS = 4
 private const val CHUNK_SIZE = 1024L * 1024L // 1MB per chunk
-private const val FAST_HEAD_PROBE_BYTES = 32_768L // 32 KB (~2s Opus / full AAC header)
+private const val FAST_HEAD_PROBE_BYTES =
+    com.maxrave.domain.data.player.HeadChunkCache.MAX_CHUNK_BYTES.toLong() // 128 KiB (~6.5-8.2s Opus/AAC runway)
 private const val FAST_PLAYER_FIELD_MASK =
     "playabilityStatus(status,reason)," +
         "streamingData.adaptiveFormats(itag,url,mimeType,bitrate,audioSampleRate,contentLength)," +
@@ -577,45 +578,55 @@ class Ytmusic {
             contentType(ContentType.Application.Json)
         }
 
-    private val contentRangeTotalRegex = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+    private val contentRangeTotalRegex = Regex("""bytes\s+0-\d+/(\d+)""", RegexOption.IGNORE_CASE)
 
     /**
-     * Probes an extracted media URL with a fast 32 KB byte-range GET (`bytes=0-32767`, ~2 s of Opus
-     * or full MP4 header + opening AAC frames), verifies both a 2xx status and genuine non-HTML/JSON
-     * media payload bytes (`>= 64` bytes), and stores the captured head chunk in
-     * [com.maxrave.domain.data.player.HeadChunkCache] so playback starts from RAM in 0 ms while
-     * reusing the warmed HTTP/2 + TLS connection for bytes `32768..EOF`.
+     * Probes an extracted media URL with a 128 KiB byte-range GET (`bytes=0-131071`, ~6.5-8.2 s
+     * of Opus/AAC), verifies both a 2xx status and genuine non-HTML/JSON media payload bytes
+     * (`>= 64` bytes), and stores the captured head chunk in
+     * [com.maxrave.domain.data.player.HeadChunkCache] when upstream honors HTTP 206 Partial
+     * Content from byte 0 so playback starts from RAM in 0 ms without a 2-3 s tail handoff stall.
      */
     suspend fun probeAndCaptureHeadChunk(
         url: String,
         userAgent: String? = null,
+        cacheHead: Boolean = true,
     ): Pair<ByteArray, Long?>? =
         try {
+            val probeBytes = if (cacheHead) FAST_HEAD_PROBE_BYTES else 64L
             withTimeoutOrNull(3_500L) {
                 var captured: Pair<ByteArray, Long?>? = null
                 getProbeClient()
                     .prepareRequest {
                         url(url)
-                        header(HttpHeaders.Range, "bytes=0-${FAST_HEAD_PROBE_BYTES - 1L}")
+                        header(HttpHeaders.Range, "bytes=0-${probeBytes - 1L}")
                         if (!userAgent.isNullOrBlank()) {
                             header(HttpHeaders.UserAgent, userAgent)
                         }
                     }.execute { res ->
                         if (res.status.value in 200..299) {
                             val contentRange = res.headers[HttpHeaders.ContentRange].orEmpty()
-                            val totalBytes =
+                            val rangeTotal =
                                 contentRangeTotalRegex.find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                            val totalBytes =
+                                rangeTotal
                                     ?: if (res.status.value == 200) {
                                         res.headers[HttpHeaders.ContentLength]?.toLongOrNull()
                                     } else {
                                         null
                                     }
-                            val packet = res.bodyAsChannel().readRemaining(FAST_HEAD_PROBE_BYTES)
+                            val packet = res.bodyAsChannel().readRemaining(probeBytes)
                             val bytes = packet.readByteArray()
                             if (bytes.size >= 64) {
                                 val b0 = bytes[0].toInt() and 0xFF
-                                if (b0 != '<'.code && b0 != '{'.code) {
-                                    com.maxrave.domain.data.player.HeadChunkCache.put(url, bytes, totalBytes)
+                                if (b0 != '<'.code && b0 != '{'.code && b0 != '['.code) {
+                                    // Only populate HeadChunkCache when upstream honored HTTP 206
+                                    // Partial Content from byte 0 with a valid Content-Range total;
+                                    // caching a 200 OK response from a server that ignores Range
+                                    // causes tail Range requests to re-send byte 0 mid-stream.
+                                    if (cacheHead && res.status.value == 206 && rangeTotal != null && rangeTotal > 0L) {
+                                        com.maxrave.domain.data.player.HeadChunkCache.put(url, bytes, rangeTotal)
+                                    }
                                     val hostEnd = url.indexOf('/', startIndex = 8)
                                     if (hostEnd > 8 && url.contains("googlevideo.com", ignoreCase = true)) {
                                         lastWarmCdnOrigin = url.substring(0, hostEnd)
@@ -1562,7 +1573,7 @@ class Ytmusic {
         onComplete(isSuccess, lastException)
     }
 
-    suspend fun is403Url(url: String): Boolean = !test403Error(url)
+    suspend fun is403Url(url: String): Boolean = probeAndCaptureHeadChunk(url, cacheHead = false) == null
 
     suspend fun getTidalOAuthToken() =
         httpClient.submitForm(

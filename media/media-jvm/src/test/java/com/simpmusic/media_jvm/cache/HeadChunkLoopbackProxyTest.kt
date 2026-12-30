@@ -276,4 +276,53 @@ class HeadChunkLoopbackProxyTest {
             proxy.close()
         }
     }
+
+    @Test
+    fun largeTailStreamsIn2MiBWindowsAndDeliversExactBytes() {
+        val totalSize = 4_500_000 // 4.5 MB (> 2 MiB window)
+        val fullPayload = ByteArray(totalSize) { idx -> ((idx * 37 + 13) and 0xFF).toByte() }
+        val rangeHeadersSeen = mutableListOf<String?>()
+
+        val upstream = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
+        upstream.createContext("/large.m4a") { ex ->
+            val range = ex.requestHeaders.getFirst("Range")
+            synchronized(rangeHeadersSeen) { rangeHeadersSeen += range }
+            val parsed = HeadChunkLoopbackProxy.parseByteRange(range)
+            val start = parsed?.first?.toInt() ?: 0
+            val end = (parsed?.second?.toInt() ?: (fullPayload.size - 1)).coerceAtMost(fullPayload.size - 1)
+            val slice = fullPayload.copyOfRange(start, end + 1)
+            ex.responseHeaders.add("Content-Range", "bytes $start-$end/${fullPayload.size}")
+            ex.responseHeaders.add("Accept-Ranges", "bytes")
+            ex.sendResponseHeaders(206, slice.size.toLong())
+            ex.responseBody.use { it.write(slice) }
+        }
+        upstream.start()
+
+        val proxy = HeadChunkLoopbackProxy(preferNativeRust = false)
+        try {
+            val upstreamUrl = "http://127.0.0.1:${upstream.address.port}/large.m4a?itag=140"
+            HeadChunkCache.put(
+                upstreamUrl,
+                fullPayload.copyOfRange(0, HeadChunkCache.MAX_CHUNK_BYTES),
+                totalLength = fullPayload.size.toLong(),
+            )
+            val proxiedUrl = proxy.wrapUrl(upstreamUrl, "SimpTest/1.0")
+            val conn = URL(proxiedUrl).openConnection() as HttpURLConnection
+            assertEquals(200, conn.responseCode)
+            val received = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+
+            assertArrayEquals(fullPayload, received)
+            // Tail is 4,500,000 - 131,072 = 4,368,928 bytes -> requires 3 windows of <= 2 MiB each
+            assertEquals("Expected 3 windowed upstream Range requests", 3, rangeHeadersSeen.size)
+            for (hdr in rangeHeadersSeen) {
+                val parsed = HeadChunkLoopbackProxy.parseByteRange(hdr)!!
+                val span = parsed.second!! - parsed.first + 1L
+                assertTrue("Window span $span exceeded 2 MiB cap", span <= 2L * 1024L * 1024L)
+            }
+        } finally {
+            proxy.close()
+            upstream.stop(0)
+        }
+    }
 }

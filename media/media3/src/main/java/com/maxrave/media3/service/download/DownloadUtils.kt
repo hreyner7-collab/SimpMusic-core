@@ -30,6 +30,7 @@ import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.isLive
 import com.maxrave.logger.Logger
+import com.maxrave.media3.exoplayer.isStreamUrlExpiredByQuery
 import com.maxrave.media3.extension.isFullyCached
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -103,7 +104,7 @@ internal class DownloadUtils(
                     val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
                     streamRepository.getNewFormat(id).lastOrNull()?.let {
                         val videoUrl = it.videoUrl
-                        if (videoUrl != null && it.expiredTime > now()) {
+                        if (videoUrl != null && it.expiredTime > now() && !isStreamUrlExpiredByQuery(videoUrl)) {
                             Logger.d("Stream", videoUrl)
                             Logger.d("Stream", "Video from format")
                             val formatFresh = it.expiredTime > now().plusSeconds(120)
@@ -130,7 +131,11 @@ internal class DownloadUtils(
                 } else {
                     streamRepository.getMatchingNewFormat(mediaId, dataStoreManager, isDownloading = true)?.let {
                         val audioUrl = it.audioUrl
-                        if (audioUrl != null && !audioUrl.contains(".m3u8", ignoreCase = true) && it.expiredTime > now()) {
+                        if (audioUrl != null &&
+                            !audioUrl.contains(".m3u8", ignoreCase = true) &&
+                            it.expiredTime > now() &&
+                            !isStreamUrlExpiredByQuery(audioUrl)
+                        ) {
                             Logger.d("Stream", audioUrl)
                             Logger.d("Stream", "Audio from format")
                             val formatFresh = it.expiredTime > now().plusSeconds(120)

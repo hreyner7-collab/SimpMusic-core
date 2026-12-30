@@ -11,6 +11,7 @@ import com.maxrave.domain.data.player.HeadChunkCache
 import com.simpmusic.nativeaudio.RustAudioBridge
 import java.io.EOFException
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -59,6 +60,8 @@ internal class HeadChunkStreamSession(
     private var bytesRemaining: Long = 0L
     private var upstreamBytesRemaining: Long = C.LENGTH_UNSET.toLong()
     private var tailReconnects: Int = 0
+    private var totalTailReconnects: Int = 0
+    private var bytesReadSinceReconnect: Long = 0L
     private var activeUpstream: TailSliceStream? = null
 
     private var tailPrefetch: TailPrefetchTask? = null
@@ -89,6 +92,8 @@ internal class HeadChunkStreamSession(
         bytesRemaining = 0L
         upstreamBytesRemaining = C.LENGTH_UNSET.toLong()
         tailReconnects = 0
+        totalTailReconnects = 0
+        bytesReadSinceReconnect = 0L
 
         val nativeHead =
             if (position >= 0L && RustAudioBridge.isAvailable) {
@@ -235,7 +240,7 @@ internal class HeadChunkStreamSession(
                 prefetchedReadError = null
                 if (canReconnectTail(deferredReadError)) {
                     closeActiveUpstreamQuietly()
-                    tailReconnects++
+                    recordTailReconnect()
                     continue
                 }
                 evictHead(urlStr)
@@ -247,9 +252,9 @@ internal class HeadChunkStreamSession(
                 val truncated =
                     upstreamBytesRemaining != C.LENGTH_UNSET.toLong() && upstreamBytesRemaining > 0L
                 if (truncated) {
-                    if (tailReconnects < MAX_TAIL_RECONNECTS && urlStr.isNotEmpty()) {
+                    if (canReconnectOnTruncatedEof()) {
                         closeActiveUpstreamQuietly()
-                        tailReconnects++
+                        recordTailReconnect()
                         continue
                     }
                     evictHead(urlStr)
@@ -273,7 +278,7 @@ internal class HeadChunkStreamSession(
                 } catch (e: IOException) {
                     if (canReconnectTail(e)) {
                         closeActiveUpstreamQuietly()
-                        tailReconnects++
+                        recordTailReconnect()
                         continue
                     }
                     evictHead(urlStr)
@@ -283,9 +288,9 @@ internal class HeadChunkStreamSession(
                 val truncated =
                     upstreamBytesRemaining != C.LENGTH_UNSET.toLong() && upstreamBytesRemaining > 0L
                 if (truncated) {
-                    if (tailReconnects < MAX_TAIL_RECONNECTS && urlStr.isNotEmpty()) {
+                    if (canReconnectOnTruncatedEof()) {
                         closeActiveUpstreamQuietly()
-                        tailReconnects++
+                        recordTailReconnect()
                         continue
                     }
                     evictHead(urlStr)
@@ -296,6 +301,13 @@ internal class HeadChunkStreamSession(
                 return C.RESULT_END_OF_INPUT
             }
             currentPos += bytesRead
+            if (tailReconnects > 0) {
+                bytesReadSinceReconnect += bytesRead
+                if (bytesReadSinceReconnect >= RECONNECT_PROGRESS_RESET_BYTES) {
+                    tailReconnects = 0
+                    bytesReadSinceReconnect = 0L
+                }
+            }
             if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
                 bytesRemaining = (bytesRemaining - bytesRead).coerceAtLeast(0L)
             }
@@ -368,8 +380,20 @@ internal class HeadChunkStreamSession(
 
     private fun canReconnectTail(error: IOException): Boolean =
         tailReconnects < MAX_TAIL_RECONNECTS &&
+            totalTailReconnects < MAX_TOTAL_TAIL_RECONNECTS &&
             urlStr.isNotEmpty() &&
             !isNonRetryableClientError(error)
+
+    private fun canReconnectOnTruncatedEof(): Boolean =
+        tailReconnects < MAX_TAIL_RECONNECTS &&
+            totalTailReconnects < MAX_TOTAL_TAIL_RECONNECTS &&
+            urlStr.isNotEmpty()
+
+    private fun recordTailReconnect() {
+        tailReconnects++
+        totalTailReconnects++
+        bytesReadSinceReconnect = 0L
+    }
 
     private fun cancelPrefetchAndClearBuffer() {
         tailPrefetch?.cancel()
@@ -402,6 +426,8 @@ internal class HeadChunkStreamSession(
             urlStr = ""
             upstreamBytesRemaining = C.LENGTH_UNSET.toLong()
             tailReconnects = 0
+            totalTailReconnects = 0
+            bytesReadSinceReconnect = 0L
         }
     }
 
@@ -590,30 +616,43 @@ internal class HeadChunkStreamSession(
             }
         }
 
+        @Throws(IOException::class)
         fun takeOver(): TailPrefetchResult {
-            synchronized(lock) {
-                stopReading = true
-                while (!done) {
-                    try {
-                        lock.wait()
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        break
+            var interruptedBeforeDone = false
+            val result =
+                synchronized(lock) {
+                    stopReading = true
+                    while (!done) {
+                        try {
+                            lock.wait()
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            interruptedBeforeDone = true
+                            break
+                        }
+                    }
+                    if (interruptedBeforeDone && !done) {
+                        null
+                    } else {
+                        handedOff = true
+                        val s = upstream
+                        upstream = null
+                        TailPrefetchResult(
+                            upstream = s,
+                            upstreamOpenedLength = upstreamOpenedLength,
+                            buffer = buffer,
+                            bufferedLength = bufferedLength,
+                            eof = eof,
+                            openError = openError,
+                            readError = readError,
+                        )
                     }
                 }
-                handedOff = true
-                val s = upstream
-                upstream = null
-                return TailPrefetchResult(
-                    upstream = s,
-                    upstreamOpenedLength = upstreamOpenedLength,
-                    buffer = buffer,
-                    bufferedLength = bufferedLength,
-                    eof = eof,
-                    openError = openError,
-                    readError = readError,
-                )
+            if (result == null) {
+                cancel()
+                throw InterruptedIOException("Interrupted while waiting for tail prefetch handoff")
             }
+            return result
         }
 
         fun cancel() {
@@ -642,7 +681,9 @@ internal class HeadChunkStreamSession(
 
     companion object {
         private const val MAX_TAIL_OPEN_ATTEMPTS = 2
-        private const val MAX_TAIL_RECONNECTS = 2
+        private const val MAX_TAIL_RECONNECTS = 4
+        private const val MAX_TOTAL_TAIL_RECONNECTS = 12
+        private const val RECONNECT_PROGRESS_RESET_BYTES = 64L * 1024L
         internal const val DEFAULT_PREFETCH_BUFFER_BYTES = 256 * 1024
         private const val PREFETCH_READ_CHUNK_BYTES = 16 * 1024
 

@@ -55,12 +55,106 @@ internal class StreamRepositoryImpl(
 
     companion object {
         private const val PROACTIVE_REFRESH_THRESHOLD_SECONDS = 15L * 60L
+        private const val URL_EXPIRE_SAFETY_MARGIN_SECONDS = 120L
+        private const val SESSION_STATE_TTL_MS = 4L * 60L * 60L * 1000L
+        internal const val REPEATED_INVALIDATION_WINDOW_MS = 5L * 60L * 1000L
+        private val RANGE_QUERY_PARAM_REGEX = Regex("""([?&])range=[^&]*(&?)""", RegexOption.IGNORE_CASE)
+        private val EXPIRE_QUERY_PARAM_REGEX = Regex("""[?&]expire=(\d+)""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Checks the server-issued `expire=<unix_epoch_seconds>` query parameter embedded in
+         * `googlevideo.com` URLs so a stale URL from Room DB (e.g., after 24h uptime, DST shift,
+         * or clock drift) is NEVER treated as fresh even if `NewFormatEntity.expiredTime` disagrees.
+         */
+        @OptIn(kotlin.time.ExperimentalTime::class)
+        internal fun isUrlExpiredByQueryParam(
+            url: String?,
+            nowEpochSeconds: Long = kotlin.time.Clock.System.now().epochSeconds,
+            safetyMarginSeconds: Long = URL_EXPIRE_SAFETY_MARGIN_SECONDS,
+        ): Boolean {
+            if (url.isNullOrBlank()) return false
+            val expireEpoch =
+                EXPIRE_QUERY_PARAM_REGEX.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    ?: return false
+            return expireEpoch <= nowEpochSeconds + safetyMarginSeconds
+        }
+
+        /**
+         * Strips any conflicting `range=` query parameter from progressive stream URLs (which
+         * overrides HTTP `Range:` headers on `googlevideo.com` and causes 2-3s tail handoff
+         * stalls/re-downloads) and appends `cpn=` when missing.
+         */
+        internal fun buildPlayableStreamUrl(
+            rawUrl: String,
+            cpnValue: String?,
+            isManifest: Boolean,
+        ): String {
+            var clean = rawUrl.trim()
+            if (!isManifest && clean.contains("range=", ignoreCase = true)) {
+                while (true) {
+                    val next =
+                        RANGE_QUERY_PARAM_REGEX.replace(clean) { match ->
+                            val leading = match.groupValues[1]
+                            val trailing = match.groupValues[2]
+                            when {
+                                leading == "?" && trailing == "&" -> "?"
+                                leading == "&" && trailing == "&" -> "&"
+                                else -> ""
+                            }
+                        }
+                    if (next == clean) break
+                    clean = next
+                }
+                clean = clean.trimEnd('?', '&')
+            }
+            if (!cpnValue.isNullOrBlank() && !clean.contains("cpn=", ignoreCase = true)) {
+                val sep = if (clean.contains('?')) '&' else '?'
+                clean = "$clean${sep}cpn=$cpnValue"
+            }
+            return clean
+        }
 
         @kotlin.concurrent.Volatile
         private var tidalPausedUntil: LocalDateTime? = null
 
         @kotlin.concurrent.Volatile
         private var tidal429Streak: Int = 0
+    }
+
+    internal class InvalidationRotationTracker(
+        private val windowMs: Long = REPEATED_INVALIDATION_WINDOW_MS,
+    ) {
+        private val recentInvalidations = HashMap<String, Pair<Long, Int>>(32)
+        private val globalInvalidationTimestamps = ArrayDeque<Long>(16)
+
+        fun recordAndShouldRotate(
+            videoId: String,
+            nowMs: Long,
+        ): Boolean {
+            val prev = recentInvalidations[videoId]
+            val nextCount =
+                if (prev != null && nowMs - prev.first < windowMs) {
+                    prev.second + 1
+                } else {
+                    1
+                }
+            if (recentInvalidations.size >= 64) recentInvalidations.clear()
+            recentInvalidations[videoId] = nowMs to nextCount
+
+            while (globalInvalidationTimestamps.isNotEmpty() &&
+                nowMs - globalInvalidationTimestamps.first() >= windowMs
+            ) {
+                globalInvalidationTimestamps.removeFirst()
+            }
+            globalInvalidationTimestamps.addLast(nowMs)
+            val crossTrackBurst = globalInvalidationTimestamps.size >= 3
+            return if (nextCount >= 2 || crossTrackBurst) {
+                if (crossTrackBurst) globalInvalidationTimestamps.clear()
+                true
+            } else {
+                false
+            }
+        }
     }
 
     private class InFlightEntry(
@@ -136,8 +230,10 @@ internal class StreamRepositoryImpl(
     private val recentFormats = LinkedHashMap<String, NewFormatEntity>(128)
     private val nextPlayHqFormats = LinkedHashMap<String, NewFormatEntity>(64)
     private val hqCheckedMutex = Mutex()
-    private val hqCheckedInSession = HashSet<String>(128)
-    private val hqBlockedInSession = HashSet<String>(128)
+    private val hqCheckedInSession = HashMap<String, Long>(128)
+    private val hqBlockedInSession = HashMap<String, Long>(128)
+    private val invalidationHistoryMutex = Mutex()
+    private val invalidationTracker = InvalidationRotationTracker()
     private val prewarmMutex = Mutex()
     private val prewarmInFlightIds = HashSet<String>(32)
 
@@ -170,24 +266,48 @@ internal class StreamRepositoryImpl(
         }
     }
 
+    @OptIn(kotlin.time.ExperimentalTime::class)
     private suspend fun isHqCheckedInSession(videoId: String): Boolean =
-        hqCheckedMutex.withLock { videoId in hqCheckedInSession || videoId in hqBlockedInSession }
+        hqCheckedMutex.withLock {
+            val nowMs = kotlin.time.Clock.System.now().toEpochMilliseconds()
+            val checkedAt = hqCheckedInSession[videoId]
+            val blockedAt = hqBlockedInSession[videoId]
+            val checkedValid = checkedAt != null && (nowMs - checkedAt) < SESSION_STATE_TTL_MS
+            val blockedValid = blockedAt != null && (nowMs - blockedAt) < SESSION_STATE_TTL_MS
+            if (checkedAt != null && !checkedValid) hqCheckedInSession.remove(videoId)
+            if (blockedAt != null && !blockedValid) hqBlockedInSession.remove(videoId)
+            checkedValid || blockedValid
+        }
 
+    @OptIn(kotlin.time.ExperimentalTime::class)
     private suspend fun isHqBlockedInSession(videoId: String): Boolean =
-        hqCheckedMutex.withLock { videoId in hqBlockedInSession }
+        hqCheckedMutex.withLock {
+            val nowMs = kotlin.time.Clock.System.now().toEpochMilliseconds()
+            val blockedAt = hqBlockedInSession[videoId] ?: return@withLock false
+            if (nowMs - blockedAt >= SESSION_STATE_TTL_MS) {
+                hqBlockedInSession.remove(videoId)
+                false
+            } else {
+                true
+            }
+        }
 
+    @OptIn(kotlin.time.ExperimentalTime::class)
     private suspend fun markHqCheckedInSession(videoId: String) {
         hqCheckedMutex.withLock {
+            val nowMs = kotlin.time.Clock.System.now().toEpochMilliseconds()
             if (hqCheckedInSession.size >= 512) hqCheckedInSession.clear()
-            hqCheckedInSession.add(videoId)
+            hqCheckedInSession[videoId] = nowMs
         }
     }
 
+    @OptIn(kotlin.time.ExperimentalTime::class)
     private suspend fun markHqBlockedInSession(videoId: String) {
         hqCheckedMutex.withLock {
+            val nowMs = kotlin.time.Clock.System.now().toEpochMilliseconds()
             if (hqBlockedInSession.size >= 512) hqBlockedInSession.clear()
-            hqBlockedInSession.add(videoId)
-            hqCheckedInSession.add(videoId)
+            hqBlockedInSession[videoId] = nowMs
+            hqCheckedInSession[videoId] = nowMs
         }
     }
 
@@ -204,7 +324,7 @@ internal class StreamRepositoryImpl(
     private suspend fun getRecentFormat(videoId: String): NewFormatEntity? =
         recentFormatMutex.withLock {
             val fmt = recentFormats[videoId] ?: return@withLock null
-            if (fmt.expiredTime.isBefore(now().plusSeconds(120))) {
+            if (fmt.expiredTime.isBefore(now().plusSeconds(120)) || isUrlExpiredByQueryParam(fmt.audioUrl)) {
                 recentFormats.remove(videoId)
                 null
             } else {
@@ -228,7 +348,7 @@ internal class StreamRepositoryImpl(
     ): NewFormatEntity? =
         recentFormatMutex.withLock {
             val fmt = nextPlayHqFormats[videoId] ?: return@withLock null
-            if (fmt.expiredTime.isBefore(now().plusSeconds(120))) {
+            if (fmt.expiredTime.isBefore(now().plusSeconds(120)) || isUrlExpiredByQueryParam(fmt.audioUrl)) {
                 nextPlayHqFormats.remove(videoId)
                 null
             } else if (targetItag == ITAG.AUDIO_OPUS_LOW || fmt.itag != targetItag) {
@@ -266,6 +386,9 @@ internal class StreamRepositoryImpl(
             consumeNextPlayHqFormat(videoId, targetItag)?.let { return it }
         }
         val cached = super.getMatchingNewFormat(videoId, dataStoreManager, isDownloading) ?: return null
+        if (isUrlExpiredByQueryParam(cached.audioUrl)) {
+            return null
+        }
         if (!isDownloading && cached.expiredTime.isBefore(now().plusSeconds(PROACTIVE_REFRESH_THRESHOLD_SECONDS))) {
             prewarmLiveStreamIfStale(dataStoreManager, videoId)
         }
@@ -323,7 +446,7 @@ internal class StreamRepositoryImpl(
     private suspend fun getCachedStreamUrl(key: String): String? =
         streamCacheMutex.withLock {
             val entry = streamUrlCache[key] ?: return null
-            if (entry.expiresAt.isBefore(now().plusSeconds(90))) {
+            if (entry.expiresAt.isBefore(now().plusSeconds(90)) || isUrlExpiredByQueryParam(entry.url)) {
                 streamUrlCache.remove(key)
                 null
             } else {
@@ -354,7 +477,15 @@ internal class StreamRepositoryImpl(
     override fun getNewFormat(videoId: String): Flow<NewFormatEntity?> =
         flow {
             val mem = getRecentFormat(videoId)
-            emit(mem ?: localDataSource.getNewFormat(videoId))
+            val resolved =
+                mem ?: localDataSource.getNewFormat(videoId)?.let { dbFmt ->
+                    if (isUrlExpiredByQueryParam(dbFmt.audioUrl)) {
+                        dbFmt.copy(expiredTime = now().plusSeconds(-1))
+                    } else {
+                        dbFmt
+                    }
+                }
+            emit(resolved)
         }.flowOn(Dispatchers.IO)
 
     override suspend fun getFormatFlow(videoId: String) = localDataSource.getNewFormatAsFlow(videoId)
@@ -413,10 +544,15 @@ internal class StreamRepositoryImpl(
         val oldFormat = getRecentFormat(videoId) ?: localDataSource.getNewFormat(videoId)
         val expiryThreshold = now().plusSeconds(thresholdSeconds)
         if (oldFormat != null) {
+            val expiredByQueryParam =
+                isUrlExpiredByQueryParam(oldFormat.audioUrl, safetyMarginSeconds = thresholdSeconds)
             Logger.d("Stream", "oldFormatExpired: ${oldFormat.expiredTime}")
             Logger.d("Stream", "now: ${now()}")
-            Logger.d("Stream", "isExpired: ${oldFormat.expiredTime.isBefore(expiryThreshold)}")
-            if (!oldFormat.audioUrl.isNullOrBlank() && !oldFormat.expiredTime.isBefore(expiryThreshold)) {
+            Logger.d("Stream", "isExpired: ${oldFormat.expiredTime.isBefore(expiryThreshold) || expiredByQueryParam}")
+            if (!oldFormat.audioUrl.isNullOrBlank() &&
+                !oldFormat.expiredTime.isBefore(expiryThreshold) &&
+                !expiredByQueryParam
+            ) {
                 return
             }
         }
@@ -448,22 +584,39 @@ internal class StreamRepositoryImpl(
             val preferredItag = oldFormat?.itag ?: targetItag
             val twinItag = ITAG.highQualityTwinOf(preferredItag)
             val freshAudioFormat =
-                formats.find { it.itag == preferredItag && !youTube.isManifestUrl(it.url.orEmpty()) }
-                    ?: twinItag?.let { twin -> formats.find { it.itag == twin && !youTube.isManifestUrl(it.url.orEmpty()) } }
-                    ?: formats.find { it.itag == ITAG.AUDIO_OPUS_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
-                    ?: formats.find { it.itag == ITAG.AUDIO_AAC_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
-                    ?: formats.find { it.isAudio && !youTube.isManifestUrl(it.url.orEmpty()) }
-            val freshAudioUrl = freshAudioFormat?.url
+                if (preferMp4AudioContainer) {
+                    formats.find { it.itag == ITAG.AUDIO_AAC_HIGH && !youTube.isManifestUrl(it.url.orEmpty()) }
+                        ?: formats.find { it.itag == ITAG.AUDIO_AAC_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
+                        ?: formats.find {
+                            it.isAudio &&
+                                it.mimeType.startsWith("audio/mp4", ignoreCase = true) &&
+                                !youTube.isManifestUrl(it.url.orEmpty())
+                        }
+                        ?: formats.find { it.isAudio && !youTube.isManifestUrl(it.url.orEmpty()) }
+                } else {
+                    formats.find { it.itag == preferredItag && !youTube.isManifestUrl(it.url.orEmpty()) }
+                        ?: twinItag?.let { twin -> formats.find { it.itag == twin && !youTube.isManifestUrl(it.url.orEmpty()) } }
+                        ?: formats.find { it.itag == ITAG.AUDIO_OPUS_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
+                        ?: formats.find { it.itag == ITAG.AUDIO_AAC_MEDIUM && !youTube.isManifestUrl(it.url.orEmpty()) }
+                        ?: formats.find { it.isAudio && !youTube.isManifestUrl(it.url.orEmpty()) }
+                }
+            val rawFreshAudioUrl = freshAudioFormat?.url
             val freshVideoUrl =
                 if (oldFormat?.videoUrl != null) {
                     formats.find { !it.isAudio && !youTube.isManifestUrl(it.url.orEmpty()) }?.url
                 } else {
                     null
                 }
-            if (freshAudioUrl.isNullOrBlank()) {
+            if (rawFreshAudioUrl.isNullOrBlank()) {
                 Logger.w("UpdateFormat", "Skipped format refresh for $videoId: no fresh stream URL")
                 return@onSuccess
             }
+            val freshAudioUrl =
+                buildPlayableStreamUrl(
+                    rawUrl = rawFreshAudioUrl,
+                    cpnValue = triple.first,
+                    isManifest = youTube.isManifestUrl(rawFreshAudioUrl),
+                )
             val expiresSec = response.streamingData?.expiresInSeconds?.toLong() ?: 0L
             if (expiresSec <= 0L) {
                 Logger.w("UpdateFormat", "Skipped format refresh for $videoId: invalid expiresInSeconds")
@@ -484,10 +637,22 @@ internal class StreamRepositoryImpl(
                     "https://s.youtube.com",
                     "https://music.youtube.com",
                 )
+            val mimeMatch = Regex("""([^;]+);\s*codecs=["']([^"']+)["']""").find(freshAudioFormat.mimeType)
+            val freshMimeType = mimeMatch?.groupValues?.getOrNull(1) ?: freshAudioFormat.mimeType
+            val freshCodecs = mimeMatch?.groupValues?.getOrNull(2) ?: freshAudioFormat.mimeType
+            val freshLoudness = response.playerConfig?.audioConfig?.loudnessDb?.toFloat()
+            val freshLengthSeconds = response.videoDetails?.lengthSeconds?.toIntOrNull()
             val updated =
                 if (oldFormat != null) {
                     oldFormat.copy(
                         itag = freshAudioFormat.itag,
+                        mimeType = freshMimeType,
+                        codecs = freshCodecs,
+                        bitrate = freshAudioFormat.bitrate,
+                        sampleRate = freshAudioFormat.audioSampleRate,
+                        contentLength = freshAudioFormat.contentLength,
+                        loudnessDb = freshLoudness ?: oldFormat.loudnessDb,
+                        lengthSeconds = freshLengthSeconds ?: oldFormat.lengthSeconds,
                         audioUrl = freshAudioUrl,
                         videoUrl = freshVideoUrl,
                         expiredTime = now().plusSeconds(expiresSec),
@@ -497,17 +662,16 @@ internal class StreamRepositoryImpl(
                         cpn = triple.first,
                     )
                 } else {
-                    val mimeMatch = Regex("""([^;]+);\s*codecs=["']([^"']+)["']""").find(freshAudioFormat.mimeType)
                     NewFormatEntity(
                         videoId = videoId,
                         itag = freshAudioFormat.itag,
-                        mimeType = mimeMatch?.groupValues?.getOrNull(1) ?: freshAudioFormat.mimeType,
-                        codecs = mimeMatch?.groupValues?.getOrNull(2) ?: freshAudioFormat.mimeType,
+                        mimeType = freshMimeType,
+                        codecs = freshCodecs,
                         bitrate = freshAudioFormat.bitrate,
                         sampleRate = freshAudioFormat.audioSampleRate,
                         contentLength = freshAudioFormat.contentLength,
-                        loudnessDb = response.playerConfig?.audioConfig?.loudnessDb?.toFloat(),
-                        lengthSeconds = response.videoDetails?.lengthSeconds?.toIntOrNull(),
+                        loudnessDb = freshLoudness,
+                        lengthSeconds = freshLengthSeconds,
                         playbackTrackingVideostatsPlaybackUrl = playbackTrackingPlayback,
                         playbackTrackingAtrUrl = playbackTrackingAtr,
                         playbackTrackingVideostatsWatchtimeUrl = playbackTrackingWatchtime,
@@ -526,6 +690,10 @@ internal class StreamRepositoryImpl(
                 localDataSource.insertNewFormat(updated)
             }
             putRecentFormat(updated)
+            val oldWasExpired =
+                oldFormat == null ||
+                    oldFormat.expiredTime.isBefore(now().plusSeconds(120)) ||
+                    isUrlExpiredByQueryParam(oldFormat.audioUrl)
             val evictedStreamUrls = mutableListOf<String>()
             streamCacheMutex.withLock {
                 val prefix = "$videoId|"
@@ -536,7 +704,13 @@ internal class StreamRepositoryImpl(
                     }
                 }
             }
-            evictedStreamUrls.forEach { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
+            // Only evict the old URL from HeadChunkCache when it was actually expired; during a
+            // proactive background refresh (<15 min left), playback may have just started on the
+            // still-valid old URL and ripping its head chunk out mid-start causes a 2-3s stall.
+            if (oldWasExpired) {
+                oldFormat?.audioUrl?.takeIf { it != freshAudioUrl }?.let { evictedStreamUrls.add(it) }
+                evictedStreamUrls.forEach { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
+            }
             putCachedStreamUrl("$videoId|${updated.itag}|$preferredLang", freshAudioUrl, expiresSec)
             if (targetItag != updated.itag) {
                 putCachedStreamUrl("$videoId|$targetItag|$preferredLang", freshAudioUrl, expiresSec)
@@ -1187,25 +1361,18 @@ internal class StreamRepositoryImpl(
                                 ", expires in ${response.streamingData?.expiresInSeconds}s",
                         )
                     }
-                    val rangeEnd = format?.contentLength?.takeIf { it > 0L && !preferMp4AudioContainer }?.minus(1L)
-                    fun appendSafeYouTubeRange(rawUrl: String, cpnValue: String?): String {
-                        val withCpn = if (cpnValue != null && !rawUrl.contains("cpn=")) "$rawUrl&cpn=$cpnValue" else rawUrl
-                        val isNativeMobileClient =
-                            withCpn.contains("c=IOS", ignoreCase = true) ||
-                                withCpn.contains("c=VISIONOS", ignoreCase = true) ||
-                                withCpn.contains("c=ANDROID", ignoreCase = true)
-                        return if (youTube.isManifestUrl(rawUrl) || withCpn.contains("range=") || rangeEnd == null || isNativeMobileClient) {
-                            withCpn
-                        } else {
-                            "$withCpn&range=0-$rangeEnd"
-                        }
-                    }
                     val resolvedUrl =
                         verifiedExternal?.url
                             ?: if (muxed) {
                                 response.streamingData?.hlsManifestUrl
                             } else {
-                                format?.url?.let { url -> appendSafeYouTubeRange(url, data.first) }
+                                format?.url?.let { url ->
+                                    buildPlayableStreamUrl(
+                                        rawUrl = url,
+                                        cpnValue = data.first,
+                                        isManifest = youTube.isManifestUrl(url),
+                                    )
+                                }
                             }
                     if (!isDownloading && !isVideo && !muxed && resolvedUrl != null) {
                         putCachedStreamUrl(
@@ -1295,7 +1462,7 @@ internal class StreamRepositoryImpl(
                                     ),
                                 cpn = data.first,
                                 expiredTime = now().plusSeconds(response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
-                                audioUrl = if (muxed) response.streamingData?.hlsManifestUrl else format?.url,
+                                audioUrl = if (muxed) response.streamingData?.hlsManifestUrl else resolvedUrl,
                                 videoUrl = if (muxed) response.streamingData?.hlsManifestUrl else videoFormat?.url,
                                 bpm = null,
                                 musicKey = null,
@@ -1490,11 +1657,13 @@ internal class StreamRepositoryImpl(
                 }
             removedNextPlay?.audioUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
             removedRecent?.audioUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
+            removedRecent?.videoUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
             if (removedRecent?.audioUrl?.let { !isYouTubeStreamUrl(it) } == true) {
                 hadExternalUrl = true
             }
             val existingFormat = localDataSource.getNewFormat(videoId)
             existingFormat?.audioUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
+            existingFormat?.videoUrl?.let { com.maxrave.domain.data.player.HeadChunkCache.remove(it) }
             if (existingFormat?.audioUrl?.let { !isYouTubeStreamUrl(it) } == true) {
                 hadExternalUrl = true
             }
@@ -1504,18 +1673,37 @@ internal class StreamRepositoryImpl(
             }
             val candidateUrl =
                 cachedYoutubeUrl
-                    ?: existingFormat
-                        ?.takeIf { !it.expiredTime.isBefore(now()) }
+                    ?: removedRecent
+                        ?.takeIf { !it.expiredTime.isBefore(now()) && !isUrlExpiredByQueryParam(it.audioUrl) }
                         ?.let { fmt ->
                             listOfNotNull(fmt.audioUrl, fmt.videoUrl).firstOrNull(::isYouTubeStreamUrl)
                         }
-            // Only invalidate the shared JS cipher decoder when a fresh YouTube URL actually
-            // fails a 403 probe — never on JioSaavn drops, bot-checks, or missing/expired cache.
-            if (candidateUrl != null &&
-                kotlinx.coroutines.withTimeoutOrNull(2_000L) {
-                    runCatching { youTube.is403Url(candidateUrl) }.getOrDefault(false)
-                } == true
-            ) {
+                    ?: existingFormat
+                        ?.takeIf { !it.expiredTime.isBefore(now()) && !isUrlExpiredByQueryParam(it.audioUrl) }
+                        ?.let { fmt ->
+                            listOfNotNull(fmt.audioUrl, fmt.videoUrl).firstOrNull(::isYouTubeStreamUrl)
+                        }
+            // Invalidate the shared JS cipher decoder + visitorData + client cooldowns when either:
+            // (a) a fresh YouTube URL fails a 403 probe, OR
+            // (b) the same track fails playback repeatedly (>=2 invalidations within 5 min), OR
+            // (c) >=3 tracks fail playback across the session within 5 min (cross-track 24h session rot).
+            @OptIn(kotlin.time.ExperimentalTime::class)
+            val repeatedFailure =
+                recordInvalidationAndShouldRotateExtractor(
+                    videoId = videoId,
+                    nowMs = kotlin.time.Clock.System.now().toEpochMilliseconds(),
+                )
+            val confirmed403 =
+                !repeatedFailure &&
+                    candidateUrl != null &&
+                    kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                        runCatching { youTube.is403Url(candidateUrl) }.getOrDefault(false)
+                    } == true
+            if (repeatedFailure || confirmed403) {
+                Logger.w(
+                    "Stream",
+                    "Rotating extractor + visitorData for $videoId (repeatedFailure=$repeatedFailure, confirmed403=$confirmed403)",
+                )
                 youTube.invalidateExtractor()
             }
             existingFormat?.let { format ->
@@ -1530,6 +1718,14 @@ internal class StreamRepositoryImpl(
             }
         }
     }
+
+    internal suspend fun recordInvalidationAndShouldRotateExtractor(
+        videoId: String,
+        nowMs: Long,
+    ): Boolean =
+        invalidationHistoryMutex.withLock {
+            invalidationTracker.recordAndShouldRotate(videoId, nowMs)
+        }
 
     private fun isYouTubeStreamUrl(url: String): Boolean =
         url.contains("googlevideo.com", ignoreCase = true) ||

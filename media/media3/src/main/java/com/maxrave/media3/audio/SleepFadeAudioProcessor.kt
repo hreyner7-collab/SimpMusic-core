@@ -39,12 +39,8 @@ class SleepFadeAudioProcessor(
         return inputAudioFormat
     }
 
-    /**
-     * Always active: the gain changes at runtime, and a processor dropped from the chain would not
-     * be consulted again until the next flush — by which point the sleep timer has already stopped
-     * playback. The full-gain path below is cheap enough to keep it in place permanently.
-     */
-    override fun isActive(): Boolean = true
+    // isActive() is inherited from BaseAudioProcessor: always active for PCM 16-bit (so runtime
+    // sleep-fade changes take effect immediately), and inactive if onConfigure() returns NOT_SET.
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()

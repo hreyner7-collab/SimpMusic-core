@@ -76,4 +76,12 @@ class RollingAudioCacheTest {
                 dir.deleteRecursively()
             }
         }
+
+    @Test
+    fun defaultBackgroundCacheDelayClearsInitialStartupWindow() {
+        assertTrue(
+            "Background cache delay must clear the 2-3s startup/handoff window",
+            RollingAudioCache.DEFAULT_BACKGROUND_CACHE_DELAY_MS >= 10_000L,
+        )
+    }
 }

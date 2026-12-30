@@ -99,13 +99,22 @@ class MpvPlayerAdapter internal constructor(
     private val playerFactory: ((audioOnly: Boolean, networkCacheSeconds: Int, liveStream: Boolean) -> MpvPlayerHandle?)? = null,
     private val rollingAudioCache: RollingAudioCache? = null,
     private val bufferingStallTimeoutMs: Long = DEFAULT_BUFFERING_STALL_TIMEOUT_MS,
+    private val precacheStartupDelayMs: Long = DEFAULT_PRECACHE_STARTUP_DELAY_MS,
 ) : MediaPlayerInterface {
     constructor(
         coroutineScope: CoroutineScope,
         dataStoreManager: DataStoreManager,
         streamRepository: StreamRepository,
         rollingAudioCache: RollingAudioCache? = null,
-    ) : this(coroutineScope, dataStoreManager, streamRepository, null, rollingAudioCache, DEFAULT_BUFFERING_STALL_TIMEOUT_MS)
+    ) : this(
+        coroutineScope,
+        dataStoreManager,
+        streamRepository,
+        null,
+        rollingAudioCache,
+        DEFAULT_BUFFERING_STALL_TIMEOUT_MS,
+        DEFAULT_PRECACHE_STARTUP_DELAY_MS,
+    )
 
     // Internal state enum for proper state machine
     private enum class InternalState {
@@ -675,6 +684,8 @@ class MpvPlayerAdapter internal constructor(
                         val player = currentPlayer
                         if (player != null) {
                             cachedPosition = positionMs
+                            bufferingStallStartedAtMs = 0L
+                            bufferingStallLastTimeMs = positionMs
                             if (positionMs > 0L || player.time > 0L) {
                                 runCatching {
                                     player.seekTo(positionMs)
@@ -789,6 +800,8 @@ class MpvPlayerAdapter internal constructor(
             // A live broadcast has no start to go back to, so Previous always means the previous track.
             if (cachedPosition > positionThresholdMs && !isCurrentTrackLive()) {
                 Logger.d(TAG, "seekToPrevious: pos=${cachedPosition}ms > ${positionThresholdMs}ms — seeking to start")
+                bufferingStallStartedAtMs = 0L
+                bufferingStallLastTimeMs = 0L
                 currentPlayer?.seekTo(0)
                 syncMirrorsSeek(0)
                 cachedPosition = 0
@@ -799,6 +812,8 @@ class MpvPlayerAdapter internal constructor(
                 seekToInternal(prevIndex, 0L, seq)
             } else if (!isCurrentTrackLive()) {
                 Logger.d(TAG, "seekToPrevious: No previous item, seeking to start")
+                bufferingStallStartedAtMs = 0L
+                bufferingStallLastTimeMs = 0L
                 currentPlayer?.seekTo(0)
                 syncMirrorsSeek(0)
                 cachedPosition = 0
@@ -2447,7 +2462,7 @@ class MpvPlayerAdapter internal constructor(
                         } else {
                             var source =
                                 withContext(Dispatchers.IO) {
-                                    withTimeoutOrNull(25_000L) { extractPlayableUrl(mediaItem) }
+                                    withTimeoutOrNull(25_000L) { extractPlayableUrl(mediaItem, cacheInBackground = true) }
                                 }
                             // Only retry immediately when attempt 1 served a cached format (avoid
                             // doubling extraction storms when getStream() already ran and returned null).
@@ -2460,7 +2475,7 @@ class MpvPlayerAdapter internal constructor(
                                 delay(400L)
                                 source =
                                     withContext(Dispatchers.IO) {
-                                        withTimeoutOrNull(25_000L) { extractPlayableUrl(mediaItem) }
+                                        withTimeoutOrNull(25_000L) { extractPlayableUrl(mediaItem, cacheInBackground = true) }
                                     }
                             }
                             if (source == null || source.url.isEmpty()) {
@@ -2501,6 +2516,10 @@ class MpvPlayerAdapter internal constructor(
                         currentSourceIsLocalCache =
                             !cachedPrecache.source.url.startsWith("http://", ignoreCase = true) &&
                                 !cachedPrecache.source.url.startsWith("https://", ignoreCase = true)
+                        if (effectiveStartMs > 0) {
+                            player.seekTo(effectiveStartMs)
+                            cachedPosition = effectiveStartMs
+                        }
                         if (playNow) {
                             player.play()
                         }
@@ -2513,7 +2532,12 @@ class MpvPlayerAdapter internal constructor(
                                 !source.url.startsWith("http://", ignoreCase = true) &&
                                     !source.url.startsWith("https://", ignoreCase = true)
                             val playbackUrl = buildPlaybackUrl(source)
-                            player.loadFile(playbackUrl, startPaused = !playNow)
+                            // Pass startMs directly to loadFile so mpv starts at the resume position
+                            // without playing 100ms from 0:00 and issuing a redundant mid-startup seek.
+                            player.loadFile(playbackUrl, startPaused = !playNow, startMs = effectiveStartMs)
+                            if (effectiveStartMs > 0) {
+                                cachedPosition = effectiveStartMs
+                            }
                             reloadMirrorsInternal(playbackUrl, effectiveStartMs, playNow)
                         } else {
                             Logger.e(TAG, "resolvedSource is null — should not happen")
@@ -2522,19 +2546,13 @@ class MpvPlayerAdapter internal constructor(
                         }
                     }
 
-                    if (effectiveStartMs > 0) {
-                        delay(100)
-                        player.seekTo(effectiveStartMs)
-                        cachedPosition = effectiveStartMs
-                    }
-
                     precacheConsecutiveFailures = 0
                     precacheCooldownUntilMs = 0L
 
-                    // Always transition to READY first so UI receives
-                    // isLoading=false via STATE_READY. The READY handler
-                    // will auto-call playInternal() when internalPlayWhenReady is true.
-                    transitionToState(InternalState.READY)
+                    // Transition directly to PLAYING when playNow is true (loadFile/play and
+                    // reloadMirrorsInternal have already started playback) so we don't double-call
+                    // player.play() or trigger a redundant syncMirrorsPlay() seek on startup.
+                    transitionToState(if (playNow) InternalState.PLAYING else InternalState.READY)
 
                     // Start position updates
                     startPositionUpdates()
@@ -3313,6 +3331,7 @@ class MpvPlayerAdapter internal constructor(
         // but with isReleased guard in MpvPlayer, this is safe.
         secondaryPlayer?.release()
         secondaryPlayer = null
+        secondaryPlayerUrl = null
         if (revertIndex && crossfadeFromIndex >= 0) {
             localCurrentMediaItemIndex = crossfadeFromIndex
             playlist.getOrNull(crossfadeFromIndex)?.let { mediaItem ->
@@ -3550,6 +3569,7 @@ class MpvPlayerAdapter internal constructor(
                 Logger.d(TAG, "Crossfade cancelled")
                 nextPlayer.release()
                 secondaryPlayer = null
+                secondaryPlayerUrl = null
                 setCrossfading(false)
             }
         }
@@ -4257,6 +4277,12 @@ class MpvPlayerAdapter internal constructor(
                         cachedVisualizerSpectrum = spec
                     }
                     if (spec == null && !LiveStreamRegistry.isLive(mediaId)) {
+                        // Let remote streams finish their initial 0-4s startup/handoff window before
+                        // spawning a second libmpv PCM decode against the same upstream URL.
+                        if (!currentSourceIsLocalCache) {
+                            delay(4_000L)
+                        }
+                        if (cachedVisualizerMediaId != mediaId) return@launch
                         runCatching {
                             MpvWaveformReader.read(mediaId, {}) { waveformSourceUrl(mediaId) }
                             if (specFile.isFile && specFile.length() in 4L..8_000_000L && cachedVisualizerMediaId == mediaId) {
@@ -4393,8 +4419,12 @@ class MpvPlayerAdapter internal constructor(
                     while (
                         isActive &&
                         !currentSourceIsLocalCache &&
-                        waitMs < 2_500L &&
-                        (internalState == InternalState.PREPARING || (internalPlayWhenReady && cachedPosition == 0L && currentPlayer != null))
+                        waitMs < precacheStartupDelayMs &&
+                        (
+                            internalState == InternalState.PREPARING ||
+                                cachedIsLoading ||
+                                (internalPlayWhenReady && cachedPosition < precacheStartupDelayMs && currentPlayer != null)
+                        )
                     ) {
                         delay(100)
                         waitMs += 100L
@@ -4713,7 +4743,10 @@ class MpvPlayerAdapter internal constructor(
      * `edl://` URL by [buildPlaybackUrl] (mpv's equivalent of VLC's `--input-slave`
      * and Android's MergingMediaSource).
      */
-    private suspend fun extractPlayableUrl(mediaItem: GenericMediaItem): PlayableSource? {
+    private suspend fun extractPlayableUrl(
+        mediaItem: GenericMediaItem,
+        cacheInBackground: Boolean = false,
+    ): PlayableSource? {
         Logger.w(TAG, "Extracting playable URL for ${mediaItem.mediaId}")
         val shouldFindVideo =
             mediaItem.isVideo() &&
@@ -4795,7 +4828,7 @@ class MpvPlayerAdapter internal constructor(
                         runCatching { streamRepository.updateFormat(videoId) }
                     }
                 }
-                if (!LiveStreamRegistry.isLive(videoId) && !audioUrl.contains(".m3u8", ignoreCase = true)) {
+                if (cacheInBackground && !LiveStreamRegistry.isLive(videoId) && !audioUrl.contains(".m3u8", ignoreCase = true)) {
                     rollingAudioCache?.cacheUrlInBackground(videoId, audioUrl)
                 }
                 return PlayableSource(isVideo = false, url = audioUrl, fromCachedFormat = true, videoId = videoId)
@@ -4862,7 +4895,7 @@ class MpvPlayerAdapter internal constructor(
                 Logger.d(TAG, "Stream Audio $audioUrl")
                 // getStream above is also where a live broadcast is first recognised.
                 val live = LiveStreamRegistry.isLive(videoId)
-                if (!live) {
+                if (cacheInBackground && !live) {
                     rollingAudioCache?.cacheUrlInBackground(videoId, audioUrl)
                 }
                 return PlayableSource(isVideo = false, url = audioUrl, isLive = live, videoId = videoId)
@@ -4892,6 +4925,7 @@ class MpvPlayerAdapter internal constructor(
 
 private const val PRECACHE_MAX_AGE_MS = 10L * 60L * 1000L
 private const val DEFAULT_BUFFERING_STALL_TIMEOUT_MS = 8_000L
+private const val DEFAULT_PRECACHE_STARTUP_DELAY_MS = 5_000L
 private const val MPV_AUTO_DEVICE = "auto"
 
 /**

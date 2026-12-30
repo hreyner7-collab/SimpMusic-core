@@ -21,6 +21,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -67,7 +68,10 @@ import com.maxrave.logger.Logger
 import com.maxrave.media3.cast.CastHandoffManager
 import com.maxrave.media3.waveform.WaveformReader
 import com.maxrave.media3.cast.CastStreamResolver
+import com.maxrave.media3.exoplayer.AndroidLoadControlConfig
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter
+import com.maxrave.media3.exoplayer.isStreamUrlExpiredByQuery
+import com.maxrave.media3.exoplayer.shouldEvictPartialPlayerCacheSpan
 import com.maxrave.media3.extension.isFullyCached
 import com.maxrave.media3.repository.CacheRepositoryImpl
 import com.maxrave.media3.service.SimpleMediaService
@@ -338,13 +342,33 @@ private fun provideResolvingDataSourceFactory(
                 val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
                 streamRepository.getNewFormat(id).lastOrNull()?.let {
                     val videoUrl = it.videoUrl
-                    if (videoUrl != null && it.expiredTime > now()) {
+                    if (videoUrl != null && it.expiredTime > now() && !isStreamUrlExpiredByQuery(videoUrl)) {
                         Logger.d("Stream", videoUrl)
                         Logger.d("Stream", "Video from format")
                         val formatFresh = it.expiredTime > now().plusSeconds(120)
                         val is403Url = if (formatFresh) false else (streamRepository.is403Url(videoUrl).firstOrNull() != false)
                         Logger.d("Stream", "is 403 $is403Url (fresh=$formatFresh)")
                         if (!is403Url) {
+                            if (dataSpec.position == 0L) {
+                                runCatching {
+                                    val cachedAtStart =
+                                        playerCache.getCachedLength(
+                                            mediaId,
+                                            0L,
+                                            AndroidLoadControlConfig.MIN_USEFUL_PARTIAL_CACHE_BYTES,
+                                        )
+                                    val cachedTotal =
+                                        ContentMetadata.getContentLength(playerCache.getContentMetadata(mediaId))
+                                    if (shouldEvictPartialPlayerCacheSpan(
+                                            cachedBytesAtStart = cachedAtStart,
+                                            cachedContentLength = cachedTotal,
+                                            expectedContentLength = null,
+                                        )
+                                    ) {
+                                        playerCache.removeResource(mediaId)
+                                    }
+                                }
+                            }
                             dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(videoUrl).toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
                             resolved = true
                             return@withTimeoutOrNull Unit
@@ -361,6 +385,13 @@ private fun provideResolvingDataSourceFactory(
                     ?.let {
                         Logger.d("Stream", it)
                         Logger.d("Stream", "Video")
+                        if (dataSpec.position == 0L) {
+                            runCatching {
+                                if (playerCache.getCachedSpans(mediaId).isNotEmpty()) {
+                                    playerCache.removeResource(mediaId)
+                                }
+                            }
+                        }
                         dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(it).toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
                         resolved = true
                     }
@@ -378,13 +409,33 @@ private fun provideResolvingDataSourceFactory(
                     if (audioUrl != null) {
                         previousHostForMidStream = runCatching { audioUrl.toUri().host?.lowercase() }.getOrNull()
                     }
-                    if (audioUrl != null && it.expiredTime > now()) {
+                    if (audioUrl != null && it.expiredTime > now() && !isStreamUrlExpiredByQuery(audioUrl)) {
                         Logger.d("Stream", audioUrl)
                         Logger.d("Stream", "Audio from format")
                         val formatFresh = it.expiredTime > now().plusSeconds(120)
                         val is403Url = if (formatFresh) false else (streamRepository.is403Url(audioUrl).firstOrNull() != false)
                         Logger.d("Stream", "is 403 $is403Url (fresh=$formatFresh)")
                         if (!is403Url) {
+                            if (dataSpec.position == 0L) {
+                                runCatching {
+                                    val cachedAtStart =
+                                        playerCache.getCachedLength(
+                                            mediaId,
+                                            0L,
+                                            AndroidLoadControlConfig.MIN_USEFUL_PARTIAL_CACHE_BYTES,
+                                        )
+                                    val cachedTotal =
+                                        ContentMetadata.getContentLength(playerCache.getContentMetadata(mediaId))
+                                    if (shouldEvictPartialPlayerCacheSpan(
+                                            cachedBytesAtStart = cachedAtStart,
+                                            cachedContentLength = cachedTotal,
+                                            expectedContentLength = it.contentLength,
+                                        )
+                                    ) {
+                                        playerCache.removeResource(mediaId)
+                                    }
+                                }
+                            }
                             val cleanUrl = stripConflictingRangeQuery(audioUrl)
                             val isExternalCdn = !cleanUrl.contains("googlevideo.com", ignoreCase = true)
                             dataSpecReturn =
@@ -477,7 +528,8 @@ internal suspend fun preResolveCachedStreamIfNeeded(
         val hasFreshFormat =
             existingUrl != null &&
                 existing != null &&
-                existing.expiredTime > now().plusSeconds(minRemainingSeconds)
+                existing.expiredTime > now().plusSeconds(minRemainingSeconds) &&
+                !isStreamUrlExpiredByQuery(existingUrl, safetyMarginSec = minRemainingSeconds)
         if (!hasFreshFormat) {
             Logger.d("Stream", "Pre-resolving fresh stream in background for cached $id (isVideo=$isVideo)")
             streamRepository
@@ -612,7 +664,7 @@ private fun provideRendererFactory(context: Context): DefaultRenderersFactory =
                         emptyArray(),
                         SilenceSkippingAudioProcessor(
                             2_000_000,
-                            (20_000 / 2_000_000).toFloat(),
+                            20_000f / 2_000_000f,
                             2_000_000,
                             0,
                             256,
@@ -716,13 +768,13 @@ private fun provideLoadControl(): LoadControl =
         .Builder()
         .setBufferDurationsMs(
             // Buffer up to 4 minutes ahead (typically the entire song) so Wi-Fi/data dropouts play straight through.
-            90_000,
-            240_000,
+            AndroidLoadControlConfig.MIN_BUFFER_MS,
+            AndroidLoadControlConfig.MAX_BUFFER_MS,
             // bufferForPlaybackMs=
-            0,
+            AndroidLoadControlConfig.BUFFER_FOR_PLAYBACK_MS,
             // bufferForPlaybackAfterRebufferMs=
-            250,
-        ).setBackBuffer(30_000, true)
+            AndroidLoadControlConfig.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+        ).setBackBuffer(AndroidLoadControlConfig.BACK_BUFFER_MS, true)
         .setPrioritizeTimeOverSizeThresholds(true)
         .build()
 

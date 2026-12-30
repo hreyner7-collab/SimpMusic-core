@@ -43,7 +43,7 @@ internal object MultiServiceAudioResolver {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val contentRangeTotalRegex = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+    private val contentRangeTotalRegex = Regex("""bytes\s+0-\d+/(\d+)""", RegexOption.IGNORE_CASE)
     private val scScriptRegex = Regex("""https://a-v2\.sndcdn\.com/assets/[^"]+\.js""")
     private val scClientIdRegex = Regex("""client_id:"([a-zA-Z0-9]{20,40})"""")
 
@@ -494,9 +494,10 @@ internal object MultiServiceAudioResolver {
         try {
             withTimeoutOrNull(3_500L) {
                 var verified: VerifiedHighQualityStream? = null
+                val headProbeBytes = 65_536L
                 httpClient
                     .prepareGet(url) {
-                        header(HttpHeaders.Range, "bytes=0-32767")
+                        header(HttpHeaders.Range, "bytes=0-${headProbeBytes - 1L}")
                         header(HttpHeaders.UserAgent, BROWSER_UA)
                     }.execute { res ->
                         val status = res.status.value
@@ -516,7 +517,7 @@ internal object MultiServiceAudioResolver {
                         val contentRange = res.headers[HttpHeaders.ContentRange].orEmpty()
                         val rangeTotal = contentRangeTotalRegex.find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
                         val totalBytes = rangeTotal ?: res.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: 0L
-                        val packet = res.bodyAsChannel().readRemaining(32_768L)
+                        val packet = res.bodyAsChannel().readRemaining(headProbeBytes)
                         val sample = packet.readByteArray()
                         if (sample.size < 128 || !HighQualityAudioResolver.isPlayableAudioHeader(sample)) {
                             return@execute

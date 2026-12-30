@@ -78,9 +78,13 @@ class MaxBassAudioProcessor(
     private fun refreshLevelIfNeeded(): Int {
         val lvl = levelProvider().coerceIn(0, 2)
         if (lvl != activeLevel && sampleRate > 0) {
+            val wasActive = activeLevel > 0
             activeLevel = lvl
             if (lvl > 0) {
                 coeffs = buildCoeffs(sampleRate.toDouble(), lvl)
+            } else if (wasActive) {
+                state.fill(0.0)
+                subLpState.fill(0.0)
             }
         }
         return lvl

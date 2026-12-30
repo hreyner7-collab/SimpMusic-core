@@ -121,11 +121,11 @@ internal class CommonRepositoryImpl(
                         } finally {
                             cookieReady.complete(Unit)
                         }
-                        if (cookie.isNotEmpty()) {
-                            youTube.visitorData()?.takeIf { it.isNotBlank() }?.let { freshVisitorData ->
-                                youTube.visitorData = freshVisitorData
-                                dataStoreManager.setVisitorData(freshVisitorData)
-                            }
+                        // Refresh visitorData on every startup / cookie change (both logged-in and
+                        // anonymous) so yesterday's persisted DataStore visitorData never rots a session.
+                        youTube.visitorData()?.takeIf { it.isNotBlank() }?.let { freshVisitorData ->
+                            youTube.visitorData = freshVisitorData
+                            dataStoreManager.setVisitorData(freshVisitorData)
                         }
                         Logger.d("YouTube", "New cookie")
                         localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
@@ -188,7 +188,9 @@ internal class CommonRepositoryImpl(
                 launch {
                     dataStoreManager.visitorData.distinctUntilChanged().collectLatest { visitorData ->
                         val normalized = visitorData.ifBlank { null }
-                        if (normalized != null || youTube.visitorData.isNullOrBlank()) {
+                        // Only seed from persisted DataStore when YouTube has no live visitorData yet;
+                        // never overwrite a freshly rotated in-memory visitorData with a stale persisted one.
+                        if (normalized != null && youTube.visitorData.isNullOrBlank()) {
                             youTube.visitorData = normalized
                         }
                     }

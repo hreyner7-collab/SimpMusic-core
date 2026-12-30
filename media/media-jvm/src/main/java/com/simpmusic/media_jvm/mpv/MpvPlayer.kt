@@ -822,11 +822,6 @@ class MpvPlayer private constructor(
                 // Also fires after every seek, so it can't stand in for vlcj's playing() on its
                 // own — it only marks "output has (re)started"; the pause flag decides the rest.
                 playbackRestarted = true
-                val needsStudioOrLoudness =
-                    studioMasteringEnabled || (dynamicLoudnessEnabled && masterPercent < 70) || maxBassLevel > 0
-                if (!mirrorMode && needsStudioOrLoudness && !studioMasteringInstalled && !studioMasteringRejected) {
-                    applyAudioFilters()
-                }
                 listener?.restarted(this)
                 maybeEmitPlayState()
             }
@@ -944,9 +939,11 @@ class MpvPlayer private constructor(
     ) {
         if (isReleased) return
         synchronized(afLock) {
+            val hadCrossfade = crossfadeEntries.isNotEmpty()
             activeSweepFilter = null
             activePitchShift = false
             crossfadeEntries = emptyList()
+            if (hadCrossfade) applyAudioFilters()
         }
         playbackRestarted = false
         lastEmittedPlaying = null
@@ -1025,7 +1022,7 @@ class MpvPlayer private constructor(
             masterPercent = volume.coerceIn(0, 100)
             applyVolume()
         }
-        if (dynamicLoudnessEnabled && !mirrorMode && playbackRestarted) {
+        if (dynamicLoudnessEnabled && !mirrorMode) {
             applyAudioFilters()
         }
     }
@@ -1077,7 +1074,7 @@ class MpvPlayer private constructor(
             sleepPercent = sleep.coerceIn(0, 100)
             applyVolume()
         }
-        if (dynamicLoudnessEnabled && !mirrorMode && playbackRestarted) {
+        if (dynamicLoudnessEnabled && !mirrorMode) {
             applyAudioFilters()
         }
     }
@@ -1402,7 +1399,7 @@ class MpvPlayer private constructor(
         synchronized(afLock) {
             if (studioMasteringEnabled == enabled) return
             studioMasteringEnabled = enabled
-            if (!mirrorMode && playbackRestarted) applyAudioFilters()
+            if (!mirrorMode) applyAudioFilters()
         }
     }
 
@@ -1410,7 +1407,7 @@ class MpvPlayer private constructor(
         synchronized(afLock) {
             if (dynamicLoudnessEnabled == enabled) return
             dynamicLoudnessEnabled = enabled
-            if (!mirrorMode && playbackRestarted) applyAudioFilters()
+            if (!mirrorMode) applyAudioFilters()
         }
     }
 
@@ -1419,12 +1416,12 @@ class MpvPlayer private constructor(
         synchronized(afLock) {
             if (maxBassLevel == clamped) return
             maxBassLevel = clamped
-            if (!mirrorMode && playbackRestarted) applyAudioFilters()
+            if (!mirrorMode) applyAudioFilters()
         }
     }
 
     private fun maxBassEntry(): String? {
-        if (mirrorMode || maxBassLevel <= 0 || !playbackRestarted) return null
+        if (mirrorMode || maxBassLevel <= 0) return null
         return if (maxBassLevel >= 2) {
             // NUCLEAR MAX BASS: +15 dB sub-bass shelf + +6.5 dB punch + mud cut + 0.94 overdrive ceiling
             "@maxbass:lavfi=[highpass=f=22:poles=2," +
@@ -1443,7 +1440,7 @@ class MpvPlayer private constructor(
     }
 
     private fun studioMasteringEntry(): String? {
-        if (mirrorMode || !studioMasteringEnabled || studioMasteringRejected || !playbackRestarted) return null
+        if (mirrorMode || !studioMasteringEnabled || studioMasteringRejected) return null
         // Zero-lookahead Apple Digital Masters EQ + stereo polish + ceiling limiter;
         // high-latency dynaudnorm is excluded so track start and multi-speaker mirrors stay glitch-free.
         return "@studio:lavfi=[" +
@@ -1457,7 +1454,7 @@ class MpvPlayer private constructor(
     }
 
     private fun dynamicLoudnessEntry(): String? {
-        if (mirrorMode || !dynamicLoudnessEnabled || !playbackRestarted) return null
+        if (mirrorMode || !dynamicLoudnessEnabled) return null
         val vol = (masterPercent / 100.0).coerceIn(0.0, 1.0)
         if (vol >= 0.70) return null
         val amount = ((0.70 - vol) / 0.55).coerceIn(0.0, 1.0)
@@ -1985,20 +1982,22 @@ internal fun buildMpvCreateOptions(
     val maxBackBytes = if (mirrorMode) 2 * 1024 * 1024 else 12 * 1024 * 1024
     // reconnect_streamed reopens a connection that ended early — right for VOD streams, wrong for
     // live HLS playlists where each short playlist poll looks like an early EOF to FFmpeg.
+    // Note: stream-lavf-o is a comma-separated key=value list in libmpv, so reconnect_on_http_error
+    // must not contain an unescaped comma (and 403 should fail fast to our URL-refresh retry).
     val lavfReconnect =
         if (liveStream) {
-            "reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=10"
+            "reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=10"
         } else {
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=10"
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=10"
         }
     val opts = LinkedHashMap<String, String>()
     opts["cache"] = "yes"
     opts["cache-secs"] = aheadBufferSecs.toString()
-    // Keep instant track start (`cache-pause-initial=no`), but allow clean mid-track rebuffering
-    // (`cache-pause=yes` + `cache-pause-wait=1.5`) so brief network dips never starve WASAPI into
-    // rapid stop-and-play audio glitches.
+    // Keep instant track start (`cache-pause-initial=no`), and use a tight mid-track rebuffer
+    // wait (`cache-pause=yes` + `cache-pause-wait=0.35`) so brief network dips never force a
+    // 1.5-second pause at the 2-3s head-to-tail handoff while still preventing WASAPI underruns.
     opts["cache-pause"] = "yes"
-    opts["cache-pause-wait"] = "1.5"
+    opts["cache-pause-wait"] = "0.35"
     opts["cache-pause-initial"] = "no"
     opts["demuxer-readahead-secs"] = aheadBufferSecs.toString()
     opts["demuxer-lavf-probesize"] = "65536"

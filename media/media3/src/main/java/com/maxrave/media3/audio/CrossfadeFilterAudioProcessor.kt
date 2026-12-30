@@ -78,7 +78,8 @@ class CrossfadeFilterAudioProcessor : BaseAudioProcessor() {
         return inputAudioFormat
     }
 
-    override fun isActive(): Boolean = true
+    // isActive() is inherited from BaseAudioProcessor: true when onConfigure() accepted the format
+    // (PCM 16-bit), false when onConfigure() returned NOT_SET (e.g. PCM float).
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
@@ -128,11 +129,7 @@ class CrossfadeFilterAudioProcessor : BaseAudioProcessor() {
             dst.limit(size)
             return
         }
-        val pos = src.position()
-        for (i in 0 until size) {
-            dst.put(src.get(pos + i))
-        }
-        src.position(pos + size)
+        dst.put(src)
     }
 
     private fun processMonoBlock(input: ByteBuffer, output: ByteBuffer) {

@@ -31,6 +31,9 @@ class MpvPlayerPlaybackFixesTest {
     private class FakeHandle : MpvPlayerHandle {
         var listener: MpvPlayerHandleEventListener? = null
         val loadedCalls = CopyOnWriteArrayList<Triple<String, Boolean, Long>>()
+        val seekCalls = CopyOnWriteArrayList<Long>()
+        val playCallCount = AtomicInteger(0)
+        val filterOrder = CopyOnWriteArrayList<String>()
         val audioDevicesSet = CopyOnWriteArrayList<String>()
         var availableDevicesJson = "[]"
         override val videoFrames: MpvVideoFrameSource? = null
@@ -47,17 +50,21 @@ class MpvPlayerPlaybackFixesTest {
             startPaused: Boolean,
             startMs: Long,
         ) {
+            filterOrder += "loadFile"
             loadedCalls += Triple(url, startPaused, startMs)
             time = startMs
         }
 
-        override fun play() {}
+        override fun play() {
+            playCallCount.incrementAndGet()
+        }
 
         override fun pause() {}
 
         override fun stop() {}
 
         override fun seekTo(timeMs: Long) {
+            seekCalls += timeMs
             time = timeMs
         }
 
@@ -122,6 +129,18 @@ class MpvPlayerPlaybackFixesTest {
         ): Boolean = true
 
         override fun syncEightD(): Boolean = true
+
+        override fun setStudioMasteringEnabled(enabled: Boolean) {
+            if (enabled) filterOrder += "studioMastering"
+        }
+
+        override fun setDynamicLoudnessEnabled(enabled: Boolean) {
+            if (enabled) filterOrder += "dynamicLoudness"
+        }
+
+        override fun setMaxBassLevel(level: Int) {
+            if (level > 0) filterOrder += "maxBass:$level"
+        }
 
         override fun setLooping(loop: Boolean) {}
 
@@ -534,10 +553,184 @@ class MpvPlayerPlaybackFixesTest {
     fun `buildMpvCreateOptions enables anti-glitch WASAPI ring buffer and mid-track cache-pause`() {
         val opts = buildMpvCreateOptions(mirrorMode = false, liveStream = false, networkCacheSeconds = 10)
         assertEquals("yes", opts["cache-pause"])
-        assertEquals("1.5", opts["cache-pause-wait"])
+        assertEquals("0.35", opts["cache-pause-wait"])
         assertEquals("no", opts["cache-pause-initial"])
         assertEquals("0.85", opts["audio-buffer"])
         assertEquals("yes", opts["audio-stream-silence"])
         assertEquals("0", opts["audio-wait-open"])
+        assertTrue(opts["stream-lavf-o"]!!.contains("reconnect_on_http_error=5xx"))
+        assertFalse(opts["stream-lavf-o"]!!.contains("reconnect_on_http_error=4xx,5xx"))
+        assertTrue(opts["demuxer-lavf-o"]!!.contains("reconnect_on_http_error=5xx"))
     }
+
+    @Test
+    fun loadTrackAppliesStudioMaxBassBeforeLoadFileAndAvoidsDoublePlayOnStartup() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val createdHandles = CopyOnWriteArrayList<FakeHandle>()
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository = fakeStreamRepo { id -> "https://example.com/$id.m4a" },
+                    playerFactory = { _, _, _ -> FakeHandle().also { createdHandles += it } },
+                )
+            try {
+                adapter.setStudioMasteringEnabled(true)
+                adapter.setDynamicLoudnessEnabled(true)
+                adapter.setMaxBassLevel(2)
+                delay(100L)
+
+                adapter.setMediaItem(track("cleanStart"), playWhenReady = true)
+                delay(350L)
+
+                assertEquals(1, createdHandles.size)
+                val h = createdHandles.first()
+                assertEquals("Fresh loadFile(startPaused=false) must not double-call play()", 0, h.playCallCount.get())
+                val loadIdx = h.filterOrder.indexOf("loadFile")
+                assertTrue("Expected loadFile to be called", loadIdx >= 0)
+                assertTrue(
+                    "Studio mastering must be configured before loadFile",
+                    h.filterOrder.indexOf("studioMastering") in 0 until loadIdx,
+                )
+                assertTrue(
+                    "Dynamic loudness must be configured before loadFile",
+                    h.filterOrder.indexOf("dynamicLoudness") in 0 until loadIdx,
+                )
+                assertTrue(
+                    "MaxBass must be configured before loadFile",
+                    h.filterOrder.indexOf("maxBass:2") in 0 until loadIdx,
+                )
+            } finally {
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
+
+    @Test
+    fun retryPassesStartMsDirectlyToLoadFileWithoutRedundantSeek() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val createdHandles = CopyOnWriteArrayList<FakeHandle>()
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository = fakeStreamRepo { id -> "https://example.com/$id.m4a" },
+                    playerFactory = { _, _, _ -> FakeHandle().also { createdHandles += it } },
+                )
+            try {
+                adapter.setMediaItem(track("resumeTrack"), playWhenReady = true)
+                delay(250L)
+                val first = createdHandles.first()
+                first.length = 200_000L
+                first.time = 15_000L
+                first.listener?.lengthChanged(first, 200_000L)
+                first.listener?.timeChanged(first, 15_000L)
+                delay(50L)
+                first.listener?.finished(first)
+                delay(700L)
+
+                assertTrue("Expected retry handle", createdHandles.size >= 2)
+                val retryHandle = createdHandles.last()
+                assertEquals(15_000L, retryHandle.loadedCalls.last().third)
+                assertTrue(
+                    "Fresh loadFile with startMs must not issue a post-load redundant seekTo",
+                    retryHandle.seekCalls.isEmpty(),
+                )
+            } finally {
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
+
+    @Test
+    fun remotePrecacheWaitsPastStartupWindowBeforeExtractingNextTrack() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val extractedIds = CopyOnWriteArrayList<String>()
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository =
+                        fakeStreamRepo { id ->
+                            extractedIds += id
+                            "https://example.com/$id.m4a"
+                        },
+                    playerFactory = { _, _, _ -> FakeHandle() },
+                    precacheStartupDelayMs = 600L,
+                )
+            try {
+                adapter.setMediaItem(track("cur0"), playWhenReady = true)
+                adapter.addMediaItem(track("next1"))
+                delay(250L)
+                assertFalse(
+                    "Next track must not be precached during the current track's startup window",
+                    extractedIds.contains("next1"),
+                )
+                delay(650L)
+                assertTrue(
+                    "Next track should precache once startup window has elapsed",
+                    extractedIds.contains("next1"),
+                )
+            } finally {
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
+
+    @Test
+    fun seekToPreviousToZeroResetsStallWatchdogWatermark() =
+        runBlocking {
+            val exec = Executors.newSingleThreadExecutor()
+            val scope = CoroutineScope(SupervisorJob() + exec.asCoroutineDispatcher())
+            val createdHandles = CopyOnWriteArrayList<FakeHandle>()
+            val adapter =
+                MpvPlayerAdapter(
+                    coroutineScope = scope,
+                    dataStoreManager = fakeDataStore(),
+                    streamRepository = fakeStreamRepo { id -> "https://example.com/$id.m4a" },
+                    playerFactory = { _, _, _ -> FakeHandle().also { createdHandles += it } },
+                    bufferingStallTimeoutMs = 200L,
+                )
+            try {
+                adapter.setMediaItem(track("rewindTrack"), playWhenReady = true)
+                delay(250L)
+                val h = createdHandles.first()
+                h.length = 180_000L
+                h.time = 45_000L
+                h.listener?.playing(h)
+                h.listener?.timeChanged(h, 45_000L)
+                delay(60L)
+
+                // Rewind to 0 via seekToPrevious (> 3s rule)
+                adapter.seekToPrevious()
+                delay(80L)
+                assertEquals(0L, adapter.currentPosition)
+
+                // Buffering arrives at 4s, then playback advances to 5s -> must NOT trigger stall reload
+                h.time = 4_000L
+                h.listener?.buffering(h, 20f)
+                delay(80L)
+                h.time = 5_000L
+                h.listener?.timeChanged(h, 5_000L)
+                delay(80L)
+                h.time = 6_000L
+                h.listener?.timeChanged(h, 6_000L)
+                delay(150L)
+
+                assertEquals("Advancing playback after rewind must not trigger stall reload", 1, createdHandles.size)
+            } finally {
+                adapter.release()
+                scope.cancel()
+                exec.shutdownNow()
+            }
+        }
 }

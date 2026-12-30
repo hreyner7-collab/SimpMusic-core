@@ -9,6 +9,7 @@ import com.maxrave.logger.Logger
 import dev.maxrave.pipepipe.extractor.NewPipe
 import dev.maxrave.pipepipe.extractor.ServiceList
 import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeApiDecoder
+import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager as PipePipeJsPlayerManager
 import dev.maxrave.pipepipe.extractor.stream.StreamInfo
 import okio.FileSystem
 import okio.IOException
@@ -17,6 +18,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import org.schabi.newpipe.extractor.NewPipe as BraveNewPipe
 import org.schabi.newpipe.extractor.ServiceList as BraveServiceList
+import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager as BraveJsPlayerManager
 import org.schabi.newpipe.extractor.stream.StreamInfo as BraveStreamInfo
 
 private const val TAG = "Extractor"
@@ -25,6 +27,7 @@ private const val REMOTE_TIER = "pipepipe.dev"
 private const val CLIENT_VISIONOS = "visionos"
 private const val CLIENT_WEB = "web"
 private const val CLIENT_TV_DOWNGRADED = "tv_downgraded"
+private const val JS_CACHE_MAX_AGE_MS = 4L * 60L * 60L * 1000L
 
 actual class Extractor {
     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
@@ -40,6 +43,9 @@ actual class Extractor {
 
     @Volatile
     private var remoteTierCooldownUntilMs: Long = 0L
+
+    @Volatile
+    private var lastJsCacheResetAtMs: Long = System.currentTimeMillis()
 
     private data class PipePipeAttempt(
         val streams: List<Pair<Int, String>>?,
@@ -58,6 +64,11 @@ actual class Extractor {
 
     actual fun invalidateDecoder() {
         faradayDecoder.invalidate()
+        runCatching { PipePipeJsPlayerManager.clearAllCaches() }
+        runCatching { BraveJsPlayerManager.clearAllCaches() }
+        remoteTierFailures = 0
+        remoteTierCooldownUntilMs = 0L
+        lastJsCacheResetAtMs = System.currentTimeMillis()
     }
 
     actual fun logIn(cookie: String?) {
@@ -88,6 +99,15 @@ actual class Extractor {
         if (!acquired) return emptyList()
         try {
             if (Thread.currentThread().isInterrupted) return emptyList()
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastJsCacheResetAtMs >= JS_CACHE_MAX_AGE_MS) {
+                Logger.i(TAG, "Rotating PipePipe/BravePipe JS player caches after 4h TTL")
+                runCatching { PipePipeJsPlayerManager.clearAllCaches() }
+                runCatching { BraveJsPlayerManager.clearAllCaches() }
+                remoteTierFailures = 0
+                remoteTierCooldownUntilMs = 0L
+                lastJsCacheResetAtMs = nowMs
+            }
             val effectiveCookie = if (noLogIn) "" else savedCookie
             ServiceList.YouTube.tokens = effectiveCookie
             val isSignedIn = effectiveCookie.isNotBlank()

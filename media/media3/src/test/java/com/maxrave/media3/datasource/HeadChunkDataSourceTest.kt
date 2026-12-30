@@ -12,8 +12,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 @UnstableApi
@@ -411,5 +413,122 @@ class HeadChunkDataSourceTest {
         assertArrayEquals(payload, received)
         assertEquals("1 initial prefetched open + 1 mid-tail reconnect open = 2", 2, upstreamOpens.get())
         assertEquals("All opened upstreams must be closed", 2, closeCounter.get())
+    }
+
+    @Test
+    fun interruptedTakeOverCancelsPrefetchAndThrowsInterruptedIoWithoutSharingLiveStream() {
+        val payload = ByteArray(300_000) { i -> (i and 0xFF).toByte() }
+        val url = "https://rr6---sn-test.googlevideo.com/videoplayback?c=ANDROID&itag=140"
+        HeadChunkCache.put(
+            url = url,
+            bytes = payload.copyOfRange(0, HeadChunkCache.MAX_CHUNK_BYTES),
+            totalLength = payload.size.toLong(),
+        )
+
+        val closeLatch = CountDownLatch(1)
+        val closeCounter = AtomicInteger(0)
+        val openEnteredLatch = CountDownLatch(1)
+
+        val session =
+            HeadChunkStreamSession(
+                openTailSlice = {
+                    object : TailSliceStream {
+                        override val uri: Uri? = null
+                        override val responseHeaders: Map<String, List<String>> = emptyMap()
+
+                        override fun open(
+                            position: Long,
+                            length: Long,
+                        ): Long {
+                            openEnteredLatch.countDown()
+                            try {
+                                Thread.sleep(2_000L)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                throw IOException("Interrupted during open")
+                            }
+                            return (payload.size - position).coerceAtLeast(0L)
+                        }
+
+                        override fun read(
+                            buffer: ByteArray,
+                            offset: Int,
+                            length: Int,
+                        ): Int = C.RESULT_END_OF_INPUT
+
+                        override fun close() {
+                            if (closeCounter.incrementAndGet() == 1) {
+                                closeLatch.countDown()
+                            }
+                        }
+                    }
+                },
+            )
+
+        session.open(url, position = 0L, requestedLength = payload.size.toLong())
+        assertTrue(openEnteredLatch.await(2, TimeUnit.SECONDS))
+
+        // Drain RAM head first
+        val buf = ByteArray(16_384)
+        var headRead = 0
+        while (headRead < HeadChunkCache.MAX_CHUNK_BYTES) {
+            val n = session.read(buf, 0, minOf(buf.size, HeadChunkCache.MAX_CHUNK_BYTES - headRead))
+            assertTrue(n > 0)
+            headRead += n
+        }
+
+        val caughtInterruptedIo = AtomicBoolean(false)
+        val readerThread =
+            Thread {
+                try {
+                    session.read(buf, 0, buf.size)
+                } catch (_: InterruptedIOException) {
+                    caughtInterruptedIo.set(true)
+                }
+            }
+        readerThread.start()
+        Thread.sleep(50L)
+        readerThread.interrupt()
+        readerThread.join(2_000L)
+        session.close()
+
+        assertTrue("Expected InterruptedIOException when takeOver() is interrupted", caughtInterruptedIo.get())
+        assertTrue("Interrupted prefetch upstream must be closed", closeLatch.await(2, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun repeatedMidTailTruncationsWithForwardProgressRecoverWithoutEof() {
+        // 700 KiB payload: 128 KiB head + 572 KiB tail truncated every 96 KiB (5 truncations > old cap of 2)
+        val payload = ByteArray(700_000) { i -> ((i * 29 + 11) and 0xFF).toByte() }
+        val url = "https://rr7---sn-test.googlevideo.com/videoplayback?c=ANDROID&itag=140"
+        HeadChunkCache.put(
+            url = url,
+            bytes = payload.copyOfRange(0, HeadChunkCache.MAX_CHUNK_BYTES),
+            totalLength = payload.size.toLong(),
+        )
+
+        val upstreamOpens = AtomicInteger(0)
+        val closeCounter = AtomicInteger(0)
+        val session =
+            HeadChunkStreamSession(
+                openTailSlice = {
+                    upstreamOpens.incrementAndGet()
+                    // Truncate every upstream open after 96 KiB (forces 5+ reconnects across the 572 KiB tail)
+                    FakeTailSliceStream(
+                        payload = payload,
+                        truncateAfterBytes = AtomicInteger(96 * 1024),
+                        closeCounter = closeCounter,
+                    )
+                },
+                prefetchBufferBytes = 0,
+            )
+
+        session.open(url, position = 0L, requestedLength = payload.size.toLong())
+        val received = readAll(session)
+        session.close()
+
+        assertArrayEquals(payload, received)
+        assertTrue("Expected >= 6 upstream opens across 96 KiB truncated slices, got ${upstreamOpens.get()}", upstreamOpens.get() >= 6)
+        assertEquals("Every opened upstream must be closed", upstreamOpens.get(), closeCounter.get())
     }
 }

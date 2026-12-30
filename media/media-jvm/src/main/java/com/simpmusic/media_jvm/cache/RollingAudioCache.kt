@@ -107,7 +107,7 @@ class RollingAudioCache(
     fun cacheUrlInBackground(
         videoId: String,
         url: String,
-        initialDelayMs: Long = 2_200L,
+        initialDelayMs: Long = DEFAULT_BACKGROUND_CACHE_DELAY_MS,
     ) {
         if (videoId.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://"))) return
         if (url.contains(".m3u8", ignoreCase = true) || url.contains(".mpd", ignoreCase = true)) return
@@ -268,6 +268,8 @@ class RollingAudioCache(
     }
 
     companion object {
+        internal const val DEFAULT_BACKGROUND_CACHE_DELAY_MS = 12_000L
+
         fun defaultRollingCacheDir(): File {
             val base =
                 System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }

@@ -171,10 +171,12 @@ class YouTube {
     /**
      * Set custom visitorData for client (default is @see [DEFAULT_VISITOR_DATA])
      */
+    @OptIn(ExperimentalTime::class)
     var visitorData: String?
         get() = ytMusic.visitorData
         set(value) {
             ytMusic.visitorData = value
+            sessionVisitorDataAtMs = if (value.isNullOrBlank()) 0L else Clock.System.now().toEpochMilliseconds()
         }
 
     var dataSyncId: String?
@@ -1439,7 +1441,21 @@ class YouTube {
     @kotlin.concurrent.Volatile
     private var cachedAnonVisitorAtMs: Long = 0L
 
+    @kotlin.concurrent.Volatile
+    private var lastRustVisitorWarmAtMs: Long = 0L
+
+    @kotlin.concurrent.Volatile
+    private var sessionVisitorDataAtMs: Long = 0L
+
+    @kotlin.concurrent.Volatile
+    private var clientCooldownResetEpoch: Long = 0L
+
+    private var observedClientCooldownEpoch: Long = 0L
+
+    private var observedPipedCooldownEpoch: Long = 0L
+
     private val anonVisitorMutex = Mutex()
+    private val sessionVisitorMutex = Mutex()
     private val pipedMirrorFailures = mutableMapOf<String, Int>()
     private val pipedMirrorCooldownUntilMs = mutableMapOf<String, Long>()
     private val pipedMirrorLock = Mutex()
@@ -1450,22 +1466,58 @@ class YouTube {
     fun invalidateExtractor() {
         cachedAnonVisitorData = null
         cachedAnonVisitorAtMs = 0L
+        lastRustVisitorWarmAtMs = 0L
+        ytMusic.visitorData = null
+        sessionVisitorDataAtMs = 0L
+        clientCooldownResetEpoch += 1L
         ytMusic.invalidateExtractor()
+    }
+
+    @OptIn(ExperimentalTime::class)
+    internal fun isSessionVisitorStale(nowMs: Long = Clock.System.now().toEpochMilliseconds()): Boolean {
+        val current = ytMusic.visitorData
+        if (current.isNullOrBlank()) return true
+        val setAt = sessionVisitorDataAtMs
+        return setAt == 0L || (nowMs - setAt) >= SESSION_VISITOR_MAX_AGE_MS
+    }
+
+    @OptIn(ExperimentalTime::class)
+    internal suspend fun ensureFreshSessionVisitorDataIfStale(
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ): Boolean {
+        if (!isSessionVisitorStale(nowMs)) return false
+        return sessionVisitorMutex.withLock {
+            val nowInside = Clock.System.now().toEpochMilliseconds()
+            if (!isSessionVisitorStale(nowInside)) return@withLock false
+            val fresh =
+                kotlinx.coroutines.withTimeoutOrNull(2_500L) {
+                    visitorData()?.takeIf { it.isNotBlank() }
+                } ?: return@withLock false
+            ytMusic.visitorData = fresh
+            sessionVisitorDataAtMs = nowInside
+            true
+        }
     }
 
     /**
      * Warms native Rust visitorData + HTTP pool, anonymous `visitorData`, Faraday JS cipher runtime,
      * and HTTP/2 + TLS keep-alive sockets in parallel on app launch so Song #1 never blocks on cold initialization.
      */
+    @OptIn(ExperimentalTime::class)
     suspend fun warmUpFastStart() {
         coroutineScope {
             launch(Dispatchers.IO) {
                 if (RustYouTubeRacer.isAvailable) {
-                    runCatching { RustYouTubeRacer.warmUpVisitor() }
+                    runCatching {
+                        if (RustYouTubeRacer.warmUpVisitor()) {
+                            lastRustVisitorWarmAtMs = Clock.System.now().toEpochMilliseconds()
+                        }
+                    }
                 }
             }
             launch(Dispatchers.Default) {
                 runCatching { getCachedAnonymousVisitorData() }
+                runCatching { ensureFreshSessionVisitorDataIfStale() }
             }
             launch(Dispatchers.Default) {
                 runCatching { ytMusic.warmUpConnections() }
@@ -1489,6 +1541,12 @@ class YouTube {
     @OptIn(ExperimentalTime::class)
     private suspend fun isInnerTubeClientCoolingDown(label: String): Boolean =
         innerTubeClientLock.withLock {
+            if (observedClientCooldownEpoch != clientCooldownResetEpoch) {
+                observedClientCooldownEpoch = clientCooldownResetEpoch
+                innerTubeClientFailures.clear()
+                innerTubeClientCooldownUntilMs.clear()
+                return@withLock false
+            }
             val nowMs = Clock.System.now().toEpochMilliseconds()
             val until = innerTubeClientCooldownUntilMs[label] ?: 0L
             if (until <= nowMs) return@withLock false
@@ -1504,6 +1562,11 @@ class YouTube {
         playabilityStatus: String? = null,
     ) =
         innerTubeClientLock.withLock {
+            if (observedClientCooldownEpoch != clientCooldownResetEpoch) {
+                observedClientCooldownEpoch = clientCooldownResetEpoch
+                innerTubeClientFailures.clear()
+                innerTubeClientCooldownUntilMs.clear()
+            }
             if (succeeded) {
                 innerTubeClientFailures.remove(label)
                 innerTubeClientCooldownUntilMs.remove(label)
@@ -1554,6 +1617,12 @@ class YouTube {
     @OptIn(ExperimentalTime::class)
     private suspend fun isPipedMirrorCoolingDown(baseUrl: String): Boolean =
         pipedMirrorLock.withLock {
+            if (observedPipedCooldownEpoch != clientCooldownResetEpoch) {
+                observedPipedCooldownEpoch = clientCooldownResetEpoch
+                pipedMirrorFailures.clear()
+                pipedMirrorCooldownUntilMs.clear()
+                return@withLock false
+            }
             val nowMs = Clock.System.now().toEpochMilliseconds()
             (pipedMirrorCooldownUntilMs[baseUrl] ?: 0L) > nowMs
         }
@@ -1561,6 +1630,11 @@ class YouTube {
     @OptIn(ExperimentalTime::class)
     private suspend fun recordPipedMirrorOutcome(baseUrl: String, succeeded: Boolean) =
         pipedMirrorLock.withLock {
+            if (observedPipedCooldownEpoch != clientCooldownResetEpoch) {
+                observedPipedCooldownEpoch = clientCooldownResetEpoch
+                pipedMirrorFailures.clear()
+                pipedMirrorCooldownUntilMs.clear()
+            }
             if (succeeded) {
                 pipedMirrorFailures.remove(baseUrl)
                 pipedMirrorCooldownUntilMs.remove(baseUrl)
@@ -1573,6 +1647,14 @@ class YouTube {
                 }
             }
         }
+
+    internal suspend fun isPipedMirrorCoolingDownForTest(baseUrl: String): Boolean =
+        isPipedMirrorCoolingDown(baseUrl)
+
+    internal suspend fun recordPipedMirrorOutcomeForTest(
+        baseUrl: String,
+        succeeded: Boolean,
+    ) = recordPipedMirrorOutcome(baseUrl, succeeded)
 
     private data class RacedStreamResult(
         val sourceLabel: String,
@@ -1818,9 +1900,20 @@ class YouTube {
         // Fast path: native Rust 6-client parallel InnerTube racer + byte-0 128 KiB head prewarm.
         // Runs first on both Android (libsimpmusic_audio.so) and Desktop JVM (simpmusic_audio.dll).
         if (RustYouTubeRacer.isAvailable) {
+            @OptIn(ExperimentalTime::class)
+            val nowMs = Clock.System.now().toEpochMilliseconds()
+            val rustVisitorStale =
+                lastRustVisitorWarmAtMs == 0L || nowMs - lastRustVisitorWarmAtMs >= RUST_VISITOR_MAX_AGE_MS
             val rustResult =
                 kotlinx.coroutines.withTimeoutOrNull(6_500L) {
                     kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        if (rustVisitorStale) {
+                            runCatching {
+                                if (RustYouTubeRacer.warmUpVisitor()) {
+                                    lastRustVisitorWarmAtMs = nowMs
+                                }
+                            }
+                        }
                         RustYouTubeRacer.racePlayer(
                             videoId = videoId,
                             gl = locale.gl,
@@ -1847,7 +1940,13 @@ class YouTube {
                     val bestUrl = rustResult.bestAudioUrl
                     if (bestUrl.isNotBlank() && !rustResult.isLive) {
                         val nativeHead = RustYouTubeRacer.getHeadChunk(bestUrl)
-                        if (nativeHead != null) {
+                        val nativeBytesValid =
+                            nativeHead != null &&
+                                nativeHead.first.size >= 64 &&
+                                (nativeHead.first[0].toInt() and 0xFF).let { b0 ->
+                                    b0 != '<'.code && b0 != '{'.code && b0 != '['.code
+                                }
+                        if (nativeBytesValid && nativeHead != null) {
                             val streamDeclaredLen =
                                 rustResult.streams
                                     .firstOrNull { it.url == bestUrl }
@@ -2072,6 +2171,7 @@ class YouTube {
                             delay(380L)
                             runCatching {
                                 kotlinx.coroutines.withTimeout(4500L) {
+                                    ensureFreshSessionVisitorDataIfStale()
                                     ytMusic
                                         .player(
                                             WEB_REMIX,
@@ -3037,6 +3137,10 @@ class YouTube {
 
         const val DEFAULT_VISITOR_DATA = "CgtsZG1ySnZiQWtSbyiMjuGSBg%3D%3D"
 
+        // Rotate native Rust visitorData and session visitorData every 4 hours so long-lived app
+        // processes (>24h) never get stuck on yesterday's visitor token and hit googlevideo 403 Source errors.
+        private const val RUST_VISITOR_MAX_AGE_MS = 4L * 60L * 60L * 1000L
+        internal const val SESSION_VISITOR_MAX_AGE_MS = 4L * 60L * 60L * 1000L
     }
 }
 
@@ -3185,6 +3289,15 @@ fun mergeNewPipeStreams(
         mergedAdaptive.any { !it.url.isNullOrEmpty() } ||
             finalFormats?.any { !it.url.isNullOrEmpty() } == true ||
             streamsList.any { it.first == 96 && it.second.isNotBlank() }
+    val urlDerivedExpiry =
+        deriveExpiresInSecondsFromUrls(
+            streamsList.map { it.second },
+        )
+    val resolvedExpiry =
+        listOfNotNull(
+            streamingData.expiresInSeconds.takeIf { it > 0 },
+            urlDerivedExpiry,
+        ).minOrNull() ?: 21540
     return sigResponse.copy(
         playabilityStatus =
             if (hasAnyPlayableUrl && sigResponse.playabilityStatus.status != "OK") {
@@ -3196,10 +3309,28 @@ fun mergeNewPipeStreams(
             streamingData.copy(
                 formats = finalFormats,
                 adaptiveFormats = mergedAdaptive,
-                expiresInSeconds = streamingData.expiresInSeconds.takeIf { it > 0 } ?: 21540,
+                expiresInSeconds = resolvedExpiry,
                 hlsManifestUrl = streamsList.firstOrNull { it.first == 96 }?.second,
             ),
     )
+}
+
+private val URL_EXPIRE_PARAM_REGEX = Regex("""[?&]expire=(\d+)""", RegexOption.IGNORE_CASE)
+
+@OptIn(ExperimentalTime::class)
+internal fun deriveExpiresInSecondsFromUrls(
+    urls: List<String>,
+    nowEpochSeconds: Long = Clock.System.now().epochSeconds,
+): Int? {
+    val earliest =
+        urls
+            .asSequence()
+            .mapNotNull { url -> URL_EXPIRE_PARAM_REGEX.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() }
+            .filter { it > 0L }
+            .minOrNull()
+            ?: return null
+    val remaining = earliest - nowEpochSeconds
+    return remaining.coerceIn(0L, 21540L).toInt()
 }
 
 private fun synthesizeNewPipeFormat(
