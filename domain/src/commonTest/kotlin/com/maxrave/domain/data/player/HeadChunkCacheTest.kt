@@ -210,4 +210,33 @@ class HeadChunkCacheTest {
             "URL within 30s of googlevideo expire= must be evicted even before monotonic TTL elapses",
         )
     }
+
+    @Test
+    fun normalizesCaseInsensitiveCpnAndRangeParams() {
+        val baseUrl = "https://rr2---sn-abc.googlevideo.com/videoplayback?expire=1800000000&itag=251&c=ANDROID_VR"
+        val payload = ByteArray(1024) { 0x55 }
+        HeadChunkCache.put("$baseUrl&RANGE=0-131071&CPN=UpperCaseCpn", payload, totalLength = 2_000_000L)
+
+        val hit = HeadChunkCache.get("$baseUrl&cpn=LowerCaseCpn")
+        assertNotNull(hit)
+        assertContentEquals(payload, hit.bytes)
+    }
+
+    @Test
+    fun removeNotifiesOnEvictForPrunedExpiredEntriesToo() {
+        val clock = TestTimeSource()
+        val evicted = mutableListOf<String>()
+        HeadChunkCache.onEvict = { evicted.add(it) }
+
+        val expiredUrl = "https://cdn.example.com/expired_during_remove.webm"
+        val activeUrl = "https://cdn.example.com/explicitly_removed.webm"
+        HeadChunkCache.put(expiredUrl, ByteArray(512) { 1 }, totalLength = 2_000_000L, timeSource = clock, ttl = 20.seconds)
+        HeadChunkCache.put(activeUrl, ByteArray(512) { 2 }, totalLength = 2_000_000L, timeSource = clock, ttl = 180.seconds)
+
+        clock += 25.seconds
+        HeadChunkCache.remove(activeUrl)
+
+        assertTrue(activeUrl in evicted, "Explicitly removed URL must trigger onEvict")
+        assertTrue(expiredUrl in evicted, "Expired entry pruned during remove() must also trigger onEvict")
+    }
 }

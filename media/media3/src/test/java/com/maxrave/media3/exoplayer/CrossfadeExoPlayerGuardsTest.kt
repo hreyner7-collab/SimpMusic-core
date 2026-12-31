@@ -384,4 +384,93 @@ class CrossfadeExoPlayerGuardsTest {
         assertNull(watchdog.check("vid_a", false, true, true, true, 0L, 50_000L))
         assertNull(watchdog.check("vid_a", false, true, true, true, 0L, 65_000L))
     }
+
+    @Test
+    fun trackRetryTrackerPreventsInfiniteLoopWhenHeadChunkReachesReadyBefore403() {
+        val tracker = TrackRetryTracker(maxRetries = 3, sustainedProgressResetMs = 10_000L)
+
+        // Attempt 1 fails at 45s -> retry resumes at 45s, plays 2s (reaches STATE_READY at 47s), then 403s again
+        assertEquals(1, tracker.recordAttempt("vid_403", resumePositionMs = 45_000L))
+        assertFalse(
+            "2s of progress must NOT reset retry budget",
+            tracker.onPlaybackProgress("vid_403", positionMs = 47_000L, isPlaying = true, playbackState = Player.STATE_READY),
+        )
+
+        // Attempt 2 fails at 47s -> plays 3s to 50s, then 403s again
+        assertEquals(2, tracker.recordAttempt("vid_403", resumePositionMs = 47_000L))
+        assertFalse(
+            tracker.onPlaybackProgress("vid_403", positionMs = 50_000L, isPlaying = true, playbackState = Player.STATE_READY),
+        )
+
+        // Attempt 3 fails at 50s -> plays 9.9s to 59.9s, still below 10s sustained progress
+        assertEquals(3, tracker.recordAttempt("vid_403", resumePositionMs = 50_000L))
+        assertFalse(
+            tracker.onPlaybackProgress("vid_403", positionMs = 59_999L, isPlaying = true, playbackState = Player.STATE_READY),
+        )
+
+        // Attempt 4 -> exhausted, must return null to break infinite retry loop
+        assertNull(tracker.recordAttempt("vid_403", resumePositionMs = 59_999L))
+        assertEquals(3, tracker.currentAttempts())
+    }
+
+    @Test
+    fun trackRetryTrackerResetsOnlyAfterSustainedPlayingProgressOrTrackChange() {
+        val tracker = TrackRetryTracker(maxRetries = 3, sustainedProgressResetMs = 10_000L)
+
+        assertEquals(1, tracker.recordAttempt("vid_a", resumePositionMs = 20_000L))
+        assertEquals(2, tracker.recordAttempt("vid_a", resumePositionMs = 20_000L))
+
+        // Paused or buffering past +10s must NOT reset budget
+        assertFalse(
+            tracker.onPlaybackProgress("vid_a", positionMs = 35_000L, isPlaying = false, playbackState = Player.STATE_READY),
+        )
+        assertFalse(
+            tracker.onPlaybackProgress("vid_a", positionMs = 35_000L, isPlaying = true, playbackState = Player.STATE_BUFFERING),
+        )
+        assertFalse(
+            tracker.onPlaybackProgress("vid_other", positionMs = 35_000L, isPlaying = true, playbackState = Player.STATE_READY),
+        )
+        assertEquals(2, tracker.currentAttempts())
+
+        // Actively playing in STATE_READY at anchor + 10s -> resets budget
+        assertTrue(
+            tracker.onPlaybackProgress("vid_a", positionMs = 30_000L, isPlaying = true, playbackState = Player.STATE_READY),
+        )
+        assertEquals(0, tracker.currentAttempts())
+
+        // Later error on same track gets a fresh budget starting at 1
+        assertEquals(1, tracker.recordAttempt("vid_a", resumePositionMs = 90_000L))
+
+        // Switching to a new track resets budget automatically
+        assertEquals(1, tracker.recordAttempt("vid_b", resumePositionMs = 0L))
+        tracker.reset()
+        assertEquals(0, tracker.currentAttempts())
+    }
+
+    @Test
+    fun cachedPositionGuardRejectsIdleOrErroredPlayerToPreserveResumePos() {
+        assertFalse(shouldUpdateCachedPositionFromPlayer(Player.STATE_IDLE, hasPlayerError = false))
+        assertFalse(shouldUpdateCachedPositionFromPlayer(Player.STATE_IDLE, hasPlayerError = true))
+        assertFalse(shouldUpdateCachedPositionFromPlayer(Player.STATE_READY, hasPlayerError = true))
+        assertFalse(shouldUpdateCachedPositionFromPlayer(Player.STATE_BUFFERING, hasPlayerError = true))
+
+        assertTrue(shouldUpdateCachedPositionFromPlayer(Player.STATE_BUFFERING, hasPlayerError = false))
+        assertTrue(shouldUpdateCachedPositionFromPlayer(Player.STATE_READY, hasPlayerError = false))
+        assertTrue(shouldUpdateCachedPositionFromPlayer(Player.STATE_ENDED, hasPlayerError = false))
+    }
+
+    @Test
+    fun activeListenerTargetIncludesSecondaryPlayerOnlyDuringCrossfade() {
+        // Current player is always active
+        assertTrue(isActiveListenerTarget(isCurrentPlayer = true, isSecondaryPlayer = false, isCrossfading = false))
+        assertTrue(isActiveListenerTarget(isCurrentPlayer = true, isSecondaryPlayer = false, isCrossfading = true))
+
+        // Secondary player is active ONLY during crossfade (so incoming 403/tracks are handled)
+        assertTrue(isActiveListenerTarget(isCurrentPlayer = false, isSecondaryPlayer = true, isCrossfading = true))
+        assertFalse(isActiveListenerTarget(isCurrentPlayer = false, isSecondaryPlayer = true, isCrossfading = false))
+
+        // Old/released players are never active
+        assertFalse(isActiveListenerTarget(isCurrentPlayer = false, isSecondaryPlayer = false, isCrossfading = false))
+        assertFalse(isActiveListenerTarget(isCurrentPlayer = false, isSecondaryPlayer = false, isCrossfading = true))
+    }
 }

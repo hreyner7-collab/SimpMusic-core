@@ -50,6 +50,7 @@ import com.maxrave.common.Config.MAIN_PLAYER
 import com.maxrave.common.Config.PLAYER_CACHE
 import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.domain.data.player.HeadChunkCache
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
@@ -68,6 +69,7 @@ import com.maxrave.logger.Logger
 import com.maxrave.media3.cast.CastHandoffManager
 import com.maxrave.media3.waveform.WaveformReader
 import com.maxrave.media3.cast.CastStreamResolver
+import com.maxrave.media3.datasource.ForbiddenStreamUrlTracker
 import com.maxrave.media3.exoplayer.AndroidLoadControlConfig
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter
 import com.maxrave.media3.exoplayer.isStreamUrlExpiredByQuery
@@ -335,6 +337,7 @@ private fun provideResolvingDataSourceFactory(
         var dataSpecReturn: DataSpec = dataSpec
         var resolved = false
         var previousHostForMidStream: String? = null
+        var previousItagForMidStream: Int? = null
         val completedWithinTimeout =
             runBlocking(Dispatchers.IO) {
                 kotlinx.coroutines.withTimeoutOrNull(25_000L) {
@@ -345,10 +348,16 @@ private fun provideResolvingDataSourceFactory(
                     if (videoUrl != null && it.expiredTime > now() && !isStreamUrlExpiredByQuery(videoUrl)) {
                         Logger.d("Stream", videoUrl)
                         Logger.d("Stream", "Video from format")
+                        val knownForbidden = ForbiddenStreamUrlTracker.isForbidden(videoUrl)
                         val formatFresh = it.expiredTime > now().plusSeconds(120)
-                        val is403Url = if (formatFresh) false else (streamRepository.is403Url(videoUrl).firstOrNull() != false)
-                        Logger.d("Stream", "is 403 $is403Url (fresh=$formatFresh)")
-                        if (!is403Url) {
+                        val is403Url =
+                            knownForbidden ||
+                                (!formatFresh && (streamRepository.is403Url(videoUrl).firstOrNull() != false))
+                        Logger.d("Stream", "is 403 $is403Url (fresh=$formatFresh, known403=$knownForbidden)")
+                        if (is403Url) {
+                            HeadChunkCache.remove(videoUrl)
+                            runCatching { streamRepository.invalidateFormat(id) }
+                        } else {
                             if (dataSpec.position == 0L) {
                                 runCatching {
                                     val cachedAtStart =
@@ -404,18 +413,27 @@ private fun provideResolvingDataSourceFactory(
                     } else {
                         streamRepository.getMatchingNewFormat(mediaId, dataStoreManager)
                     }
+                var rejectedCachedFormatFor403 = false
                 cachedFormat?.let {
                     val audioUrl = it.audioUrl
                     if (audioUrl != null) {
                         previousHostForMidStream = runCatching { audioUrl.toUri().host?.lowercase() }.getOrNull()
+                        previousItagForMidStream = extractItagQueryParam(audioUrl)
                     }
                     if (audioUrl != null && it.expiredTime > now() && !isStreamUrlExpiredByQuery(audioUrl)) {
                         Logger.d("Stream", audioUrl)
                         Logger.d("Stream", "Audio from format")
+                        val knownForbidden = ForbiddenStreamUrlTracker.isForbidden(audioUrl)
                         val formatFresh = it.expiredTime > now().plusSeconds(120)
-                        val is403Url = if (formatFresh) false else (streamRepository.is403Url(audioUrl).firstOrNull() != false)
-                        Logger.d("Stream", "is 403 $is403Url (fresh=$formatFresh)")
-                        if (!is403Url) {
+                        val is403Url =
+                            knownForbidden ||
+                                (!formatFresh && (streamRepository.is403Url(audioUrl).firstOrNull() != false))
+                        Logger.d("Stream", "is 403 $is403Url (fresh=$formatFresh, known403=$knownForbidden)")
+                        if (is403Url) {
+                            rejectedCachedFormatFor403 = true
+                            HeadChunkCache.remove(audioUrl)
+                            runCatching { streamRepository.invalidateFormat(mediaId) }
+                        } else {
                             if (dataSpec.position == 0L) {
                                 runCatching {
                                     val cachedAtStart =
@@ -467,16 +485,32 @@ private fun provideResolvingDataSourceFactory(
                             val freshHost = runCatching { cleanUrl.toUri().host?.lowercase() }.getOrNull()
                             val prevWasYt = previousHostForMidStream?.contains("googlevideo.com") == true
                             val freshIsYt = freshHost?.contains("googlevideo.com") == true
-                            if (prevWasYt != freshIsYt || (!freshIsYt && freshHost != previousHostForMidStream)) {
-                                // Mid-song fallback switched service/container (e.g. YouTube WebM -> JioSaavn MP4):
-                                // throw a retryable IOException so CrossfadeExoPlayerAdapter cleanly rebuilds
-                                // the extractor from scratch at resumePositionMs instead of splicing containers.
-                                throw java.io.IOException("Stream container changed mid-song for $mediaId")
+                            val freshItag = extractItagQueryParam(cleanUrl)
+                            val itagChanged =
+                                prevWasYt &&
+                                    freshIsYt &&
+                                    previousItagForMidStream != null &&
+                                    freshItag != null &&
+                                    previousItagForMidStream != freshItag
+                            if (prevWasYt != freshIsYt || (!freshIsYt && freshHost != previousHostForMidStream) || itagChanged) {
+                                // Mid-song fallback switched service/container/itag (e.g. WebM 251 -> MP4 140
+                                // or YouTube -> JioSaavn): evict incompatible cached spans and throw a retryable
+                                // IOException so CrossfadeExoPlayerAdapter cleanly rebuilds the extractor from
+                                // scratch at resumePositionMs instead of splicing mismatched byte offsets.
+                                runCatching {
+                                    if (playerCache.getCachedSpans(mediaId).isNotEmpty()) {
+                                        playerCache.removeResource(mediaId)
+                                    }
+                                }
+                                throw java.io.IOException(
+                                    "Stream container/itag changed mid-song for $mediaId " +
+                                        "(itag $previousItagForMidStream -> $freshItag)",
+                                )
                             }
                         }
-                        if (dataSpec.position == 0L || cachedFormat == null) {
-                            // Evict stale partial spans on fresh starts or post-invalidation retries
-                            // so a mid-song recovery never splices a new stream onto a poisoned 128 KiB span.
+                        if (dataSpec.position == 0L || cachedFormat == null || rejectedCachedFormatFor403) {
+                            // Evict stale partial spans on fresh starts or post-invalidation/403 retries
+                            // so a recovery never splices a new stream onto a poisoned 128 KiB span.
                             runCatching {
                                 if (playerCache.getCachedSpans(mediaId).isNotEmpty()) {
                                     playerCache.removeResource(mediaId)
@@ -586,7 +620,7 @@ private fun provideMediaSourceFactory(
     ).setLoadErrorHandlingPolicy(LiveStreamAwareLoadErrorHandlingPolicy())
 
 /** The proxy the user configured, for every HTTP source the player opens. */
-private fun provideProxy(dataStoreManager: DataStoreManager): Proxy? =
+internal fun provideProxy(dataStoreManager: DataStoreManager): Proxy? =
     dataStoreManager.getJVMProxy()?.let {
         Proxy(
             when (it.type) {
@@ -697,32 +731,45 @@ private fun provideCacheDataSource(
         ).setCacheWriteDataSinkFactory(null)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
-private val RANGE_QUERY_REGEX = Regex("([?&])range=[^&]*(&?)")
+private val RANGE_QUERY_REGEX = Regex("([?&])range=[^&]*(&?)", RegexOption.IGNORE_CASE)
+private val CLIENT_QUERY_REGEX = Regex("[?&]c=([^&]+)", RegexOption.IGNORE_CASE)
+private val ITAG_QUERY_REGEX = Regex("[?&]itag=(\\d+)", RegexOption.IGNORE_CASE)
+
+internal fun extractItagQueryParam(url: String): Int? =
+    ITAG_QUERY_REGEX.find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
 /**
- * Removes `&range=...` from progressive `googlevideo.com` URLs before Media3 attaches its own
- * `DataSpec.subrange(...)` (`Range: bytes=...` HTTP header), so chunk boundaries and seeks never
- * carry a conflicting URL `range=` parameter alongside the HTTP `Range` header.
+ * Removes all `&range=...` query parameters from progressive `googlevideo.com` URLs before Media3
+ * attaches its own `DataSpec.subrange(...)` (`Range: bytes=...` HTTP header), so chunk boundaries
+ * and seeks never carry a conflicting URL `range=` parameter alongside the HTTP `Range` header.
  */
-private fun stripConflictingRangeQuery(url: String): String {
-    if (!url.contains("range=") || url.contains(".m3u8") || url.contains(".mpd")) return url
-    return RANGE_QUERY_REGEX
-        .replace(url) { match ->
-            val leading = match.groupValues[1]
-            val trailing = match.groupValues[2]
-            when {
-                leading == "?" && trailing == "&" -> "?"
-                leading == "&" && trailing == "&" -> "&"
-                else -> ""
+internal fun stripConflictingRangeQuery(url: String): String {
+    if (!url.contains("range=", ignoreCase = true) || url.contains(".m3u8", ignoreCase = true) || url.contains(".mpd", ignoreCase = true)) {
+        return url
+    }
+    var current = url
+    while (true) {
+        val next =
+            RANGE_QUERY_REGEX.replace(current) { match ->
+                val leading = match.groupValues[1]
+                val trailing = match.groupValues[2]
+                when {
+                    leading == "?" && trailing == "&" -> "?"
+                    leading == "&" && trailing == "&" -> "&"
+                    else -> ""
+                }
             }
-        }.trimEnd('?', '&')
+        if (next == current) break
+        current = next
+    }
+    return current.trimEnd('?', '&')
 }
 
-private fun userAgentForStreamUrl(url: String): String {
+internal fun userAgentForStreamUrl(url: String): String {
     if (!url.contains("googlevideo.com", ignoreCase = true)) {
         return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
     }
-    val client = Regex("[?&]c=([^&]+)").find(url)?.groupValues?.getOrNull(1)?.uppercase()
+    val client = CLIENT_QUERY_REGEX.find(url)?.groupValues?.getOrNull(1)?.uppercase()
     return when (client) {
         "VISIONOS" -> "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)"
         "ANDROID" -> "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
@@ -736,6 +783,75 @@ private fun userAgentForStreamUrl(url: String): String {
     }
 }
 
+/**
+ * Returns `(Origin, Referer)` for browser-based YouTube clients on `googlevideo.com`, or `null`
+ * for native clients (`VISIONOS`, `IOS`, `ANDROID`, `ANDROID_VR`, `ANDROID_MUSIC`, `TVHTML5*`)
+ * and non-YouTube URLs so native clients never send mismatched web `Origin`/`Referer` headers.
+ */
+internal fun streamOriginRefererForUrl(url: String): Pair<String, String>? {
+    if (!url.contains("googlevideo.com", ignoreCase = true)) return null
+    val client = CLIENT_QUERY_REGEX.find(url)?.groupValues?.getOrNull(1)?.uppercase() ?: return null
+    return when (client) {
+        "WEB_REMIX" -> "https://music.youtube.com" to "https://music.youtube.com/"
+        "WEB", "WEB_EMBEDDED_PLAYER" -> "https://www.youtube.com" to "https://www.youtube.com/"
+        "MWEB" -> "https://m.youtube.com" to "https://m.youtube.com/"
+        else -> null
+    }
+}
+
+internal fun applyStreamRequestHeaders(request: okhttp3.Request): okhttp3.Request {
+    val urlStr = request.url.toString()
+    val ua = userAgentForStreamUrl(urlStr)
+    val builder = request.newBuilder().header("User-Agent", ua)
+    if (urlStr.contains("googlevideo.com", ignoreCase = true)) {
+        // Never leak cookies onto googlevideo.com media requests (can trigger 403/IP-cookie mismatch).
+        builder.removeHeader("Cookie")
+        val originReferer = streamOriginRefererForUrl(urlStr)
+        if (originReferer != null) {
+            builder.header("Origin", originReferer.first)
+            builder.header("Referer", originReferer.second)
+        } else {
+            builder.removeHeader("Origin")
+            builder.removeHeader("Referer")
+        }
+    }
+    return builder.build()
+}
+
+/**
+ * Shared OkHttpClient builder for both playback (`Media3ServiceModule`) and offline downloads
+ * (`DownloadUtils`): enforces client-matched `User-Agent`, web-only `Origin`/`Referer`, no
+ * `Cookie` on `googlevideo.com` (including across 302 redirects), and immediately blacklists any
+ * URL that returns HTTP 403/410 in [ForbiddenStreamUrlTracker].
+ */
+internal fun buildStreamOkHttpClient(proxy: Proxy?): OkHttpClient =
+    com.maxrave.ktorext.FastOkHttpPool
+        .applyFastConfig(
+            OkHttpClient
+                .Builder()
+                .connectTimeout(30.seconds)
+                .readTimeout(30.seconds)
+                .addInterceptor { chain ->
+                    val req = applyStreamRequestHeaders(chain.request())
+                    val response = chain.proceed(req)
+                    if (response.code == 403 || response.code == 410) {
+                        val origUrl = req.url.toString()
+                        val finalUrl = response.request.url.toString()
+                        ForbiddenStreamUrlTracker.markForbidden(origUrl)
+                        HeadChunkCache.remove(origUrl)
+                        if (finalUrl != origUrl) {
+                            ForbiddenStreamUrlTracker.markForbidden(finalUrl)
+                            HeadChunkCache.remove(finalUrl)
+                        }
+                    }
+                    response
+                }.addNetworkInterceptor { chain ->
+                    chain.proceed(applyStreamRequestHeaders(chain.request()))
+                }.proxy(
+                    proxy,
+                ),
+        ).build()
+
 /** The network underneath every player source: OkHttp behind the user's proxy, with client-matched User-Agent. */
 @UnstableApi
 private fun provideHttpDataSourceFactory(
@@ -744,22 +860,7 @@ private fun provideHttpDataSourceFactory(
 ): DataSource.Factory =
     DefaultDataSource.Factory(
         context,
-        OkHttpDataSource.Factory(
-            com.maxrave.ktorext.FastOkHttpPool
-                .applyFastConfig(
-                    OkHttpClient
-                        .Builder()
-                        .connectTimeout(30.seconds)
-                        .readTimeout(30.seconds)
-                        .addInterceptor { chain ->
-                            val req = chain.request()
-                            val ua = userAgentForStreamUrl(req.url.toString())
-                            chain.proceed(req.newBuilder().header("User-Agent", ua).build())
-                        }.proxy(
-                            proxy,
-                        ),
-                ).build(),
-        ),
+        OkHttpDataSource.Factory(buildStreamOkHttpClient(proxy)),
     )
 
 @UnstableApi

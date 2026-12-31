@@ -24,7 +24,6 @@ import com.maxrave.media3.R
 import com.maxrave.media3.extension.toCommandButton
 import com.maxrave.media3.utils.CoilBitmapLoader
 import com.maxrave.media3.utils.sizeLimitedForSession
-import kotlinx.coroutines.runBlocking
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import org.koin.core.qualifier.named
@@ -138,38 +137,55 @@ internal class SimpleMediaService :
     }
 
     @UnstableApi
+    private fun releaseSessionResources(pausePlayer: Boolean) {
+        simpleMediaServiceHandler.onUpdateNotification = {}
+        selfControllerFuture?.let { future ->
+            runCatching { MediaController.releaseFuture(future) }
+        }
+        selfControllerFuture = null
+        // Release MediaSession (don't release player - CrossfadeExoPlayerAdapter manages it)
+        mediaSession?.run {
+            if (pausePlayer) {
+                this.player.pause()
+                this.player.playWhenReady = false
+            }
+            // Don't call this.player.release() - CrossfadeExoPlayerAdapter manages player lifecycle
+            this.release()
+        }
+        mediaSession = null
+    }
+
+    @UnstableApi
     fun release() {
         Logger.w("Service", "Starting release process")
-        runBlocking {
-            try {
-                selfControllerFuture?.let { future ->
-                    runCatching { MediaController.releaseFuture(future) }
-                }
-                selfControllerFuture = null
-                // Release MediaSession (don't release player - CrossfadeExoPlayerAdapter manages it)
-                mediaSession?.run {
-                    this.player.pause()
-                    this.player.playWhenReady = false
-                    // Don't call this.player.release() - CrossfadeExoPlayerAdapter manages player lifecycle
-                    this.release()
-                }
-                // Release handler (contains coroutines and jobs, which also releases the adapter)
-                simpleMediaServiceHandler.release()
-                mediaSession = null
-                Logger.w("Service", "Simple Media Service Released")
-            } catch (e: Exception) {
-                Logger.e("Service", "Error during release")
-            }
+        try {
+            releaseSessionResources(pausePlayer = true)
+            // Release handler (contains coroutines and jobs, which also releases the adapter)
+            simpleMediaServiceHandler.release()
+            Logger.w("Service", "Simple Media Service Released")
+        } catch (e: Exception) {
+            Logger.e("Service", "Error during release: ${e.message}", e)
         }
     }
 
     @UnstableApi
     override fun onDestroy() {
-        super.onDestroy()
         Logger.w("Service", "Simple Media Service Destroyed")
-        if (simpleMediaServiceHandler.shouldReleaseOnTaskRemoved()) {
+        val plan = planServiceDestroyCleanup(simpleMediaServiceHandler.shouldReleaseOnTaskRemoved())
+        if (plan.releaseHandler) {
             release()
+        } else if (plan.releaseMediaSession || plan.releaseControllerFuture || plan.clearNotificationCallback) {
+            // Service is being destroyed while killServiceOnExit is false: release service-owned
+            // session/controller/callback references so a restart does not leak ServiceConnection,
+            // Service Context, or crash with duplicate MediaLibrarySession ID, while keeping the
+            // singleton handler alive.
+            try {
+                releaseSessionResources(pausePlayer = plan.pausePlayer)
+            } catch (e: Exception) {
+                Logger.e("Service", "Error releasing session resources in onDestroy: ${e.message}", e)
+            }
         }
+        super.onDestroy()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -224,3 +240,30 @@ internal class SimpleMediaService :
         return appProcessInfo.importance == RunningAppProcessInfo.IMPORTANCE_FOREGROUND
     }
 }
+
+internal data class ServiceDestroyCleanupPlan(
+    val clearNotificationCallback: Boolean,
+    val releaseControllerFuture: Boolean,
+    val releaseMediaSession: Boolean,
+    val pausePlayer: Boolean,
+    val releaseHandler: Boolean,
+)
+
+internal fun planServiceDestroyCleanup(shouldReleaseOnTaskRemoved: Boolean): ServiceDestroyCleanupPlan =
+    if (shouldReleaseOnTaskRemoved) {
+        ServiceDestroyCleanupPlan(
+            clearNotificationCallback = true,
+            releaseControllerFuture = true,
+            releaseMediaSession = true,
+            pausePlayer = true,
+            releaseHandler = true,
+        )
+    } else {
+        ServiceDestroyCleanupPlan(
+            clearNotificationCallback = true,
+            releaseControllerFuture = true,
+            releaseMediaSession = true,
+            pausePlayer = false,
+            releaseHandler = false,
+        )
+    }

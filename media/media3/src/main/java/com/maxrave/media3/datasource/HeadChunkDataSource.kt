@@ -12,10 +12,71 @@ import com.simpmusic.nativeaudio.RustAudioBridge
 import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
+
+/**
+ * Lightweight, bounded in-memory blocklist for stream URLs that recently returned HTTP 403/410
+ * from `googlevideo.com` (or another upstream). Prevents `ResolvingDataSource` and `DownloadUtils`
+ * from handing back the exact same poisoned URL when `NewFormatEntity.expiredTime` still looks
+ * fresh (`> now + 120s`), and guarantees immediate invalidation on retries / seeks / chunk opens.
+ */
+internal object ForbiddenStreamUrlTracker {
+    private const val MAX_ENTRIES: Int = 64
+    private const val DEFAULT_TTL_MS: Long = 10L * 60L * 1000L
+
+    private val entries = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+
+    fun markForbidden(
+        url: String?,
+        ttlMs: Long = DEFAULT_TTL_MS,
+    ) {
+        if (url.isNullOrBlank()) return
+        val key = HeadChunkCache.normalizeUrlKey(url)
+        if (key.isEmpty()) return
+        val now = clockMs()
+        if (entries.size >= MAX_ENTRIES) {
+            pruneExpired(now)
+            if (entries.size >= MAX_ENTRIES) {
+                entries.entries
+                    .minByOrNull { it.value }
+                    ?.key
+                    ?.let { entries.remove(it) }
+            }
+        }
+        entries[key] = now + ttlMs
+    }
+
+    fun isForbidden(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val key = HeadChunkCache.normalizeUrlKey(url)
+        if (key.isEmpty()) return false
+        val expiresAt = entries[key] ?: return false
+        if (clockMs() >= expiresAt) {
+            entries.remove(key, expiresAt)
+            return false
+        }
+        return true
+    }
+
+    fun clear() {
+        entries.clear()
+    }
+
+    private fun pruneExpired(now: Long) {
+        val it = entries.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (now >= e.value) it.remove()
+        }
+    }
+}
 
 /**
  * Zero-wait [DataSource] that serves the verified initial byte chunk (`0..N`, up to 128 KB)
@@ -52,6 +113,7 @@ internal class HeadChunkStreamSession(
     private val onBytesTransferred: (Int) -> Unit = {},
     private val prefetchExecutor: ExecutorService = DEFAULT_PREFETCH_EXECUTOR,
     private val prefetchBufferBytes: Int = DEFAULT_PREFETCH_BUFFER_BYTES,
+    private val onNonRetryableHttpError: (String) -> Unit = { ForbiddenStreamUrlTracker.markForbidden(it) },
 ) {
     private var urlStr: String = ""
     private var headBytes: ByteArray? = null
@@ -150,6 +212,10 @@ internal class HeadChunkStreamSession(
                             maxBufferBytes = prefetchBufferBytes,
                             openTailSlice = openTailSlice,
                             isNonRetryableClientError = isNonRetryableClientError,
+                            onNonRetryableOpenError = {
+                                evictHead(url)
+                                onNonRetryableHttpError(url)
+                            },
                         )
                     tailPrefetch = task
                     task.start(prefetchExecutor)
@@ -165,6 +231,9 @@ internal class HeadChunkStreamSession(
             } catch (e: IOException) {
                 runCatching { upstream.close() }
                 evictHead(url)
+                if (isNonRetryableClientError(e)) {
+                    onNonRetryableHttpError(url)
+                }
                 throw e
             }
         activeUpstream = upstream
@@ -183,6 +252,16 @@ internal class HeadChunkStreamSession(
 
         val ramBytes = headBytes
         if (ramBytes != null && currentPos < headEndPos) {
+            // If background tail prefetch already hit a non-retryable client HTTP error (e.g. 403),
+            // fail fast immediately instead of feeding doomed RAM head bytes into CacheDataSink and
+            // ExoPlayer's decoder for 2-4 seconds before failing mid-song.
+            val earlyClientError = tailPrefetch?.peekNonRetryableOpenError()
+            if (earlyClientError != null) {
+                cancelPrefetchAndClearBuffer()
+                evictHead(urlStr)
+                onNonRetryableHttpError(urlStr)
+                throw earlyClientError
+            }
             val toCopy = min(length.toLong(), headEndPos - currentPos).toInt()
             System.arraycopy(ramBytes, currentPos.toInt(), buffer, offset, toCopy)
             currentPos += toCopy
@@ -244,6 +323,9 @@ internal class HeadChunkStreamSession(
                     continue
                 }
                 evictHead(urlStr)
+                if (isNonRetryableClientError(deferredReadError)) {
+                    onNonRetryableHttpError(urlStr)
+                }
                 throw deferredReadError
             }
 
@@ -282,6 +364,9 @@ internal class HeadChunkStreamSession(
                         continue
                     }
                     evictHead(urlStr)
+                    if (isNonRetryableClientError(e)) {
+                        onNonRetryableHttpError(urlStr)
+                    }
                     throw e
                 }
             if (bytesRead == C.RESULT_END_OF_INPUT) {
@@ -326,6 +411,9 @@ internal class HeadChunkStreamSession(
         val result = task.takeOver()
         result.openError?.let { err ->
             evictHead(urlStr)
+            if (isNonRetryableClientError(err)) {
+                onNonRetryableHttpError(urlStr)
+            }
             throw err
         }
         val upstreamLen = result.upstreamOpenedLength
@@ -368,8 +456,12 @@ internal class HeadChunkStreamSession(
             } catch (e: IOException) {
                 runCatching { created.close() }
                 lastError = e
-                if (isNonRetryableClientError(e) || attempt >= MAX_TAIL_OPEN_ATTEMPTS) {
+                val nonRetryable = isNonRetryableClientError(e)
+                if (nonRetryable || attempt >= MAX_TAIL_OPEN_ATTEMPTS) {
                     evictHead(urlStr)
+                    if (nonRetryable) {
+                        onNonRetryableHttpError(urlStr)
+                    }
                     throw e
                 }
             }
@@ -447,6 +539,7 @@ internal class HeadChunkStreamSession(
         private val maxBufferBytes: Int,
         private val openTailSlice: () -> TailSliceStream,
         private val isNonRetryableClientError: (Throwable) -> Boolean,
+        private val onNonRetryableOpenError: () -> Unit = {},
     ) {
         private val lock = Object()
         private var workerThread: Thread? = null
@@ -462,6 +555,11 @@ internal class HeadChunkStreamSession(
         private var eof: Boolean = false
         private var openError: IOException? = null
         private var readError: IOException? = null
+
+        @Volatile
+        private var nonRetryableOpenError: IOException? = null
+
+        fun peekNonRetryableOpenError(): IOException? = nonRetryableOpenError
 
         fun start(executor: ExecutorService) {
             try {
@@ -513,7 +611,12 @@ internal class HeadChunkStreamSession(
                         closeStreamIfStillOwned(candidate)
                         if (isCancelled()) return
                         lastOpenErr = e
-                        if (isNonRetryableClientError(e) || attempt >= MAX_TAIL_OPEN_ATTEMPTS) {
+                        val nonRetryable = isNonRetryableClientError(e)
+                        if (nonRetryable || attempt >= MAX_TAIL_OPEN_ATTEMPTS) {
+                            if (nonRetryable) {
+                                nonRetryableOpenError = e
+                                runCatching { onNonRetryableOpenError() }
+                            }
                             synchronized(lock) {
                                 openError = e
                             }

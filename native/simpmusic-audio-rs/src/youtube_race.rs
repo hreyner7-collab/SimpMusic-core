@@ -12,6 +12,13 @@ use crate::EngineState;
 
 const VISITOR_TTL_SECS: u64 = 1800; // 30 min
 pub const DEFAULT_HEAD_PREWARM_BYTES: usize = 256 * 1024; // 256 KiB byte-0 verified head chunk (SIM 03 winner: 7043 KiB/s)
+/// YouTube PO-token-bucketed `visitorData` tokens pass bytes 0..786,431 with HTTP 206
+/// and return HTTP 403 starting at byte 786,432 (768 KiB). Probing 16 bytes at 1 MiB
+/// (in parallel with the 256 KiB head fetch) catches poisoned URLs in ~0ms extra latency.
+const PO_TOKEN_CLIFF_BYTES: u64 = 768 * 1024;
+const PO_TOKEN_PROBE_OFFSET: u64 = 1024 * 1024;
+const PO_TOKEN_PROBE_LEN: u64 = 16;
+const MAX_VISITOR_ROTATIONS: usize = 3;
 
 #[derive(Clone, Copy)]
 pub struct YtClientProfile {
@@ -280,8 +287,44 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     }
 }
 
-/// Verifies byte 0 of `url` with an HTTP Range request (`bytes=0-(head_bytes-1)`) and immediately caches
-/// the verified head bytes into the native Rust RAM cache (`EngineState`) so playback starts in <1ms!
+fn tail_cliff_probe_offset(total_len: Option<u64>) -> Option<u64> {
+    let total = total_len?;
+    if total <= PO_TOKEN_CLIFF_BYTES + PO_TOKEN_PROBE_LEN {
+        return None;
+    }
+    if total > PO_TOKEN_PROBE_OFFSET + PO_TOKEN_PROBE_LEN {
+        Some(PO_TOKEN_PROBE_OFFSET)
+    } else {
+        Some(total - PO_TOKEN_PROBE_LEN)
+    }
+}
+
+fn probe_tail_cliff(url: &str, user_agent: &str, offset: u64) -> Result<(), String> {
+    let range_hdr = format!("bytes={}-{}", offset, offset + PO_TOKEN_PROBE_LEN - 1);
+    let resp = YT_AGENT
+        .get(url)
+        .set("User-Agent", user_agent)
+        .set("Range", &range_hdr)
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(403, _) => "PO_TOKEN_403".to_string(),
+            ureq::Error::Status(code, _) => format!("TAIL_HTTP_{}", code),
+            ureq::Error::Transport(t) => format!("TAIL_NET({})", t.kind()),
+        })?;
+    let status = resp.status();
+    if status == 200 || status == 206 {
+        Ok(())
+    } else if status == 403 {
+        Err("PO_TOKEN_403".to_string())
+    } else {
+        Err(format!("TAIL_HTTP_{}", status))
+    }
+}
+
+/// Verifies byte 0 of `url` with an HTTP Range request (`bytes=0-(head_bytes-1)`) AND verifies
+/// a 16-byte tail probe past YouTube's 768 KiB PO-token 403 cliff (in parallel when `known_total`
+/// is provided, adding ~0ms latency on healthy streams). Only caches the head bytes into native
+/// Rust RAM (`EngineState`) after BOTH checks pass so poisoned URLs never reach Android ExoPlayer.
 fn verify_and_prewarm_head(
     engine: &EngineState,
     url: &str,
@@ -291,43 +334,75 @@ fn verify_and_prewarm_head(
 ) -> Result<usize, String> {
     let cap = head_bytes.max(16 * 1024).min(1024 * 1024);
     let range_hdr = format!("bytes=0-{}", cap - 1);
-    let resp = YT_AGENT
-        .get(url)
-        .set("User-Agent", user_agent)
-        .set("Range", &range_hdr)
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("HTTP_{}", code),
-            ureq::Error::Transport(t) => format!("NET({})", t.kind()),
-        })?;
-    let status = resp.status();
-    if status != 200 && status != 206 {
-        return Err(format!("HTTP_{}", status));
-    }
-    let content_type = resp
-        .header("Content-Type")
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let total_len = resp
-        .header("Content-Range")
-        .and_then(parse_content_range_total)
-        .or(known_total)
-        .or_else(|| {
-            if status == 200 {
-                resp.header("Content-Length")
-                    .and_then(|v| v.parse::<u64>().ok())
-            } else {
-                None
-            }
+    let upfront_probe_offset = tail_cliff_probe_offset(known_total);
+
+    let (head_res, parallel_tail_res) = thread::scope(|s| {
+        let tail_handle = upfront_probe_offset.map(|off| {
+            s.spawn(move || probe_tail_cliff(url, user_agent, off))
         });
-    let mut buf = Vec::with_capacity(cap);
-    resp.into_reader()
-        .take(cap as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("READ_ERR({})", e))?;
-    if buf.len() < 512 {
-        return Err(format!("SHORT_BODY({})", buf.len()));
+
+        let head_res: Result<(Vec<u8>, Option<u64>, String), String> = (|| {
+            let resp = YT_AGENT
+                .get(url)
+                .set("User-Agent", user_agent)
+                .set("Range", &range_hdr)
+                .call()
+                .map_err(|e| match e {
+                    ureq::Error::Status(code, _) => format!("HTTP_{}", code),
+                    ureq::Error::Transport(t) => format!("NET({})", t.kind()),
+                })?;
+            let status = resp.status();
+            if status != 200 && status != 206 {
+                return Err(format!("HTTP_{}", status));
+            }
+            let content_type = resp
+                .header("Content-Type")
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let total_len = resp
+                .header("Content-Range")
+                .and_then(parse_content_range_total)
+                .or(known_total)
+                .or_else(|| {
+                    if status == 200 {
+                        resp.header("Content-Length")
+                            .and_then(|v| v.parse::<u64>().ok())
+                    } else {
+                        None
+                    }
+                });
+            let mut buf = Vec::with_capacity(cap);
+            resp.into_reader()
+                .take(cap as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("READ_ERR({})", e))?;
+            if buf.len() < 512 {
+                return Err(format!("SHORT_BODY({})", buf.len()));
+            }
+            Ok((buf, total_len, content_type))
+        })();
+
+        let tail_res = tail_handle.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("TAIL_THREAD_PANIC".to_string()))
+        });
+        (head_res, tail_res)
+    });
+
+    if let Some(Err(tail_err)) = parallel_tail_res {
+        return Err(tail_err);
     }
+
+    let (buf, total_len, content_type) = head_res?;
+
+    // If `known_total` wasn't in InnerTube JSON, run the 16-byte tail-cliff probe now
+    // using the `Content-Range` total discovered from the head response.
+    if upfront_probe_offset.is_none() {
+        if let Some(off) = tail_cliff_probe_offset(total_len) {
+            probe_tail_cliff(url, user_agent, off)?;
+        }
+    }
+
     let n = buf.len();
     engine.put_head_with_ua(
         url.to_string(),
@@ -589,6 +664,11 @@ fn try_single_client(
                 });
             }
             Err(e) => {
+                if e == "PO_TOKEN_403" {
+                    // PO-token bucketing applies to the entire response/visitorData;
+                    // abort immediately so the outer racer rotates visitorData without wasting probes.
+                    return Err(format!("{}=PO_TOKEN_403(itag{})", client.label, cand.itag));
+                }
                 probe_errs.push(format!("itag{}:{}", cand.itag, e));
             }
         }
@@ -706,28 +786,46 @@ pub fn race_youtube_players_with_head_bytes(
     head_bytes: usize,
 ) -> RacedRaceOutcome {
     let t0 = Instant::now();
-    let visitor = get_or_fetch_visitor_data();
     let deadline = t0 + Duration::from_millis(timeout_ms.max(1500));
-    let mut diagnostics = Vec::with_capacity(RACED_CLIENTS.len());
+    let mut diagnostics = Vec::with_capacity(RACED_CLIENTS.len() * 2);
 
     let primary: Vec<YtClientProfile> = RACED_CLIENTS
         .iter()
         .copied()
         .filter(|c| !c.fallback_only)
         .collect();
-    if let Some(winner) = race_client_slice(
-        engine,
-        &primary,
-        video_id,
-        visitor.as_deref(),
-        gl,
-        hl,
-        t0,
-        deadline,
-        head_bytes,
-        &mut diagnostics,
-    ) {
-        return winner;
+
+    let mut visitor = get_or_fetch_visitor_data();
+    for attempt in 0..MAX_VISITOR_ROTATIONS {
+        let diag_start = diagnostics.len();
+        if let Some(winner) = race_client_slice(
+            engine,
+            &primary,
+            video_id,
+            visitor.as_deref(),
+            gl,
+            hl,
+            t0,
+            deadline,
+            head_bytes,
+            &mut diagnostics,
+        ) {
+            return winner;
+        }
+        let round_diags = &diagnostics[diag_start..];
+        let poisoned_visitor = round_diags.iter().any(|d| {
+            d.contains("PO_TOKEN_403")
+                || (d.contains("LOGIN_REQUIRED") && d.to_ascii_lowercase().contains("bot"))
+        });
+        if poisoned_visitor {
+            invalidate_visitor_data();
+            if attempt + 1 < MAX_VISITOR_ROTATIONS && Instant::now() < deadline {
+                diagnostics.push(format!("VISITOR_ROTATE(attempt={})", attempt + 1));
+                visitor = get_or_fetch_visitor_data();
+                continue;
+            }
+        }
+        break;
     }
 
     let fallback: Vec<YtClientProfile> = RACED_CLIENTS
@@ -752,10 +850,10 @@ pub fn race_youtube_players_with_head_bytes(
         }
     }
 
-    if diagnostics
-        .iter()
-        .any(|d| d.contains("LOGIN_REQUIRED") && d.to_ascii_lowercase().contains("bot"))
-    {
+    if diagnostics.iter().any(|d| {
+        d.contains("PO_TOKEN_403")
+            || (d.contains("LOGIN_REQUIRED") && d.to_ascii_lowercase().contains("bot"))
+    }) {
         invalidate_visitor_data();
     }
 
@@ -934,6 +1032,143 @@ mod tests {
         let ios = RACED_CLIENTS.iter().find(|c| c.label == "IOS").unwrap();
         assert!(!visionos.fallback_only);
         assert!(ios.fallback_only);
+    }
+
+    #[test]
+    fn tail_cliff_probe_offset_handles_short_medium_and_long_tracks() {
+        assert_eq!(tail_cliff_probe_offset(None), None);
+        assert_eq!(tail_cliff_probe_offset(Some(500_000)), None);
+        assert_eq!(
+            tail_cliff_probe_offset(Some(PO_TOKEN_CLIFF_BYTES + PO_TOKEN_PROBE_LEN)),
+            None
+        );
+        assert_eq!(
+            tail_cliff_probe_offset(Some(900_000)),
+            Some(900_000 - PO_TOKEN_PROBE_LEN)
+        );
+        assert_eq!(
+            tail_cliff_probe_offset(Some(4_000_000)),
+            Some(PO_TOKEN_PROBE_OFFSET)
+        );
+    }
+
+    #[test]
+    fn verify_and_prewarm_head_rejects_po_token_403_cliff_without_caching() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let total: u64 = 2 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for incoming in listener.incoming().take(4) {
+                let Ok(mut sock) = incoming else { break };
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(sock.try_clone().unwrap());
+                    let mut range_hdr = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("Range") {
+                                range_hdr = v.trim().to_string();
+                            }
+                        }
+                    }
+                    let start: u64 = range_hdr
+                        .strip_prefix("bytes=")
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let end: u64 = range_hdr
+                        .strip_prefix("bytes=")
+                        .and_then(|r| r.split('-').nth(1))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(total - 1);
+                    if start >= PO_TOKEN_CLIFF_BYTES {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let len = (end - start + 1) as usize;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/webm\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            start, end, total, len
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(&vec![0xAB; len]);
+                    }
+                    let _ = sock.flush();
+                });
+            }
+        });
+
+        let engine = EngineState::new_for_sim();
+        let url = format!("http://127.0.0.1:{}/videoplayback?c=VISIONOS&itag=251", port);
+        let res = verify_and_prewarm_head(&engine, &url, "TestUA", Some(total), 32 * 1024);
+        assert_eq!(res, Err("PO_TOKEN_403".to_string()));
+        assert!(
+            engine.get_head(&url).is_none(),
+            "Poisoned PO-token URL must NOT be cached in EngineState"
+        );
+    }
+
+    #[test]
+    fn verify_and_prewarm_head_caches_when_both_head_and_1mb_probe_pass() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let total: u64 = 2 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for incoming in listener.incoming().take(4) {
+                let Ok(mut sock) = incoming else { break };
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(sock.try_clone().unwrap());
+                    let mut range_hdr = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("Range") {
+                                range_hdr = v.trim().to_string();
+                            }
+                        }
+                    }
+                    let start: u64 = range_hdr
+                        .strip_prefix("bytes=")
+                        .and_then(|r| r.split('-').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let end: u64 = range_hdr
+                        .strip_prefix("bytes=")
+                        .and_then(|r| r.split('-').nth(1))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(total - 1);
+                    let len = (end - start + 1) as usize;
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/webm\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        start, end, total, len
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(&vec![0xCD; len]);
+                    let _ = sock.flush();
+                });
+            }
+        });
+
+        let engine = EngineState::new_for_sim();
+        let url = format!("http://127.0.0.1:{}/videoplayback?c=VISIONOS&itag=251", port);
+        let res = verify_and_prewarm_head(&engine, &url, "TestUA", Some(total), 32 * 1024);
+        assert_eq!(res, Ok(32 * 1024));
+        let cached = engine.get_head(&url).expect("Healthy URL should be cached");
+        assert_eq!(cached.bytes.len(), 32 * 1024);
+        assert_eq!(cached.total_len, Some(total));
     }
 
     #[test]

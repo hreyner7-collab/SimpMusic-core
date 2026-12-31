@@ -123,14 +123,24 @@ internal class CommonRepositoryImpl(
                         }
                         // Refresh visitorData on every startup / cookie change (both logged-in and
                         // anonymous) so yesterday's persisted DataStore visitorData never rots a session.
-                        youTube.visitorData()?.takeIf { it.isNotBlank() }?.let { freshVisitorData ->
-                            youTube.visitorData = freshVisitorData
-                            dataStoreManager.setVisitorData(freshVisitorData)
+                        runCatching {
+                            youTube.visitorData()?.takeIf { it.isNotBlank() }?.let { freshVisitorData ->
+                                youTube.visitorData = freshVisitorData
+                                dataStoreManager.setVisitorData(freshVisitorData)
+                            }
+                        }.onFailure { err ->
+                            if (err is kotlinx.coroutines.CancellationException) throw err
+                            Logger.w("YouTube", "visitorData refresh skipped: ${err.message ?: err::class.simpleName}")
                         }
                         Logger.d("YouTube", "New cookie")
-                        localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
-                            writeTextToFile(normalizeNetscapeCookieTimestamps(it), cookiePath)
-                            Logger.w("YouTube", "Wrote cookie to file")
+                        runCatching {
+                            localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
+                                writeTextToFile(normalizeNetscapeCookieTimestamps(it), cookiePath)
+                                Logger.w("YouTube", "Wrote cookie to file")
+                            }
+                        }.onFailure { err ->
+                            if (err is kotlinx.coroutines.CancellationException) throw err
+                            Logger.w("YouTube", "Netscape cookie export skipped: ${err.message ?: err::class.simpleName}")
                         }
                     }
                 }

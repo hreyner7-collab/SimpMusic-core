@@ -1736,17 +1736,32 @@ class YouTube {
             }
             val failedProbeUrls = HashSet<String>()
             var verifiedCandidate: Pair<Int, String>? = null
+            var hitPoToken403 = false
             for (candidate in probeCandidates) {
-                if (ytMusic.test403Error(candidate.second, client.userAgent)) {
-                    verifiedCandidate = candidate
-                    break
+                when (ytMusic.verifyStreamAndCaptureHeadChunk(candidate.second, client.userAgent)) {
+                    Ytmusic.StreamProbeOutcome.OK -> {
+                        verifiedCandidate = candidate
+                        break
+                    }
+                    Ytmusic.StreamProbeOutcome.PO_TOKEN_403 -> {
+                        hitPoToken403 = true
+                        failedProbeUrls.add(candidate.second)
+                    }
+                    Ytmusic.StreamProbeOutcome.HEAD_FAILED -> {
+                        failedProbeUrls.add(candidate.second)
+                    }
                 }
-                failedProbeUrls.add(candidate.second)
             }
             if (verifiedCandidate == null) {
-                recordInnerTubeClientOutcome(label, succeeded = false)
-                failureReasons?.add("$label=PROBE_FAIL(${probeCandidates.joinToString(",") { it.first.toString() }})")
-                Logger.d(TAG, "$label stream probes returned non-2xx for $videoId")
+                if (hitPoToken403) {
+                    // Bucketed visitorData (not a broken client): signal PO_TOKEN_403 so the racer
+                    // rotates anonymous visitorData instead of poisoning client cooldown.
+                    failureReasons?.add("$label=PO_TOKEN_403(${probeCandidates.joinToString(",") { it.first.toString() }})")
+                } else {
+                    recordInnerTubeClientOutcome(label, succeeded = false)
+                    failureReasons?.add("$label=PROBE_FAIL(${probeCandidates.joinToString(",") { it.first.toString() }})")
+                }
+                Logger.d(TAG, "$label stream probes failed (poToken403=$hitPoToken403) for $videoId")
                 return null
             }
             val validPairs =
@@ -1759,6 +1774,10 @@ class YouTube {
             val vdObj = response["videoDetails"]?.jsonObject
             val details =
                 vdObj?.let { vd ->
+                    val lenSec = vd["lengthSeconds"]?.jsonPrimitive?.contentOrNull ?: "0"
+                    val isLiveFlag = vd["isLive"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
+                    val isLiveContentFlag = vd["isLiveContent"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
+                    val resolvedIsLive = isLiveFlag || (hls != null && (isLiveContentFlag || lenSec == "0"))
                     PlayerResponse.VideoDetails(
                         videoId = vd["videoId"]?.jsonPrimitive?.contentOrNull ?: videoId,
                         title = vd["title"]?.jsonPrimitive?.contentOrNull,
@@ -1766,8 +1785,8 @@ class YouTube {
                         channelId = vd["channelId"]?.jsonPrimitive?.contentOrNull ?: "",
                         authorAvatar = null,
                         authorSubCount = null,
-                        lengthSeconds = vd["lengthSeconds"]?.jsonPrimitive?.contentOrNull ?: "0",
-                        isLive = vd["isLive"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull(),
+                        lengthSeconds = lenSec,
+                        isLive = resolvedIsLive,
                         musicVideoType = vd["musicVideoType"]?.jsonPrimitive?.contentOrNull,
                         viewCount = vd["viewCount"]?.jsonPrimitive?.contentOrNull,
                         thumbnail = com.maxrave.kotlinytmusicscraper.models.Thumbnails(emptyList()),
@@ -1923,19 +1942,7 @@ class YouTube {
                     }
                 }
             if (rustResult != null && rustResult.ok) {
-                val pairs = mutableListOf<Pair<Int, String>>()
-                if (rustResult.bestAudioItag > 0 && rustResult.bestAudioUrl.isNotBlank()) {
-                    pairs.add(rustResult.bestAudioItag to rustResult.bestAudioUrl)
-                }
-                for (stream in rustResult.streams) {
-                    if (stream.itag > 0 && stream.url.isNotBlank() && stream.url != rustResult.bestAudioUrl) {
-                        pairs.add(stream.itag to stream.url)
-                    }
-                }
-                val hls = rustResult.hlsManifestUrl?.takeIf { it.isNotBlank() }
-                if (hls != null && pairs.none { it.second == hls }) {
-                    pairs.add(96 to hls)
-                }
+                val pairs = buildVerifiedRustStreamPairs(rustResult)
                 if (pairs.isNotEmpty()) {
                     val bestUrl = rustResult.bestAudioUrl
                     if (bestUrl.isNotBlank() && !rustResult.isLive) {
@@ -2011,36 +2018,43 @@ class YouTube {
             } catch (_: Throwable) {
                 null
             }
-        val winner =
-            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
-                raceFirstNonNull(
-                    listOf(
-                        {
-                            val reasons = mutableListOf<String>()
-                            innerTubeClientStreams(YouTubeClient.ANDROID_VR, "ANDROID_VR", videoId, anonVisitor, reasons)
-                                .also { if (it == null) reasons.forEach(recordFailure) }
-                        },
-                        {
-                            val reasons = mutableListOf<String>()
-                            innerTubeClientStreams(YouTubeClient.VISIONOS, "VISIONOS", videoId, anonVisitor, reasons)
-                                .also { if (it == null) reasons.forEach(recordFailure) }
-                        },
-                        {
-                            val reasons = mutableListOf<String>()
-                            innerTubeClientStreams(YouTubeClient.IOS, "IOS", videoId, anonVisitor, reasons)
-                                .also { if (it == null) reasons.forEach(recordFailure) }
-                        },
-                        {
-                            val reasons = mutableListOf<String>()
-                            innerTubeClientStreams(YouTubeClient.ANDROID_MUSIC, "ANDROID_MUSIC", videoId, anonVisitor, reasons)
-                                .also { if (it == null) reasons.forEach(recordFailure) }
-                        },
-                        {
-                            val reasons = mutableListOf<String>()
-                            innerTubeClientStreams(YouTubeClient.TVHTML5_SIMPLY, "TVHTML5_SIMPLY", videoId, anonVisitor, reasons)
-                                .also { if (it == null) reasons.forEach(recordFailure) }
-                        },
-                        {
+        // Two-phase race matching native Rust's `fallback_only` policy:
+        // Phase 1: healthy primary clients (VISIONOS, ANDROID_VR, WEB_EMBEDDED, TVHTML5_SIMPLY)
+        //          + staggered PipePipe/Invidious fallbacks.
+        //          If Phase 1 hits PO_TOKEN_403 (YouTube's ~12-20% bucketed visitorData cliff at
+        //          byte >= 786,432), immediately rotate `cachedAnonVisitorData` and retry Phase 1
+        //          once before falling back to Phase 2.
+        // Phase 2 (only if Phase 1 fails): IOS + ANDROID_MUSIC. IOS URLs pass byte-0 probes but
+        //          frequently hit YouTube's PO-token HTTP 403 cutoff past ~768 KiB, so they must
+        //          NEVER race at t=0ms and steal wins from VISIONOS/ANDROID_VR.
+        suspend fun runPrimaryPhase(
+            visitor: String?,
+            includeSlowMirrors: Boolean,
+        ): RacedStreamResult? =
+            raceFirstNonNull(
+                buildList {
+                    add {
+                        val reasons = mutableListOf<String>()
+                        innerTubeClientStreams(YouTubeClient.VISIONOS, "VISIONOS", videoId, visitor, reasons)
+                            .also { if (it == null) reasons.forEach(recordFailure) }
+                    }
+                    add {
+                        val reasons = mutableListOf<String>()
+                        innerTubeClientStreams(YouTubeClient.ANDROID_VR, "ANDROID_VR", videoId, visitor, reasons)
+                            .also { if (it == null) reasons.forEach(recordFailure) }
+                    }
+                    add {
+                        val reasons = mutableListOf<String>()
+                        innerTubeClientStreams(YouTubeClient.WEB_EMBEDDED, "WEB_EMBEDDED", videoId, visitor, reasons)
+                            .also { if (it == null) reasons.forEach(recordFailure) }
+                    }
+                    add {
+                        val reasons = mutableListOf<String>()
+                        innerTubeClientStreams(YouTubeClient.TVHTML5_SIMPLY, "TVHTML5_SIMPLY", videoId, visitor, reasons)
+                            .also { if (it == null) reasons.forEach(recordFailure) }
+                    }
+                    if (includeSlowMirrors) {
+                        add {
                             // Stagger heavy 4-request PipePipe/BravePipe extractor by 450ms so 99% of songs
                             // resolve via native Rust or InnerTube clients with zero JS/HTML CPU spike.
                             delay(450L)
@@ -2055,12 +2069,43 @@ class YouTube {
                                 recordFailure("PipePipe=EMPTY")
                                 null
                             }
-                        },
-                        {
+                        }
+                        add {
                             // Live dynamic healthy Invidious instance (direct + &local=true IP-proxy fallback),
                             // replacing dead public Piped mirrors.
                             delay(500L)
                             invidiousMirrorStreams(videoId, recordFailure)
+                        }
+                    }
+                },
+            )
+
+        val winner =
+            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                var primaryWinner = runPrimaryPhase(anonVisitor, includeSlowMirrors = true)
+                if (primaryWinner == null && failureFlow.value.any { it.contains("PO_TOKEN_403") }) {
+                    invalidateAnonymousVisitorData(anonVisitor)
+                    val freshVisitor =
+                        runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                                getCachedAnonymousVisitorData(forceRefresh = true)
+                            }
+                        }.getOrNull()
+                    if (!freshVisitor.isNullOrBlank() && freshVisitor != anonVisitor) {
+                        primaryWinner = runPrimaryPhase(freshVisitor, includeSlowMirrors = false)
+                    }
+                }
+                primaryWinner ?: raceFirstNonNull(
+                    listOf(
+                        {
+                            val reasons = mutableListOf<String>()
+                            innerTubeClientStreams(YouTubeClient.IOS, "IOS", videoId, cachedAnonVisitorData ?: anonVisitor, reasons)
+                                .also { if (it == null) reasons.forEach(recordFailure) }
+                        },
+                        {
+                            val reasons = mutableListOf<String>()
+                            innerTubeClientStreams(YouTubeClient.ANDROID_MUSIC, "ANDROID_MUSIC", videoId, cachedAnonVisitorData ?: anonVisitor, reasons)
+                                .also { if (it == null) reasons.forEach(recordFailure) }
                         },
                     ),
                 )
@@ -3146,6 +3191,48 @@ class YouTube {
 
 private fun isManifestStreamUrl(url: String): Boolean =
     url.contains(".m3u8") || url.contains(".mpd") || url.contains("manifest")
+
+private fun rustAudioItagRank(itag: Int): Int =
+    when (itag) {
+        251 -> 100
+        774 -> 99
+        141 -> 98
+        140 -> 95
+        250 -> 80
+        139 -> 70
+        249 -> 65
+        18 -> 40
+        else -> 10
+    }
+
+/**
+ * Converts a winning [RustRaceResult] into `(itag, url)` pairs while excluding any strictly
+ * higher-ranked audio itags that Rust's probe loop already tried and rejected (e.g. HTTP 403 on
+ * itag 251 before falling back to verified itag 140), preventing downstream format selection from
+ * picking a known-403 URL.
+ */
+internal fun buildVerifiedRustStreamPairs(rustResult: RustRaceResult): List<Pair<Int, String>> {
+    val pairs = mutableListOf<Pair<Int, String>>()
+    val hasBestAudio = rustResult.bestAudioItag > 0 && rustResult.bestAudioUrl.isNotBlank()
+    val verifiedAudioRank = if (hasBestAudio && rustResult.bestAudioItag != 96) rustAudioItagRank(rustResult.bestAudioItag) else Int.MAX_VALUE
+    if (hasBestAudio) {
+        pairs.add(rustResult.bestAudioItag to rustResult.bestAudioUrl)
+    }
+    for (stream in rustResult.streams) {
+        if (stream.itag <= 0 || stream.url.isBlank() || stream.url == rustResult.bestAudioUrl) continue
+        val isAudioCandidate =
+            stream.mimeType.startsWith("audio/", ignoreCase = true) || stream.itag in ITAG.AUDIO
+        if (isAudioCandidate && rustAudioItagRank(stream.itag) > verifiedAudioRank) {
+            continue
+        }
+        pairs.add(stream.itag to stream.url)
+    }
+    val hls = rustResult.hlsManifestUrl?.takeIf { it.isNotBlank() }
+    if (hls != null && pairs.none { it.second == hls }) {
+        pairs.add(96 to hls)
+    }
+    return pairs
+}
 
 fun inferStreamItag(
     rawItag: Int,

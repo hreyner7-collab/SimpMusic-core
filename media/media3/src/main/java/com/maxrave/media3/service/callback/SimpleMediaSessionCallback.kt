@@ -12,9 +12,10 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.Player.COMMAND_GET_TIMELINE
 import androidx.media3.common.Player.COMMAND_SEEK_TO_NEXT
+import androidx.media3.common.Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM
 import androidx.media3.common.Player.COMMAND_SEEK_TO_PREVIOUS
+import androidx.media3.common.Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
@@ -79,8 +80,11 @@ internal class SimpleMediaSessionCallback(
     var toggleRadio: () -> Unit = {
         mediaPlayerHandler.toggleRadio()
     }
-    private val searchTempList = mutableListOf<Track>()
-    private val listHomeItem = mutableListOf<HomeItem>()
+    @Volatile
+    private var searchTempList: List<Track> = emptyList()
+
+    @Volatile
+    private var listHomeItem: List<HomeItem> = emptyList()
 
     override fun onConnect(
         session: MediaSession,
@@ -115,17 +119,15 @@ internal class SimpleMediaSessionCallback(
         playerCommand: Int,
     ): Int {
         Logger.w(TAG, "Player Command $playerCommand")
-        scope.launch {
-            when (playerCommand) {
-                COMMAND_SEEK_TO_NEXT -> {
-                    mediaPlayerHandler.onPlayerEvent(PlayerEvent.Next)
-                }
-                COMMAND_SEEK_TO_PREVIOUS -> {
-                    mediaPlayerHandler.onPlayerEvent(PlayerEvent.Previous)
-                }
-                COMMAND_GET_TIMELINE -> {
-                }
+        val handledEvent = mapInterceptedPlayerCommand(playerCommand)
+        if (handledEvent != null) {
+            scope.launch {
+                mediaPlayerHandler.onPlayerEvent(handledEvent)
             }
+            // Return RESULT_INFO_SKIPPED so Media3 does NOT also execute seekToNext/Previous on
+            // session.player (DelegatingForwardingPlayer -> CrossfadeExoPlayerAdapter), which
+            // would otherwise double-skip and double-fetch on every notification/BT/Auto press.
+            return playerCommandResultCodeFor(handledEvent)
         }
         return super.onPlayerCommandRequest(session, controller, playerCommand)
     }
@@ -137,29 +139,22 @@ internal class SimpleMediaSessionCallback(
         customCommand: SessionCommand,
         args: Bundle,
     ): ListenableFuture<SessionResult> {
+        val mappedEvent = mapCustomCommandToPlayerEvent(customCommand.customAction)
+        if (mappedEvent != null) {
+            // Route Repeat and Shuffle through mediaPlayerHandler so CrossfadeExoPlayerAdapter,
+            // controlState, notification buttons, and DataStore stay in sync.
+            scope.launch {
+                mediaPlayerHandler.onPlayerEvent(mappedEvent)
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
         when (customCommand.customAction) {
             MEDIA_CUSTOM_COMMAND.LIKE -> {
                 toggleLike()
             }
 
-            MEDIA_CUSTOM_COMMAND.REPEAT -> {
-                session.player.repeatMode =
-                    when (session.player.repeatMode) {
-                        ExoPlayer.REPEAT_MODE_OFF -> ExoPlayer.REPEAT_MODE_ONE
-                        ExoPlayer.REPEAT_MODE_ONE -> ExoPlayer.REPEAT_MODE_ALL
-                        ExoPlayer.REPEAT_MODE_ALL -> ExoPlayer.REPEAT_MODE_OFF
-                        else -> ExoPlayer.REPEAT_MODE_OFF
-                    }
-            }
-
             MEDIA_CUSTOM_COMMAND.RADIO -> {
                 toggleRadio()
-            }
-
-            MEDIA_CUSTOM_COMMAND.SHUFFLE -> {
-                scope.launch {
-                    mediaPlayerHandler.onPlayerEvent(PlayerEvent.Shuffle)
-                }
             }
 
             MEDIA_CUSTOM_COMMAND.GET_PLATFORM_TOKEN -> {
@@ -262,8 +257,7 @@ internal class SimpleMediaSessionCallback(
                     when (resource) {
                         is Resource.Success -> {
                             resource.data?.let {
-                                searchTempList.clear()
-                                searchTempList.addAll(it.toListTrack())
+                                searchTempList = it.toListTrack()
                             }
                             resource.data
                         }
@@ -408,8 +402,8 @@ internal class SimpleMediaSessionCallback(
                                     songString = context.getString(R.string.song),
                                 ).lastOrNull()
                                 ?.data
-                        listHomeItem.clear()
-                        listHomeItem.addAll(temp?.second ?: emptyList())
+                        val items = mutableListOf<HomeItem>()
+                        items.addAll(temp?.second ?: emptyList())
                         if (!temp?.first.isNullOrEmpty()) {
                             var continueParam = temp.first
                             while (continueParam != null) {
@@ -420,12 +414,14 @@ internal class SimpleMediaSessionCallback(
                                         songString = context.getString(R.string.song),
                                     ).lastOrNull()
                                     .let {
-                                        listHomeItem.addAll(it?.data?.second ?: emptyList())
+                                        items.addAll(it?.data?.second ?: emptyList())
                                         continueParam = it?.data?.first
                                     }
                             }
                         }
-                        listHomeItem.map {
+                        val snapshot = items.toList()
+                        listHomeItem = snapshot
+                        snapshot.map {
                             browsableMediaItem(
                                 "$HOME/${it.title}",
                                 it.title,
@@ -496,10 +492,10 @@ internal class SimpleMediaSessionCallback(
                             }
 
                             parentId.startsWith("$PLAYLIST/") -> {
-                                val playlistId = parentId.split("/").getOrNull(1)
+                                val playlistId = parentId.split("/").getOrNull(1)?.toLongOrNull()
                                 if (playlistId != null) {
                                     val playlist =
-                                        localPlaylistRepository.getLocalPlaylist(playlistId.toLong()).lastOrNull()?.data
+                                        localPlaylistRepository.getLocalPlaylist(playlistId).lastOrNull()?.data
                                     if (playlist != null) {
                                         Logger.d(TAG, "onGetChildren: local playlist $playlistId")
                                         val tracks = playlist.tracks
@@ -647,11 +643,12 @@ internal class SimpleMediaSessionCallback(
                 PLAYLIST -> {
                     val songId = path.getOrNull(2) ?: return@future defaultResult
                     val playlistId = path.getOrNull(1) ?: return@future defaultResult
+                    val playlistIdLong = playlistId.toLongOrNull() ?: return@future defaultResult
                     Logger.d(TAG, "onSetMediaItems playlistId: $playlistId")
                     var title = ""
                     val songs =
                         localPlaylistRepository
-                            .getLocalPlaylist(playlistId.toLong())
+                            .getLocalPlaylist(playlistIdLong)
                             .lastOrNull()
                             ?.data
                             ?.also {
@@ -712,7 +709,7 @@ internal class SimpleMediaSessionCallback(
                             val firstQueue = songs.firstOrNull { it.videoId == songId } ?: return@future defaultResult
                             mediaPlayerHandler.setQueueData(
                                 QueueData.Data(
-                                    listTracks = songs,
+                                    listTracks = arrayListOf(firstQueue),
                                     firstPlayedTrack = firstQueue,
                                     playlistId = "RDAMVM$songId",
                                     playlistName = "\"${firstQueue.title}\" Radio",
@@ -871,3 +868,28 @@ internal class SimpleMediaSessionCallback(
         const val MEDIA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
     }
 }
+
+@UnstableApi
+internal fun mapInterceptedPlayerCommand(playerCommand: Int): PlayerEvent? =
+    when (playerCommand) {
+        COMMAND_SEEK_TO_NEXT, COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> PlayerEvent.Next
+        COMMAND_SEEK_TO_PREVIOUS -> PlayerEvent.Previous
+        COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> PlayerEvent.SkipToPrevious
+        else -> null
+    }
+
+@UnstableApi
+internal fun playerCommandResultCodeFor(handledEvent: PlayerEvent?): Int =
+    if (handledEvent != null) {
+        SessionResult.RESULT_INFO_SKIPPED
+    } else {
+        SessionResult.RESULT_SUCCESS
+    }
+
+@UnstableApi
+internal fun mapCustomCommandToPlayerEvent(customAction: String): PlayerEvent? =
+    when (customAction) {
+        MEDIA_CUSTOM_COMMAND.REPEAT -> PlayerEvent.Repeat
+        MEDIA_CUSTOM_COMMAND.SHUFFLE -> PlayerEvent.Shuffle
+        else -> null
+    }

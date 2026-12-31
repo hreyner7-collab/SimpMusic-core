@@ -21,6 +21,7 @@ import coil3.request.ImageRequest
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
+import com.maxrave.domain.data.player.HeadChunkCache
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
@@ -30,6 +31,10 @@ import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.isLive
 import com.maxrave.logger.Logger
+import com.maxrave.media3.datasource.ForbiddenStreamUrlTracker
+import com.maxrave.media3.di.buildStreamOkHttpClient
+import com.maxrave.media3.di.provideProxy
+import com.maxrave.media3.di.stripConflictingRangeQuery
 import com.maxrave.media3.exoplayer.isStreamUrlExpiredByQuery
 import com.maxrave.media3.extension.isFullyCached
 import kotlinx.coroutines.CoroutineScope
@@ -44,7 +49,6 @@ import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
 import java.util.concurrent.Executor
 
@@ -67,9 +71,7 @@ internal class DownloadUtils(
                 .setCache(playerCache)
                 .setUpstreamDataSourceFactory(
                     OkHttpDataSource.Factory(
-                        OkHttpClient
-                            .Builder()
-                            .build(),
+                        buildStreamOkHttpClient(provideProxy(dataStoreManager)),
                     ),
                 ),
         ) { dataSpec ->
@@ -107,10 +109,16 @@ internal class DownloadUtils(
                         if (videoUrl != null && it.expiredTime > now() && !isStreamUrlExpiredByQuery(videoUrl)) {
                             Logger.d("Stream", videoUrl)
                             Logger.d("Stream", "Video from format")
+                            val knownForbidden = ForbiddenStreamUrlTracker.isForbidden(videoUrl)
                             val formatFresh = it.expiredTime > now().plusSeconds(120)
-                            val is403Url = if (formatFresh) false else (streamRepository.is403Url(videoUrl).firstOrNull() != false)
-                            if (!is403Url) {
-                                dataSpecReturn = dataSpec.withUri(videoUrl.toUri())
+                            val is403Url =
+                                knownForbidden ||
+                                    (!formatFresh && (streamRepository.is403Url(videoUrl).firstOrNull() != false))
+                            if (is403Url) {
+                                HeadChunkCache.remove(videoUrl)
+                                runCatching { streamRepository.invalidateFormat(id) }
+                            } else {
+                                dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(videoUrl).toUri())
                                 resolved = true
                                 return@withTimeoutOrNull
                             }
@@ -125,7 +133,7 @@ internal class DownloadUtils(
                         ).lastOrNull()
                         ?.takeIf { !it.contains(".m3u8", ignoreCase = true) }
                         ?.let {
-                            dataSpecReturn = dataSpec.withUri(it.toUri())
+                            dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(it).toUri())
                             resolved = true
                         }
                 } else {
@@ -138,10 +146,16 @@ internal class DownloadUtils(
                         ) {
                             Logger.d("Stream", audioUrl)
                             Logger.d("Stream", "Audio from format")
+                            val knownForbidden = ForbiddenStreamUrlTracker.isForbidden(audioUrl)
                             val formatFresh = it.expiredTime > now().plusSeconds(120)
-                            val is403Url = if (formatFresh) false else (streamRepository.is403Url(audioUrl).firstOrNull() != false)
-                            if (!is403Url) {
-                                dataSpecReturn = dataSpec.withUri(audioUrl.toUri())
+                            val is403Url =
+                                knownForbidden ||
+                                    (!formatFresh && (streamRepository.is403Url(audioUrl).firstOrNull() != false))
+                            if (is403Url) {
+                                HeadChunkCache.remove(audioUrl)
+                                runCatching { streamRepository.invalidateFormat(mediaId) }
+                            } else {
+                                dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(audioUrl).toUri())
                                 resolved = true
                                 return@withTimeoutOrNull
                             }
@@ -162,7 +176,7 @@ internal class DownloadUtils(
                                     ByteArrayInputStream(it.toByteArray()),
                                 )
                             }
-                            dataSpecReturn = dataSpec.withUri(it.toUri())
+                            dataSpecReturn = dataSpec.withUri(stripConflictingRangeQuery(it).toUri())
                             resolved = true
                         }
                 }

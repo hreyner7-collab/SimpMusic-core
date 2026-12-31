@@ -84,4 +84,73 @@ class StreamRepositoryUrlAndRefreshTest {
         assertFalse(spacedTracker.recordAndShouldRotate("songX", t0))
         assertFalse(spacedTracker.recordAndShouldRotate("songX", t0 + StreamRepositoryImpl.REPEATED_INVALIDATION_WINDOW_MS + 1_000L))
     }
+
+    @Test
+    fun invalidationTrackerDeduplicatesPairedVideoPrefixCalls() {
+        val tracker = StreamRepositoryImpl.InvalidationRotationTracker()
+        val t0 = 1_750_000_000_000L
+
+        // Paired audio + video_<id> invalidations from CrossfadeExoPlayerAdapter count as 1 event
+        assertFalse(tracker.recordAndShouldRotate("song1", t0))
+        assertFalse(tracker.recordAndShouldRotate("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}song1", t0 + 10L))
+
+        // Second distinct track with paired video_<id> still only brings distinct failures to 2 (< 3 burst threshold)
+        assertFalse(tracker.recordAndShouldRotate("song2", t0 + 5_000L))
+        assertFalse(tracker.recordAndShouldRotate("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}song2", t0 + 5_010L))
+
+        // Third distinct track triggers cross-track burst rotation
+        assertTrue(tracker.recordAndShouldRotate("song3", t0 + 10_000L))
+
+        // Genuine repeat on the same track after the paired dedup window still rotates
+        val repeatTracker = StreamRepositoryImpl.InvalidationRotationTracker()
+        assertFalse(repeatTracker.recordAndShouldRotate("trackZ", t0))
+        assertFalse(repeatTracker.recordAndShouldRotate("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}trackZ", t0 + 5L))
+        assertTrue(repeatTracker.recordAndShouldRotate("trackZ", t0 + 3_000L))
+    }
+
+    @Test
+    fun buildPlayableStreamUrlPreservesClientQueryParamForUserAgentMatching() {
+        val clients = listOf("ANDROID_VR", "VISIONOS", "IOS", "TVHTML5_SIMPLY", "WEB_REMIX")
+        for (client in clients) {
+            val raw = "https://rr3---sn-xyz.googlevideo.com/videoplayback?expire=1800000000&itag=251&c=$client&RANGE=0-131071"
+            val cleaned = StreamRepositoryImpl.buildPlayableStreamUrl(raw, cpnValue = "Cpn123", isManifest = false)
+            assertTrue(cleaned.contains("c=$client"), "Client param c=$client must be preserved: $cleaned")
+            assertFalse(cleaned.contains("range=", ignoreCase = true), "range= must be stripped: $cleaned")
+            assertTrue(cleaned.contains("&cpn=Cpn123"), "cpn= must be appended: $cleaned")
+        }
+    }
+
+    @Test
+    fun normalizeBaseVideoIdStripsVideoPrefix() {
+        assertEquals("abc123", StreamRepositoryImpl.normalizeBaseVideoId("abc123"))
+        assertEquals(
+            "abc123",
+            StreamRepositoryImpl.normalizeBaseVideoId("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}abc123"),
+        )
+    }
+
+    @Test
+    fun shouldRotateExtractorImmediatelyWhenFreshYoutubeUrlFails() {
+        // First failure on a fresh unexpired YouTube URL rotates immediately (PO-token 768 KiB cliff recovery)
+        assertTrue(
+            StreamRepositoryImpl.shouldRotateExtractorOnInvalidation(
+                repeatedFailure = false,
+                freshYoutubeCandidateUrl = "https://rr2---sn-abc.googlevideo.com/videoplayback?expire=1900000000&itag=251&c=VISIONOS",
+            ),
+        )
+        // First failure with no fresh YouTube URL (e.g. expired cache or external CDN) does not rotate
+        assertFalse(
+            StreamRepositoryImpl.shouldRotateExtractorOnInvalidation(
+                repeatedFailure = false,
+                freshYoutubeCandidateUrl = null,
+            ),
+        )
+        // Repeated failure always rotates even without a fresh YouTube candidate URL
+        assertTrue(
+            StreamRepositoryImpl.shouldRotateExtractorOnInvalidation(
+                repeatedFailure = true,
+                freshYoutubeCandidateUrl = null,
+            ),
+        )
+    }
 }

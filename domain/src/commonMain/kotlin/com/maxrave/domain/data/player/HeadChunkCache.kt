@@ -63,7 +63,7 @@ object HeadChunkCache {
 
     private val entries = MutableStateFlow<List<Entry>>(emptyList())
 
-    private val dynamicParamRegex = Regex("([?&])(?:cpn|range)=[^&]*(&?)")
+    private val dynamicParamRegex = Regex("([?&])(?:cpn|range)=[^&]*(&?)", RegexOption.IGNORE_CASE)
 
     /**
      * Normalizes transient per-session query parameters (`cpn=`, `range=`) so a head chunk captured
@@ -174,8 +174,14 @@ object HeadChunkCache {
     fun remove(url: String) {
         val key = normalizeUrlKey(url)
         if (key.isEmpty()) return
-        entries.update { current -> current.filter { it.key != key && !it.isExpired() } }
-        runCatching { onEvict?.invoke(key) }
+        var expiredKeys: List<String> = emptyList()
+        entries.update { current ->
+            expiredKeys = current.filter { it.key != key && it.isExpired() }.map { it.key }
+            current.filter { it.key != key && !it.isExpired() }
+        }
+        val hook = onEvict ?: return
+        runCatching { hook(key) }
+        expiredKeys.forEach { expiredKey -> runCatching { hook(expiredKey) } }
     }
 
     fun clear() {

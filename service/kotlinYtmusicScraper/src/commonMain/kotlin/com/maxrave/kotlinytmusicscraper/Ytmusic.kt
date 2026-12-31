@@ -115,7 +115,7 @@ private const val FAST_PLAYER_FIELD_MASK =
         "streamingData.formats(itag,url,mimeType,bitrate,audioSampleRate,contentLength)," +
         "streamingData.expiresInSeconds," +
         "streamingData.hlsManifestUrl," +
-        "videoDetails(videoId,title,author,lengthSeconds,isLive)"
+        "videoDetails(videoId,title,author,lengthSeconds,isLive,isLiveContent)"
 
 class Ytmusic {
     val normalJson =
@@ -516,6 +516,10 @@ class Ytmusic {
         header("X-YouTube-Client-Name", "${client.xClientName ?: client.clientName}")
         header("X-YouTube-Client-Version", client.clientVersion)
         header("X-Goog-FieldMask", FAST_PLAYER_FIELD_MASK)
+        if (client == WEB_EMBEDDED) {
+            header("Origin", "https://www.youtube.com")
+            header("Referer", "https://www.youtube.com/")
+        }
         if (!anonymousVisitorData.isNullOrBlank()) {
             header("X-Goog-Visitor-Id", anonymousVisitorData)
         }
@@ -534,6 +538,9 @@ class Ytmusic {
                 cpn = null,
             ),
         )
+        if (client != WEB_EMBEDDED && client.api_key.isNotBlank()) {
+            parameter("key", client.api_key)
+        }
         parameter("prettyPrint", false)
     }
 
@@ -594,15 +601,14 @@ class Ytmusic {
     ): Pair<ByteArray, Long?>? =
         try {
             val probeBytes = if (cacheHead) FAST_HEAD_PROBE_BYTES else 64L
+            val effectiveUserAgent = userAgent?.takeIf { it.isNotBlank() } ?: YouTubeClient.userAgentForStreamUrl(url)
             withTimeoutOrNull(3_500L) {
                 var captured: Pair<ByteArray, Long?>? = null
                 getProbeClient()
                     .prepareRequest {
                         url(url)
                         header(HttpHeaders.Range, "bytes=0-${probeBytes - 1L}")
-                        if (!userAgent.isNullOrBlank()) {
-                            header(HttpHeaders.UserAgent, userAgent)
-                        }
+                        header(HttpHeaders.UserAgent, effectiveUserAgent)
                     }.execute { res ->
                         if (res.status.value in 200..299) {
                             val contentRange = res.headers[HttpHeaders.ContentRange].orEmpty()
@@ -644,10 +650,59 @@ class Ytmusic {
             null
         }
 
+    internal enum class StreamProbeOutcome {
+        OK,
+        HEAD_FAILED,
+        PO_TOKEN_403,
+    }
+
+    /**
+     * Verifies a candidate stream URL end-to-end before returning it from the Kotlin racer:
+     * 1. Captures the 128 KiB head chunk (`bytes=0-131071`) into [HeadChunkCache].
+     * 2. For `googlevideo.com` non-manifest URLs larger than 768 KiB (`786_432` bytes), also
+     *    probes a 16-byte range past YouTube's PO-token cliff (`bytes=1048576-1048591` or
+     *    `bytes=786432-786447`). If the cliff returns non-2xx (e.g. HTTP 403 on a bucketed
+     *    `visitorData` token), immediately evicts the poisoned head chunk from [HeadChunkCache]
+     *    and returns [StreamProbeOutcome.PO_TOKEN_403] so the racer can rotate `visitorData`.
+     */
+    internal suspend fun verifyStreamAndCaptureHeadChunk(
+        url: String,
+        userAgent: String? = null,
+        forceMidStreamCheck: Boolean = false,
+    ): StreamProbeOutcome {
+        val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: YouTubeClient.userAgentForStreamUrl(url)
+        val head = probeAndCaptureHeadChunk(url, userAgent = effectiveUa, cacheHead = true) ?: return StreamProbeOutcome.HEAD_FAILED
+        val isManifest = url.contains(".m3u8", ignoreCase = true) || url.contains(".mpd", ignoreCase = true)
+        val shouldCheckCliff =
+            !isManifest &&
+                (forceMidStreamCheck || url.contains("googlevideo.com", ignoreCase = true))
+        if (!shouldCheckCliff) return StreamProbeOutcome.OK
+        val totalBytes = head.second ?: com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf(url)
+        val cliffOffset =
+            when {
+                totalBytes == null -> return StreamProbeOutcome.OK
+                totalBytes > 1_048_640L -> 1_048_576L
+                totalBytes > 786_496L -> 786_432L
+                else -> return StreamProbeOutcome.OK
+            }
+        val cliffOk =
+            probeByteRangeReachable(
+                url = url,
+                startByte = cliffOffset,
+                lengthBytes = 16L,
+                userAgent = effectiveUa,
+            )
+        if (!cliffOk) {
+            com.maxrave.domain.data.player.HeadChunkCache.remove(url)
+            return StreamProbeOutcome.PO_TOKEN_403
+        }
+        return StreamProbeOutcome.OK
+    }
+
     suspend fun test403Error(
         url: String,
         userAgent: String? = null,
-    ): Boolean = probeAndCaptureHeadChunk(url, userAgent) != null
+    ): Boolean = verifyStreamAndCaptureHeadChunk(url, userAgent) == StreamProbeOutcome.OK
 
     /**
      * Pre-warms the JS cipher runtime and HTTP/2 + TLS keep-alive pools to YouTube & YouTube Music
@@ -1281,6 +1336,8 @@ class Ytmusic {
             val path = pathString.toPath()
             val downloadBufferSize = 256 * 1024
 
+            val downloadUa = YouTubeClient.userAgentForStreamUrl(url)
+
             with(getDownloadClient()) {
                 var lastException: Throwable? = null
 
@@ -1289,7 +1346,7 @@ class Ytmusic {
                     try {
                         val rangeResponse =
                             head(url) {
-                                header("User-Agent", DOWNLOAD_USER_AGENT)
+                                header("User-Agent", downloadUa)
                                 header("Range", "bytes=0-0")
                             }
                         rangeResponse.headers["Content-Range"] != null ||
@@ -1302,7 +1359,7 @@ class Ytmusic {
                 val fileSize =
                     try {
                         head(url) {
-                            header("User-Agent", DOWNLOAD_USER_AGENT)
+                            header("User-Agent", downloadUa)
                         }.headers[HttpHeaders.ContentLength]?.toLong() ?: 0L
                     } catch (e: Exception) {
                         0L
@@ -1385,7 +1442,7 @@ class Ytmusic {
 
                                     prepareRequest {
                                         url(url)
-                                        header("User-Agent", DOWNLOAD_USER_AGENT)
+                                        header("User-Agent", YouTubeClient.userAgentForStreamUrl(url))
                                         header("Accept", "*/*")
                                         header("Range", "bytes=$startByte-$endByte")
                                     }.execute { res ->
@@ -1497,9 +1554,10 @@ class Ytmusic {
             }
 
             try {
+                val downloadUa = YouTubeClient.userAgentForStreamUrl(url)
                 val length =
                     head(url) {
-                        header("User-Agent", DOWNLOAD_USER_AGENT)
+                        header("User-Agent", downloadUa)
                     }.headers[HttpHeaders.ContentLength]?.toLong() ?: 0
 
                 coroutineScope {
@@ -1508,7 +1566,7 @@ class Ytmusic {
                             runCatching {
                                 prepareRequest {
                                     url(url)
-                                    header("User-Agent", DOWNLOAD_USER_AGENT)
+                                    header("User-Agent", downloadUa)
                                     header("Accept", "*/*")
                                 }.execute { res ->
                                     val channel = res.bodyAsChannel()
@@ -1573,7 +1631,67 @@ class Ytmusic {
         onComplete(isSuccess, lastException)
     }
 
-    suspend fun is403Url(url: String): Boolean = probeAndCaptureHeadChunk(url, cacheHead = false) == null
+    private suspend fun probeByteRangeReachable(
+        url: String,
+        startByte: Long,
+        lengthBytes: Long,
+        userAgent: String,
+    ): Boolean =
+        try {
+            withTimeoutOrNull(2_500L) {
+                var ok = false
+                getProbeClient()
+                    .prepareRequest {
+                        url(url)
+                        header(HttpHeaders.Range, "bytes=$startByte-${startByte + lengthBytes - 1L}")
+                        header(HttpHeaders.UserAgent, userAgent)
+                    }.execute { res ->
+                        if (res.status.value in 200..299) {
+                            val bytes = res.bodyAsChannel().readRemaining(lengthBytes).readByteArray()
+                            if (bytes.size >= 16) {
+                                val b0 = bytes[0].toInt() and 0xFF
+                                ok = b0 != '<'.code && b0 != '{'.code && b0 != '['.code
+                            }
+                        }
+                    }
+                ok
+            } ?: false
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            false
+        }
+
+    suspend fun is403Url(url: String): Boolean = is403Url(url, forceMidStreamCheck = false)
+
+    internal suspend fun is403Url(
+        url: String,
+        forceMidStreamCheck: Boolean,
+    ): Boolean {
+        val effectiveUa = YouTubeClient.userAgentForStreamUrl(url)
+        val headProbe = probeAndCaptureHeadChunk(url, userAgent = effectiveUa, cacheHead = false) ?: return true
+        val isManifest = url.contains(".m3u8", ignoreCase = true) || url.contains(".mpd", ignoreCase = true)
+        val shouldCheckMidStream =
+            !isManifest &&
+                (forceMidStreamCheck || url.contains("googlevideo.com", ignoreCase = true))
+        if (!shouldCheckMidStream) return false
+        val totalBytes = headProbe.second ?: com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf(url)
+        if (totalBytes == null || totalBytes <= 131_136L) return false
+        // Catch YouTube PO-token mid-stream HTTP 403 cutoffs (which pass byte 0..786431 and 403 at
+        // byte >= 786432 / 1 MiB) using a tiny 64-byte Range probe on the warm keep-alive socket.
+        val probeOffset =
+            when {
+                totalBytes > 1_048_640L -> 1_048_576L
+                totalBytes > 786_496L -> 786_432L
+                else -> 131_072L
+            }
+        return !probeByteRangeReachable(
+            url = url,
+            startByte = probeOffset,
+            lengthBytes = 64L,
+            userAgent = effectiveUa,
+        )
+    }
 
     suspend fun getTidalOAuthToken() =
         httpClient.submitForm(

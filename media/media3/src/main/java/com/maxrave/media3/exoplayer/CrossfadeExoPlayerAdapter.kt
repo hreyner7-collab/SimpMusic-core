@@ -501,10 +501,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     private var crossfadeFromIndex = -1
 
     // ========== Retry on Source Error & Auto-Resume on Network Recovery ==========
-    // Track retry attempts per media item to avoid infinite retry loops
-    private var retryCount = 0
-    private var retryVideoId: String? = null
-    private val maxRetryCount = 3
+    // Track retry attempts per media item with sustained-progress reset to prevent infinite loops
+    private val maxRetryCount = TrackRetryTracker.DEFAULT_MAX_RETRIES
+    private val retryTracker = TrackRetryTracker(maxRetries = maxRetryCount)
 
     // Mid-song buffering stall watchdog (> 8 s stuck in STATE_BUFFERING with 0 progress while online)
     private val bufferingStallWatchdog = BufferingStallWatchdog()
@@ -622,11 +621,12 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 }
             if (targetIndex < 0) return@launch
             Logger.i(TAG, "Network restored: auto-resuming ${pending.videoId} at ${pending.positionMs}ms")
-            retryCount = 0
+            retryTracker.reset()
+            bufferingStallWatchdog.reset()
             streamRepository.invalidateFormat(pending.videoId)
             streamRepository.invalidateFormat("${com.maxrave.common.MERGING_DATA_TYPE.VIDEO}${pending.videoId}")
             evictPartialPlayerCacheSpans(pending.videoId)
-            precachedPlayers.remove(pending.videoId)?.player?.release()
+            precachedPlayers.remove(pending.videoId)?.let { releasePrecachedPlayer(it) }
             loadAndPlayTrackInternal(targetIndex, pending.positionMs, shouldPlay = true)
         }
     }
@@ -959,6 +959,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                         player.play()
                         transitionToState(InternalState.PLAYING)
                         internalPlayWhenReady = true
+                        if (positionUpdateJob?.isActive != true) {
+                            startPositionUpdates()
+                        }
                     } ?: Logger.w(TAG, "Play called but currentPlayer is null")
                 }
 
@@ -970,6 +973,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 InternalState.PLAYING -> {
                     internalPlayWhenReady = true
                     cachedIsLoading = false
+                    if (positionUpdateJob?.isActive != true) {
+                        startPositionUpdates()
+                    }
                 }
 
                 InternalState.ERROR -> {
@@ -978,12 +984,13 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                         val videoId = synchronized(playlistLock) { playlist.getOrNull(idx)?.mediaId }
                         Logger.d(TAG, "Play: retrying from ERROR state at index $idx (invalidating stale caches)")
                         internalPlayWhenReady = true
-                        retryCount = 0
+                        retryTracker.reset()
+                        bufferingStallWatchdog.reset()
                         if (videoId != null) {
                             streamRepository.invalidateFormat(videoId)
                             streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
                             evictPartialPlayerCacheSpans(videoId)
-                            precachedPlayers.remove(videoId)?.player?.release()
+                            precachedPlayers.remove(videoId)?.let { releasePrecachedPlayer(it) }
                         }
                         com.maxrave.domain.data.player.HeadChunkCache.clear()
                         loadAndPlayTrackInternal(idx, 0L, true)
@@ -1122,6 +1129,8 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         mediaItemIndex: Int,
         positionMs: Long,
     ) {
+        clearPendingNetworkResume()
+        bufferingStallWatchdog.reset()
         val seq = loadSeq.incrementAndGet()
         currentLoadJob?.cancel()
         currentLoadJob = null
@@ -1143,7 +1152,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             // Load the new track
             localCurrentMediaItemIndex = mediaItemIndex
             unpinCurrent()
-            retryCount = 0
+            retryTracker.reset()
             loadAndPlayTrackInternal(mediaItemIndex, positionMs, shouldPlay)
         }
     }
@@ -1266,6 +1275,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         mediaItem: GenericMediaItem,
         overridePlayWhenReady: Boolean?,
     ) {
+        clearPendingNetworkResume()
+        bufferingStallWatchdog.reset()
+        retryTracker.reset()
         val seq = loadSeq.incrementAndGet()
         currentLoadJob?.cancel()
         currentLoadJob = null
@@ -1413,7 +1425,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
             // Remove from precache
             precachedPlayers.remove(track.mediaId)?.let { cached ->
-                cleanupPlayerInternal(cached.player)
+                releasePrecachedPlayer(cached)
             }
 
             when {
@@ -1423,6 +1435,10 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 }
 
                 removedCurrent -> {
+                    loadSeq.incrementAndGet()
+                    clearPendingNetworkResume()
+                    bufferingStallWatchdog.reset()
+                    retryTracker.reset()
                     if (nextIndexIfRemovedCurrent >= 0) {
                         loadAndPlayTrackInternal(nextIndexIfRemovedCurrent, 0, internalPlayWhenReady)
                     } else {
@@ -1484,7 +1500,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
             removed.forEach { track ->
                 precachedPlayers.remove(track.mediaId)?.let { cached ->
-                    cleanupPlayerInternal(cached.player)
+                    releasePrecachedPlayer(cached)
                 }
             }
             triggerPrecachingInternal()
@@ -1561,7 +1577,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     }
 
     override fun clearMediaItems() {
+        clearPendingNetworkResume()
         bufferingStallWatchdog.reset()
+        retryTracker.reset()
         loadSeq.incrementAndGet()
         currentLoadJob?.cancel()
         currentLoadJob = null
@@ -1598,12 +1616,16 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 }
 
             precachedPlayers.remove(mediaItem.mediaId)?.let { cached ->
-                cleanupPlayerInternal(cached.player)
+                releasePrecachedPlayer(cached)
             }
 
             notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
 
             if (replacedCurrent) {
+                loadSeq.incrementAndGet()
+                clearPendingNetworkResume()
+                bufferingStallWatchdog.reset()
+                retryTracker.reset()
                 loadAndPlayTrackInternal(index, 0, internalPlayWhenReady)
             } else {
                 triggerPrecachingInternal()
@@ -1692,7 +1714,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     override fun hasNextMediaItem(): Boolean =
         synchronized(playlistLock) {
             when (internalRepeatMode) {
-                PlayerConstants.REPEAT_MODE_ALL -> true
+                PlayerConstants.REPEAT_MODE_ALL -> playlist.isNotEmpty()
                 else ->
                     if (internalShuffleModeEnabled && shuffleOrder.isNotEmpty()) {
                         val currentShufflePos =
@@ -1707,7 +1729,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     override fun hasPreviousMediaItem(): Boolean =
         synchronized(playlistLock) {
             when (internalRepeatMode) {
-                PlayerConstants.REPEAT_MODE_ALL -> true
+                PlayerConstants.REPEAT_MODE_ALL -> playlist.isNotEmpty()
                 else ->
                     if (internalShuffleModeEnabled && shuffleOrder.isNotEmpty()) {
                         val currentShufflePos =
@@ -1866,7 +1888,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             Logger.w(TAG, "Setting volume to $value")
             internalVolume = value.coerceIn(0f, 1f)
             castRemotePlayer?.volume = internalVolume
-            currentPlayer?.volume = internalVolume
+            if (!isCrossfading) {
+                currentPlayer?.volume = internalVolume
+            }
             listeners.forEach { it.onVolumeChanged(internalVolume) }
         }
 
@@ -1996,6 +2020,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
     override fun release() {
         bufferingStallWatchdog.reset()
+        retryTracker.reset()
         clearPendingNetworkResume()
         eightDOrbit.setPlaying(false)
         AudioVisualizerBus.reset()
@@ -2010,7 +2035,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         positionUpdateJob?.cancel()
 
         // Cancel crossfade
-        cancelCrossfadeInternal()
+        cancelCrossfadeInternal(restoreCurrentPlayer = false)
         currentPlayerFilter = null
 
         abandonAudioFocusInternal()
@@ -2321,6 +2346,13 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
      * When crossfade starts, the listener is moved from old player to new player.
      * The old player's STATE_ENDED event is then ignored (no listener to handle it).
      */
+    private fun isActiveListenerPlayer(player: ExoPlayer): Boolean =
+        isActiveListenerTarget(
+            isCurrentPlayer = player === currentPlayer,
+            isSecondaryPlayer = player === secondaryPlayer,
+            isCrossfading = isCrossfading,
+        )
+
     private fun setupPlayerListenerInternal(player: ExoPlayer) {
         // Clean up old listener first
         cleanupPlayerListenerInternal()
@@ -2328,6 +2360,10 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         val listener =
             object : Player.Listener {
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (!isActiveListenerPlayer(player)) {
+                        Logger.d(TAG, "Ignoring onPlaybackStateChanged from non-active player")
+                        return
+                    }
                     when (playbackState) {
                         Player.STATE_ENDED -> {
                             Logger.d(TAG, "End of stream reached")
@@ -2343,18 +2379,18 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                 dur > 15_000L &&
                                 pos in 1L..(dur - 5_000L)
                             ) {
-                                if (retryVideoId != currentVideoId) {
-                                    retryVideoId = currentVideoId
-                                    retryCount = 0
-                                }
-                                if (retryCount < maxRetryCount) {
-                                    retryCount++
-                                    val attempt = retryCount
+                                val attempt = retryTracker.recordAttempt(currentVideoId, pos)
+                                if (attempt != null) {
+                                    if (isCrossfading && player === secondaryPlayer) {
+                                        commitIncomingAsCurrentInternal()
+                                    }
                                     val retrySeq = loadSeq.get()
                                     Logger.w(
                                         TAG,
                                         "Premature STATE_ENDED at ${pos}ms/${dur}ms for $currentVideoId; retrying ($attempt/$maxRetryCount)",
                                     )
+                                    stopPositionUpdates()
+                                    transitionToState(InternalState.PREPARING)
                                     coroutineScope.launch {
                                         try {
                                             delay(400L * attempt)
@@ -2373,7 +2409,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                             streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
                                             com.maxrave.domain.data.player.HeadChunkCache.clear()
                                             evictPartialPlayerCacheSpans(currentVideoId)
-                                            precachedPlayers.remove(currentVideoId)?.player?.release()
+                                            precachedPlayers.remove(currentVideoId)?.let { releasePrecachedPlayer(it) }
                                             loadAndPlayTrackInternal(targetIndex, pos, shouldPlay = true)
                                         } catch (e: Exception) {
                                             if (e is CancellationException) throw e
@@ -2396,16 +2432,16 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                         Player.STATE_READY -> {
                             // Always clear loading state when ExoPlayer is ready
                             // (handles both initial load AND mid-playback rebuffer)
-                            if (cachedIsLoading && player == currentPlayer) {
+                            if (cachedIsLoading && isActiveListenerPlayer(player)) {
                                 cachedIsLoading = false
                                 listeners.forEach { it.onIsLoadingChanged(false) }
                             }
                             // Duration should be available now
                             val dur = player.duration
                             if (dur > 0) cachedDuration = dur
-                            // Reset retry counter on successful playback
-                            retryCount = 0
-                            retryVideoId = null
+                            // Do NOT reset retryTracker immediately on STATE_READY: a head chunk can
+                            // reach STATE_READY and still fail with HTTP 403 on the tail 1-3s later.
+                            // retryTracker resets only after sustained forward playback progress.
                         }
 
                         Player.STATE_BUFFERING -> {
@@ -2416,7 +2452,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     if (player != currentPlayer) {
-                        Logger.d(TAG, "Ignoring onPlaybackStateChanged from non-current player")
+                        Logger.d(TAG, "Ignoring onIsPlayingChanged from non-current player")
                         return
                     }
                     if (isPlaying) {
@@ -2435,9 +2471,13 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
-                    if (player != currentPlayer) {
-                        Logger.d(TAG, "Ignoring onPlayerError from non-current player")
+                    if (!isActiveListenerPlayer(player)) {
+                        Logger.d(TAG, "Ignoring onPlayerError from non-active player")
                         return
+                    }
+                    if (isCrossfading && player === secondaryPlayer) {
+                        Logger.w(TAG, "Incoming crossfade player errored; committing incoming before recovery")
+                        commitIncomingAsCurrentInternal()
                     }
 
                     // Retry for source errors (expired/invalid stream URL)
@@ -2459,6 +2499,8 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                     // retry, and not counted as one: it is a different source, not the same one again.
                     if (error.isLiveStreamDetected() && currentVideoId != null) {
                         Logger.w(TAG, "$currentVideoId is a live stream; loading it again as HLS")
+                        stopPositionUpdates()
+                        transitionToState(InternalState.PREPARING)
                         coroutineScope.launch {
                             val targetIndex =
                                 synchronized(playlistLock) {
@@ -2471,7 +2513,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                     }
                                 }
                             if (targetIndex < 0) return@launch
-                            precachedPlayers.remove(currentVideoId)?.player?.release()
+                            precachedPlayers.remove(currentVideoId)?.let { releasePrecachedPlayer(it) }
                             loadAndPlayTrackInternal(targetIndex, 0L, shouldPlay = true)
                         }
                         return
@@ -2491,22 +2533,20 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                         return
                     }
                     if (isRetryableSourceError && currentVideoId != null) {
-                        // Reset retry count if this is a different track
-                        if (retryVideoId != currentVideoId) {
-                            retryVideoId = currentVideoId
-                            retryCount = 0
-                        }
-                        if (retryCount < maxRetryCount) {
-                            retryCount++
+                        // Snapshot the current position so the retry resumes where playback
+                        // failed instead of restarting the track from the beginning.
+                        val resumePositionMs = cachedPosition.coerceAtLeast(0L)
+                        val attempt = retryTracker.recordAttempt(currentVideoId, resumePositionMs)
+                        if (attempt != null) {
                             Logger.w(
                                 TAG,
-                                "Retryable source error (attempt $retryCount/$maxRetryCount) for $currentVideoId: " +
+                                "Retryable source error (attempt $attempt/$maxRetryCount) for $currentVideoId: " +
                                     formatPlaybackExceptionDetails(error),
                             )
-                            // Snapshot the current position so the retry resumes where playback
-                            // failed instead of restarting the track from the beginning.
-                            val resumePositionMs = cachedPosition.coerceAtLeast(0L)
-                            val attempt = retryCount
+                            // Pause position polling and enter PREPARING so the dead/idle player
+                            // cannot overwrite cachedPosition with 0L during the backoff window.
+                            stopPositionUpdates()
+                            transitionToState(InternalState.PREPARING)
                             coroutineScope.launch {
                                 try {
                                     delay(500L * attempt)
@@ -2531,7 +2571,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                     if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
                                         clearAllPrecacheInternal()
                                     } else {
-                                        precachedPlayers.remove(currentVideoId)?.player?.release()
+                                        precachedPlayers.remove(currentVideoId)?.let { releasePrecachedPlayer(it) }
                                     }
                                     // Reload the track at the saved position
                                     loadAndPlayTrackInternal(targetIndex, resumePositionMs, shouldPlay = true)
@@ -2565,9 +2605,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                     // to play. Ignore buffering events while paused to avoid showing
                     // a loading spinner when the user has explicitly paused.
                     val isPlaybackStalled = isLoading && player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
-                    val isCurrentPlayer = player == currentPlayer
-                    Logger.d(TAG, "onIsLoadingChanged: isLoading=$isLoading, isPlaybackStalled=$isPlaybackStalled, isCurrentPlayer=$isCurrentPlayer")
-                    if (cachedIsLoading != isPlaybackStalled && isCurrentPlayer) {
+                    val isActivePlayer = isActiveListenerPlayer(player)
+                    Logger.d(TAG, "onIsLoadingChanged: isLoading=$isLoading, isPlaybackStalled=$isPlaybackStalled, isActivePlayer=$isActivePlayer")
+                    if (cachedIsLoading != isPlaybackStalled && isActivePlayer) {
                         cachedIsLoading = isPlaybackStalled
                         // A stall stops the audio but not the PLAYING state; the orbit must stop
                         // with the audio, or the next player joins ahead of what was heard.
@@ -2577,8 +2617,8 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                 }
 
                 override fun onTracksChanged(tracks: Tracks) {
-                    if (player != currentPlayer) {
-                        Logger.d(TAG, "Ignoring onPlaybackStateChanged from non-current player")
+                    if (!isActiveListenerPlayer(player)) {
+                        Logger.d(TAG, "Ignoring onTracksChanged from non-active player")
                         return
                     }
                     val genericTracks = tracks.toGenericTracks()
@@ -2590,7 +2630,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                     newPosition: Player.PositionInfo,
                     reason: Int,
                 ) {
-                    if (player != currentPlayer) return
+                    if (!isActiveListenerPlayer(player)) return
                     // Fires for both in-app seeks and MediaSession/notification seeks — both land on the
                     // raw ExoPlayer. seekTo() does no manual notification, so this is the single source.
                     if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
@@ -2602,8 +2642,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                     player: Player,
                     events: Player.Events,
                 ) {
-                    if (player != currentPlayer) {
-                        Logger.d(TAG, "Ignoring onPlaybackStateChanged from non-current player")
+                    val exoPlayer = player as? ExoPlayer
+                    if (exoPlayer == null || !isActiveListenerPlayer(exoPlayer)) {
+                        Logger.d(TAG, "Ignoring onEvents from non-active player")
                         return
                     }
                     val shouldBePlaying =
@@ -2651,12 +2692,24 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         }
     }
 
-    private fun cancelCrossfadeInternal() {
+    private fun cancelCrossfadeInternal(restoreCurrentPlayer: Boolean = true) {
         crossfadeJob?.cancel()
         crossfadeJob = null
         currentPlayerFilter?.enabled = false
         secondaryPlayerFilter?.enabled = false
-        secondaryPlayer?.let { cleanupPlayerInternal(it) }
+        val secondary = secondaryPlayer
+        if (secondary != null) {
+            val cp = currentPlayer
+            if (restoreCurrentPlayer && cp != null) {
+                cp.volume = internalVolume
+                cp.playbackParameters = PlaybackParameters(internalPlaybackSpeed, internalPlaybackPitch)
+                setupPlayerListenerInternal(cp)
+                forwardingPlayer.swapDelegate(cp)
+            } else {
+                cleanupPlayerListenerInternal()
+            }
+            cleanupPlayerInternal(secondary)
+        }
         secondaryPlayer = null
         secondaryPlayerFilter = null
         setCrossfading(false)
@@ -2666,7 +2719,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     private fun cleanupCurrentPlayerInternal() {
         stopPositionUpdates()
         cleanupPlayerListenerInternal()
-        cancelCrossfadeInternal()
+        cancelCrossfadeInternal(restoreCurrentPlayer = false)
 
         currentPlayer?.let { cleanupPlayerInternal(it) }
         currentPlayer = null
@@ -2722,6 +2775,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
         setCrossfading(false)
         crossfadeFromIndex = -1
+        if (currentPlayer != null) {
+            startPositionUpdates()
+        }
     }
 
     // ========== Internal: Track End ==========
@@ -2847,6 +2903,10 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     private fun triggerCrossfadeTransition(nextIndex: Int) {
         if (nextIndex !in playlist.indices || isCrossfading || isCastActive) return
 
+        // Set crossfading synchronously BEFORE launch so a second 50ms position tick or
+        // handleTrackEndInternal() cannot race into a duplicate crossfade job.
+        setCrossfading(true)
+
         // Pinned now, not inside the launch: the target is already chosen, and an append that runs
         // before the fade makes it current must not take its slot.
         if (internalShuffleModeEnabled) pinnedNextItems.add(playlist[nextIndex])
@@ -2856,20 +2916,36 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             coroutineScope.launch {
                 var nextPlayerRef: ExoPlayer? = null
                 try {
-                    if (!isActive || nextIndex !in playlist.indices) return@launch
-                    setCrossfading(true)
+                    if (!isActive || nextIndex !in playlist.indices) {
+                        setCrossfading(false)
+                        return@launch
+                    }
                     val nextMediaItem = playlist[nextIndex]
                     val nextVideoId = nextMediaItem.mediaId
+                    val currentVideoId =
+                        synchronized(playlistLock) {
+                            playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
+                        }
 
                     Logger.d(TAG, "Starting crossfade to track $nextIndex")
 
                     // The placed transition, if the outgoing track is at its window. The end-of-file
                     // path and a fade begun after a seek past the window get the plain fade from 0.
                     val isAutoMode = crossfadeDurationMs == DataStoreManager.CROSSFADE_DURATION_AUTO
+                    // Load AutoMix metadata BEFORE creating/swapping secondaryPlayer so there is
+                    // zero suspension gap between attaching listeners, starting playback, and
+                    // updating localCurrentMediaItemIndex.
+                    if (isAutoMode) {
+                        loadAudioMetaIfNeeded(currentVideoId)
+                        loadAudioMetaIfNeeded(nextVideoId)
+                    }
+                    if (!isActive || nextIndex !in playlist.indices) {
+                        setCrossfading(false)
+                        return@launch
+                    }
                     val plan =
                         if (isAutoMode) {
-                            val outgoingVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
-                            transitionPlan(outgoingVideoId, nextVideoId)?.startingAt(currentPlayer?.currentPosition ?: 0L)
+                            transitionPlan(currentVideoId, nextVideoId)?.startingAt(currentPlayer?.currentPosition ?: 0L)
                         } else {
                             null
                         }
@@ -2885,7 +2961,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                             ) {
                                 cached
                             } else {
-                                cached.player.release()
+                                cleanupPlayerInternal(cached.player)
                                 null
                             }
                         }
@@ -2894,6 +2970,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                     if (cachedPlayerEntry?.player != null) {
                         nextPlayer = cachedPlayerEntry.player
                         nextFilter = cachedPlayerEntry.filter
+                        if (nextPlayer.playbackState == Player.STATE_IDLE) {
+                            nextPlayer.prepare()
+                        }
                         // A precached player sits at 0 with the intro buffered, so this seek stays inside it.
                         if (incomingStartMs > 0) nextPlayer.seekTo(incomingStartMs)
                     } else {
@@ -2910,13 +2989,30 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                         return@launch
                     }
 
-                    // Setup secondary player
+                    val resolvedConfigDurationMs =
+                        if (plan != null) {
+                            plan.durationMs.toInt()
+                        } else if (isAutoMode) {
+                            resolveAutoCrossfadeDurationMs(currentVideoId, nextVideoId)
+                        } else {
+                            crossfadeDurationMs
+                        }
+                    val bpmSpeedRatio = if (isAutoMode) calculateBpmSpeedRatio(currentVideoId, nextVideoId) else 1.0f
+                    val keyPitchRatio = if (isAutoMode) calculateKeyPitchRatio(currentVideoId, nextVideoId) else 1.0f
+
+                    // Setup secondary player and advance index atomically (no suspension points)
                     nextPlayerRef = nextPlayer
                     secondaryPlayer = nextPlayer
                     secondaryPlayerFilter = nextFilter
+                    crossfadeFromIndex = localCurrentMediaItemIndex
+                    localCurrentMediaItemIndex = nextIndex
+                    unpinCurrent()
                     // *** KEY: Move our custom listener from current to next player ***
                     setupPlayerListenerInternal(nextPlayer)
-                    // Playback parameters applied below after AutoMix ratios are calculated
+                    // Incoming player plays at natural speed/pitch — only the outgoing
+                    // player is adjusted to match the incoming track during crossfade.
+                    nextPlayer.playbackParameters =
+                        PlaybackParameters(internalPlaybackSpeed, internalPlaybackPitch)
                     nextPlayer.skipSilenceEnabled = internalSkipSilence
                     nextPlayer.volume = 0f
 
@@ -2939,37 +3035,6 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                     //    (MediaItem was set during precache, before the swap).
                     //    This explicitly notifies MediaSession about the new track metadata.
                     forwardingPlayer.notifyMediaItemChanged()
-
-                    // Capture current video ID BEFORE advancing localCurrentMediaItemIndex
-                    val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
-
-                    // Lazily load AutoMix metadata from NewFormatEntity if not in cache
-                    if (isAutoMode) {
-                        loadAudioMetaIfNeeded(currentVideoId)
-                        loadAudioMetaIfNeeded(nextVideoId)
-                    }
-                    if (!isActive || secondaryPlayer !== nextPlayer) return@launch
-
-                    val resolvedConfigDurationMs =
-                        if (plan != null) {
-                            plan.durationMs.toInt()
-                        } else if (isAutoMode) {
-                            resolveAutoCrossfadeDurationMs(currentVideoId, nextVideoId)
-                        } else {
-                            crossfadeDurationMs
-                        }
-                    val bpmSpeedRatio = if (isAutoMode) calculateBpmSpeedRatio(currentVideoId, nextVideoId) else 1.0f
-                    val keyPitchRatio = if (isAutoMode) calculateKeyPitchRatio(currentVideoId, nextVideoId) else 1.0f
-
-                    // Incoming player plays at natural speed/pitch — only the outgoing
-                    // player is adjusted to match the incoming track during crossfade.
-                    nextPlayer.playbackParameters =
-                        PlaybackParameters(internalPlaybackSpeed, internalPlaybackPitch)
-
-                    // Update now playing IMMEDIATELY (store from-index for cancel scenarios)
-                    crossfadeFromIndex = localCurrentMediaItemIndex
-                    localCurrentMediaItemIndex = nextIndex
-                    unpinCurrent()
 
                     // Notify our custom listeners IMMEDIATELY (UI updates to new track)
                     listeners.forEach {
@@ -3104,7 +3169,6 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
     ) {
         val steps = 50 // 50 steps for smooth transition
         val delayPerStep = (effectiveDurationMs / steps).coerceAtLeast(20) // min 20ms per step
-        val targetVolume = internalVolume
         val useDjFilter = djCrossfadeEnabled
         val useAutoMixRamp = targetSpeedRatio != 1.0f || targetPitchRatio != 1.0f
         Logger.d(
@@ -3139,7 +3203,9 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
         for (step in 0..steps) {
             currentCoroutineContext().ensureActive()
+            if (secondaryPlayer !== nextPlayer) return
 
+            val targetVolume = internalVolume
             val progress = step.toFloat() / steps
 
             // Equal-power crossfade (cos/sin curves) instead of linear.
@@ -3786,13 +3852,38 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                             ) {
                                 // During crossfade, show the incoming track's timeline
                                 val timelinePlayer = if (isCrossfading) secondaryPlayer ?: player else player
-                                val pos = timelinePlayer.currentPosition
-                                val dur = timelinePlayer.duration
-                                val buf = timelinePlayer.bufferedPosition
+                                var pos = cachedPosition
+                                var dur = cachedDuration
+                                if (shouldUpdateCachedPositionFromPlayer(
+                                        playbackState = timelinePlayer.playbackState,
+                                        hasPlayerError = timelinePlayer.playerError != null,
+                                    )
+                                ) {
+                                    val rawPos = timelinePlayer.currentPosition
+                                    val rawDur = timelinePlayer.duration
+                                    val rawBuf = timelinePlayer.bufferedPosition
 
-                                if (pos >= 0) cachedPosition = pos
-                                if (dur > 0) cachedDuration = dur
-                                if (buf >= 0) cachedBufferedPosition = buf
+                                    if (rawPos >= 0) {
+                                        cachedPosition = rawPos
+                                        pos = rawPos
+                                    }
+                                    if (rawDur > 0) {
+                                        cachedDuration = rawDur
+                                        dur = rawDur
+                                    }
+                                    if (rawBuf >= 0) cachedBufferedPosition = rawBuf
+
+                                    val activeVideoId =
+                                        synchronized(playlistLock) {
+                                            playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
+                                        }
+                                    retryTracker.onPlaybackProgress(
+                                        trackVideoId = activeVideoId,
+                                        positionMs = pos,
+                                        isPlaying = timelinePlayer.isPlaying,
+                                        playbackState = timelinePlayer.playbackState,
+                                    )
+                                }
 
                                 // Check if should trigger crossfade.
                                 // Add a preparation buffer (3s) so that if the next track
@@ -3904,7 +3995,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                                             streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}${recovery.videoId}")
                                             com.maxrave.domain.data.player.HeadChunkCache.clear()
                                             evictPartialPlayerCacheSpans(recovery.videoId)
-                                            precachedPlayers.remove(recovery.videoId)?.player?.release()
+                                            precachedPlayers.remove(recovery.videoId)?.let { releasePrecachedPlayer(it) }
                                             loadAndPlayTrackInternal(targetIndex, resumePos, shouldPlay = true)
                                         } catch (e: Exception) {
                                             if (e is CancellationException) throw e
@@ -3967,7 +4058,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                         val stale =
                             (id !in targetIds && id != currentId) ||
                                 isPrecachedPlayerStale(cached.createdAtElapsedMs, nowElapsedMs)
-                        if (stale) cleanupPlayerInternal(cached.player)
+                        if (stale) releasePrecachedPlayer(cached)
                         stale
                     }
 
@@ -4010,8 +4101,12 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
                             val retryListener = precacheRetryListener(mediaItem.mediaId, pwf.player)
                             pwf.player.addListener(retryListener)
                             pwf.player.prepare()
-                            precachedPlayers[mediaItem.mediaId] =
-                                PrecachedPlayer(pwf.player, mediaItem, pwf.filter, retryListener)
+                            precachedPlayers.put(
+                                mediaItem.mediaId,
+                                PrecachedPlayer(pwf.player, mediaItem, pwf.filter, retryListener),
+                            )?.let { previous ->
+                                releasePrecachedPlayer(previous)
+                            }
                             Logger.d(TAG, "Precached player for ${mediaItem.mediaId}")
                         } catch (e: Exception) {
                             Logger.e(TAG, "Precaching error for ${mediaItem.mediaId}: ${e.message}")
@@ -4048,12 +4143,15 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             override fun onPlayerError(error: PlaybackException) {
                 if (error.isLiveStreamDetected() || error.isStreamResolutionFailed()) {
                     if (precachedPlayers[videoId]?.player === player) {
-                        precachedPlayers.remove(videoId)?.player?.release()
+                        precachedPlayers.remove(videoId)?.let { releasePrecachedPlayer(it) }
                     }
                     return
                 }
                 if (!error.isRetryableSourceError() || attempts >= 2) {
                     precacheCooldownUntilMs = System.currentTimeMillis() + 3L * 60L * 1000L
+                    if (precachedPlayers[videoId]?.player === player) {
+                        precachedPlayers.remove(videoId)?.let { releasePrecachedPlayer(it) }
+                    }
                     return
                 }
                 if (precachedPlayers[videoId]?.player !== player) return
@@ -4077,6 +4175,13 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
             }
         }
 
+    private fun releasePrecachedPlayer(cached: PrecachedPlayer) {
+        cached.retryListener?.let { listener ->
+            runCatching { cached.player.removeListener(listener) }
+        }
+        cleanupPlayerInternal(cached.player)
+    }
+
     /** Source errors a fresh stream URL can fix; the codes are explained in [setupPlayerListenerInternal]. */
     internal fun PlaybackException.isRetryableSourceError(): Boolean =
         !isStreamResolutionFailed() && isRetryablePlaybackErrorCode(errorCode)
@@ -4093,7 +4198,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
         Logger.d(TAG, "Clearing precache")
         precachedPlayers.entries.removeIf { (videoId, cached) ->
             if (videoId != currentMediaItem?.mediaId) {
-                cleanupPlayerInternal(cached.player)
+                releasePrecachedPlayer(cached)
                 true
             } else {
                 false
@@ -4103,7 +4208,7 @@ internal class CrossfadeExoPlayerAdapter internal constructor(
 
     private fun clearAllPrecacheInternal() {
         Logger.d(TAG, "Clearing all precache")
-        precachedPlayers.values.forEach { cleanupPlayerInternal(it.player) }
+        precachedPlayers.values.forEach { releasePrecachedPlayer(it) }
         precachedPlayers.clear()
     }
 

@@ -4,9 +4,16 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import com.maxrave.domain.data.player.HeadChunkCache
+import com.maxrave.media3.di.applyStreamRequestHeaders
+import com.maxrave.media3.di.extractItagQueryParam
+import com.maxrave.media3.di.streamOriginRefererForUrl
+import com.maxrave.media3.di.stripConflictingRangeQuery
+import com.maxrave.media3.di.userAgentForStreamUrl
+import okhttp3.Request
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -23,6 +30,8 @@ class HeadChunkDataSourceTest {
     @After
     fun tearDown() {
         HeadChunkCache.clear()
+        ForbiddenStreamUrlTracker.clear()
+        ForbiddenStreamUrlTracker.clockMs = { System.currentTimeMillis() }
     }
 
     @Test
@@ -530,5 +539,120 @@ class HeadChunkDataSourceTest {
         assertArrayEquals(payload, received)
         assertTrue("Expected >= 6 upstream opens across 96 KiB truncated slices, got ${upstreamOpens.get()}", upstreamOpens.get() >= 6)
         assertEquals("Every opened upstream must be closed", upstreamOpens.get(), closeCounter.get())
+    }
+
+    @Test
+    fun tail403DuringRamHeadFailsFastMarksForbiddenAndStopsDrainingHead() {
+        val payload = ByteArray(262_144) { i -> (i and 0xFF).toByte() }
+        val url = "https://rr8---sn-test.googlevideo.com/videoplayback?c=VISIONOS&itag=140&cpn=abc123"
+        HeadChunkCache.put(
+            url = url,
+            bytes = payload.copyOfRange(0, HeadChunkCache.MAX_CHUNK_BYTES),
+            totalLength = payload.size.toLong(),
+        )
+
+        val forbiddenLatch = CountDownLatch(1)
+        val session =
+            HeadChunkStreamSession(
+                openTailSlice = { FakeTailSliceStream(payload = payload, failWith403 = true) },
+                isNonRetryableClientError = { it is FakeHttp403Exception },
+                onNonRetryableHttpError = { failedUrl ->
+                    ForbiddenStreamUrlTracker.markForbidden(failedUrl)
+                    forbiddenLatch.countDown()
+                },
+            )
+
+        session.open(url, position = 0L, requestedLength = payload.size.toLong())
+        assertTrue("Background tail 403 must immediately notify tracker", forbiddenLatch.await(2, TimeUnit.SECONDS))
+        assertTrue("URL must be marked forbidden immediately", ForbiddenStreamUrlTracker.isForbidden(url))
+        assertNull("Head chunk must be evicted immediately on background tail 403", HeadChunkCache.get(url))
+
+        val buf = ByteArray(4_096)
+        var caught403 = false
+        try {
+            // Very first read must fail fast instead of draining 128 KiB of doomed RAM head
+            session.read(buf, 0, buf.size)
+        } catch (_: FakeHttp403Exception) {
+            caught403 = true
+        } finally {
+            session.close()
+        }
+        assertTrue("Expected immediate FakeHttp403Exception on first read after tail 403", caught403)
+    }
+
+    @Test
+    fun forbiddenStreamUrlTrackerNormalizesDynamicParamsAndRespectsTtl() {
+        var fakeNow = 1_000_000L
+        ForbiddenStreamUrlTracker.clockMs = { fakeNow }
+
+        val rawUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?expire=9999999999&c=VISIONOS&itag=140&cpn=xyz&range=0-131071"
+        val cleanUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?expire=9999999999&c=VISIONOS&itag=140"
+
+        ForbiddenStreamUrlTracker.markForbidden(rawUrl, ttlMs = 60_000L)
+        assertTrue(ForbiddenStreamUrlTracker.isForbidden(rawUrl))
+        assertTrue("Normalized URL without cpn/range must match", ForbiddenStreamUrlTracker.isForbidden(cleanUrl))
+
+        fakeNow += 60_001L
+        assertFalse("Entry must expire after TTL", ForbiddenStreamUrlTracker.isForbidden(cleanUrl))
+    }
+
+    @Test
+    fun streamHeadersMatchYouTubeClientAndStripCookiesOnGooglevideo() {
+        val visionosUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?C=visionos&itag=140"
+        assertTrue(userAgentForStreamUrl(visionosUrl).startsWith("com.google.visionos.youtube/"))
+        assertNull(streamOriginRefererForUrl(visionosUrl))
+
+        val visionosReq =
+            applyStreamRequestHeaders(
+                Request
+                    .Builder()
+                    .url(visionosUrl)
+                    .header("Cookie", "SID=secret")
+                    .header("Origin", "https://music.youtube.com")
+                    .header("Referer", "https://music.youtube.com/")
+                    .build(),
+            )
+        assertEquals(userAgentForStreamUrl(visionosUrl), visionosReq.header("User-Agent"))
+        assertNull("Native googlevideo request must strip Cookie", visionosReq.header("Cookie"))
+        assertNull("Native googlevideo request must strip Origin", visionosReq.header("Origin"))
+        assertNull("Native googlevideo request must strip Referer", visionosReq.header("Referer"))
+
+        val webRemixUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?c=WEB_REMIX&itag=251"
+        val webRemixReq =
+            applyStreamRequestHeaders(
+                Request
+                    .Builder()
+                    .url(webRemixUrl)
+                    .header("Cookie", "SID=secret")
+                    .build(),
+            )
+        assertEquals("https://music.youtube.com", webRemixReq.header("Origin"))
+        assertEquals("https://music.youtube.com/", webRemixReq.header("Referer"))
+        assertNull("Web googlevideo request must still strip Cookie", webRemixReq.header("Cookie"))
+
+        val externalUrl = "https://cdn.example.com/audio.mp4"
+        val externalReq =
+            applyStreamRequestHeaders(
+                Request
+                    .Builder()
+                    .url(externalUrl)
+                    .header("Cookie", "session=keep")
+                    .build(),
+            )
+        assertEquals("session=keep", externalReq.header("Cookie"))
+    }
+
+    @Test
+    fun stripConflictingRangeQueryRemovesMultipleAndCaseInsensitiveParams() {
+        val multi = "https://rr1---sn-test.googlevideo.com/videoplayback?range=0-100&c=VISIONOS&RANGE=101-200&itag=140"
+        assertEquals(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?c=VISIONOS&itag=140",
+            stripConflictingRangeQuery(multi),
+        )
+        val hls = "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8?range=0-100"
+        assertEquals(hls, stripConflictingRangeQuery(hls))
+        assertEquals(140, extractItagQueryParam(multi))
+        assertEquals(251, extractItagQueryParam("https://rr1---sn-test.googlevideo.com/videoplayback?ITAG=251"))
+        assertNull(extractItagQueryParam("https://cdn.example.com/track.mp3"))
     }
 }

@@ -181,5 +181,30 @@ data class YouTubeClient(
                 utcOffsetMinutes = 0,
                 xClientName = 2,
             )
+
+        private val CLIENT_QUERY_PARAM_REGEX = Regex("[?&]c=([^&]+)", RegexOption.IGNORE_CASE)
+
+        /**
+         * Returns the exact `User-Agent` matching a `googlevideo.com` URL's `c=` InnerTube client
+         * parameter so probes, 403 checks, downloads, and ExoPlayer `OkHttpDataSource` never suffer
+         * UA-mismatch HTTP 403s. Non-`googlevideo.com` URLs use [USER_AGENT_WEB].
+         */
+        fun userAgentForStreamUrl(url: String): String {
+            if (!url.contains("googlevideo.com", ignoreCase = true)) {
+                return USER_AGENT_WEB
+            }
+            val client = CLIENT_QUERY_PARAM_REGEX.find(url)?.groupValues?.getOrNull(1)?.uppercase()
+            return when (client) {
+                "VISIONOS" -> VISIONOS.userAgent
+                "ANDROID" -> ANDROID.userAgent
+                "ANDROID_VR" -> ANDROID_VR.userAgent
+                "ANDROID_MUSIC" -> ANDROID_MUSIC.userAgent
+                "IOS" -> IOS.userAgent
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> TVHTML5_SIMPLY.userAgent
+                "TVHTML5" -> TVHTML5.userAgent
+                "MWEB" -> MWEB.userAgent
+                else -> USER_AGENT_WEB
+            }
+        }
     }
 }

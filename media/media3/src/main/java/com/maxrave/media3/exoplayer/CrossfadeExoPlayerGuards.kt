@@ -284,3 +284,105 @@ internal class BufferingStallWatchdog(
         const val DEFAULT_MAX_RECOVERIES_PER_TRACK = 2
     }
 }
+
+/**
+ * Bounded per-track retry tracker that prevents infinite retry loops when a stream briefly
+ * reaches `Player.STATE_READY` (e.g. from a RAM/cache head chunk) and then fails with HTTP 403
+ * or premature EOF on the tail/next chunk.
+ *
+ * Unlike resetting the counter immediately on `STATE_READY`, the retry budget is only cleared
+ * once playback advances at least [sustainedProgressResetMs] (default 10 s) past the position
+ * where the retry resumed while actively playing in `Player.STATE_READY`.
+ */
+internal class TrackRetryTracker(
+    private val maxRetries: Int = DEFAULT_MAX_RETRIES,
+    private val sustainedProgressResetMs: Long = DEFAULT_SUSTAINED_PROGRESS_RESET_MS,
+) {
+    private val lock = Any()
+    private var videoId: String? = null
+    private var attempts: Int = 0
+    private var retryAnchorPositionMs: Long = 0L
+
+    /**
+     * Consumes one retry attempt for [trackVideoId] at [resumePositionMs].
+     * Returns the 1-based attempt number (`1..maxRetries`), or `null` when retries are exhausted.
+     */
+    fun recordAttempt(
+        trackVideoId: String,
+        resumePositionMs: Long,
+    ): Int? =
+        synchronized(lock) {
+            if (videoId != trackVideoId) {
+                videoId = trackVideoId
+                attempts = 0
+            }
+            if (attempts >= maxRetries) {
+                return null
+            }
+            attempts++
+            retryAnchorPositionMs = resumePositionMs.coerceAtLeast(0L)
+            attempts
+        }
+
+    /**
+     * Resets the retry budget once [trackVideoId] has made sustained forward playback progress
+     * past [retryAnchorPositionMs] + [sustainedProgressResetMs] while actively playing.
+     */
+    fun onPlaybackProgress(
+        trackVideoId: String?,
+        positionMs: Long,
+        isPlaying: Boolean,
+        playbackState: Int,
+    ): Boolean =
+        synchronized(lock) {
+            if (attempts == 0 || trackVideoId.isNullOrBlank() || videoId != trackVideoId) {
+                return false
+            }
+            if (!isPlaying || playbackState != Player.STATE_READY) {
+                return false
+            }
+            val safePos = positionMs.coerceAtLeast(0L)
+            if (safePos >= retryAnchorPositionMs + sustainedProgressResetMs) {
+                attempts = 0
+                videoId = null
+                retryAnchorPositionMs = 0L
+                return true
+            }
+            false
+        }
+
+    fun currentAttempts(): Int = synchronized(lock) { attempts }
+
+    fun reset() {
+        synchronized(lock) {
+            videoId = null
+            attempts = 0
+            retryAnchorPositionMs = 0L
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_RETRIES = 3
+        const val DEFAULT_SUSTAINED_PROGRESS_RESET_MS = 10_000L
+    }
+}
+
+/**
+ * Returns true only when [playbackState] and [hasPlayerError] indicate the player holds a valid
+ * timeline position that may safely update `cachedPosition` without clobbering a saved resume
+ * position with `0L` from an idle or errored player.
+ */
+internal fun shouldUpdateCachedPositionFromPlayer(
+    playbackState: Int,
+    hasPlayerError: Boolean,
+): Boolean = playbackState != Player.STATE_IDLE && !hasPlayerError
+
+/**
+ * Returns true when an incoming [Player.Listener] callback belongs to the player currently owning
+ * playback: either `currentPlayer`, or `secondaryPlayer` while a crossfade is in progress.
+ */
+internal fun isActiveListenerTarget(
+    isCurrentPlayer: Boolean,
+    isSecondaryPlayer: Boolean,
+    isCrossfading: Boolean,
+): Boolean = isCurrentPlayer || (isCrossfading && isSecondaryPlayer)

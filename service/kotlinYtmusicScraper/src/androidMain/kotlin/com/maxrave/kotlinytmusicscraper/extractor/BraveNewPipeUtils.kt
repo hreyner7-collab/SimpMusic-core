@@ -42,6 +42,7 @@ internal fun List<Pair<Int, String>>.headCheckRandomStream(): Boolean {
                 .Builder()
                 .get()
                 .url(candidate.second)
+                .header("User-Agent", YouTubeClient.userAgentForStreamUrl(candidate.second))
                 .header("Range", "bytes=0-65535")
                 .build()
         streamHealthCheckClient.newCall(request).execute().use { response ->

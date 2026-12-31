@@ -1,6 +1,7 @@
 package com.maxrave.kotlinytmusicscraper
 
 import com.maxrave.common.ITAG
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -189,5 +190,95 @@ class StreamRaceWiringTest {
         assertEquals(2, parsed.streams.size)
         assertEquals(3456789L, parsed.streams.first().contentLength)
         assertEquals(listOf("IOS=CANCELLED"), parsed.diagnostics)
+    }
+
+    @Test
+    fun userAgentForStreamUrlMatchesEveryInnerTubeClientAndDefaultsToWeb() {
+        assertEquals(
+            YouTubeClient.VISIONOS.userAgent,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?itag=251&c=VISIONOS&clen=123"),
+        )
+        assertEquals(
+            YouTubeClient.ANDROID_VR.userAgent,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?c=ANDROID_VR&itag=251"),
+        )
+        assertEquals(
+            YouTubeClient.ANDROID.userAgent,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?c=ANDROID&itag=140"),
+        )
+        assertEquals(
+            YouTubeClient.ANDROID_MUSIC.userAgent,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?c=ANDROID_MUSIC&itag=251"),
+        )
+        assertEquals(
+            YouTubeClient.IOS.userAgent,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?c=IOS&itag=140"),
+        )
+        assertEquals(
+            YouTubeClient.TVHTML5_SIMPLY.userAgent,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?c=TVHTML5_SIMPLY_EMBEDDED_PLAYER&itag=251"),
+        )
+        assertEquals(
+            YouTubeClient.TVHTML5.userAgent,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?c=TVHTML5&itag=251"),
+        )
+        assertEquals(
+            YouTubeClient.MWEB.userAgent,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?c=MWEB&itag=251"),
+        )
+        assertEquals(
+            YouTubeClient.USER_AGENT_WEB,
+            YouTubeClient.userAgentForStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?c=WEB_REMIX&itag=251"),
+        )
+        assertEquals(
+            YouTubeClient.USER_AGENT_WEB,
+            YouTubeClient.userAgentForStreamUrl("https://aac.saavncdn.com/123/track_320.mp4?c=IOS"),
+        )
+    }
+
+    @Test
+    fun buildVerifiedRustStreamPairsDropsHigherRankedAudioItagsThatFailedProbe() {
+        val rustFallbackTo140 =
+            RustRaceResult(
+                ok = true,
+                videoId = "abc123",
+                winnerClient = "VISIONOS",
+                bestAudioItag = 140,
+                bestAudioUrl = "https://rr1---sn.googlevideo.com/videoplayback?itag=140&c=VISIONOS",
+                streams =
+                    listOf(
+                        RustRacedStream(
+                            itag = 251,
+                            url = "https://rr1---sn.googlevideo.com/videoplayback?itag=251&c=VISIONOS",
+                            mimeType = "audio/webm; codecs=\"opus\"",
+                            bitrate = 160000,
+                        ),
+                        RustRacedStream(
+                            itag = 140,
+                            url = "https://rr1---sn.googlevideo.com/videoplayback?itag=140&c=VISIONOS",
+                            mimeType = "audio/mp4; codecs=\"mp4a.40.2\"",
+                            bitrate = 128000,
+                        ),
+                        RustRacedStream(
+                            itag = 250,
+                            url = "https://rr1---sn.googlevideo.com/videoplayback?itag=250&c=VISIONOS",
+                            mimeType = "audio/webm; codecs=\"opus\"",
+                            bitrate = 70000,
+                        ),
+                        RustRacedStream(
+                            itag = 137,
+                            url = "https://rr1---sn.googlevideo.com/videoplayback?itag=137&c=VISIONOS",
+                            mimeType = "video/mp4; codecs=\"avc1.640028\"",
+                            bitrate = 2500000,
+                        ),
+                    ),
+            )
+
+        val pairs = buildVerifiedRustStreamPairs(rustFallbackTo140)
+        assertEquals(
+            listOf(140, 250, 137),
+            pairs.map { it.first },
+            "Failed higher-ranked audio itag 251 must be excluded when Rust verified 140 instead",
+        )
     }
 }
